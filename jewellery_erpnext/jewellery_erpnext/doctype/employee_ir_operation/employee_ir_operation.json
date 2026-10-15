@@ -90,12 +90,12 @@
   },
   {
    "fetch_from": "manufacturing_operation.manufacturing_work_order",
-   "fetch_if_empty": 1,
    "fieldname": "manufacturing_work_order",
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "Manufacturing Work Order",
    "options": "Manufacturing Work Order",
+   "read_only": 1,
    "search_index": 1
   },
   {
