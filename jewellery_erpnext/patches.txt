@@ -152,4 +152,5 @@ jewellery_erpnext.patches.set_stock_comparison_child_qty_fetched #2026-12-17 Exi
 jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-17 Purity-wise Difference on existing Stock Reconciliations
 jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-18 Pure Positive / Negative Qty on existing Purity-wise Difference rows
 jewellery_erpnext.patches.set_stock_comparison_physical_difference #2026-12-18 Stock Comparison difference = physical - Stock Reconciliation, pure weight truncated
+jewellery_erpnext.patches.add_mr_transfer_in_progress_state #2026-11-25 hold Transfer Material in Material Transfer In Progress until the transfer Stock Entry is submitted
 jewellery_erpnext.patches.ensure_read_path_indexes
