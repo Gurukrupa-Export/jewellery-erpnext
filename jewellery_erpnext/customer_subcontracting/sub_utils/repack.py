@@ -693,6 +693,7 @@ def get_customer_available_gold(customer):
 		fields=["name", "item"],
 	)
 
+	warehouse_types = {}
 	for batch in customer_batches:
 		if not is_gold_item(batch.item):
 			continue
@@ -712,11 +713,14 @@ def get_customer_available_gold(customer):
 			if not warehouse:
 				continue
 
-			warehouse_type = frappe.db.get_value(
-				"Warehouse",
-				warehouse,
-				"warehouse_type",
-			)
+			# A handful of warehouses recur across every batch: read each type once.
+			if warehouse not in warehouse_types:
+				warehouse_types[warehouse] = frappe.db.get_value(
+					"Warehouse",
+					warehouse,
+					"warehouse_type",
+				)
+			warehouse_type = warehouse_types[warehouse]
 
 			# Only Raw Material warehouse can be used for repack
 			if warehouse_type != "Raw Material":

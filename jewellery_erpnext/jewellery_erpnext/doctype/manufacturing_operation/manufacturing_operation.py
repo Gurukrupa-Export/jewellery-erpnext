@@ -1983,6 +1983,7 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	if new_bom.customer and not gemstone_price_list_type:
 		frappe.throw(_("Gemstone Price list type not mentioned into customer"))
 
+	se_qty_pcs_totals = {}
 	for item in data:
 		item_row = frappe.get_doc("Item", item["item_code"])
 		# Robust category detection consistent with PMO and SNC
@@ -2031,15 +2032,20 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 					if attribute.attribute_value.startswith("+"):
 						row["weight_per_pcs"] = weight_per_pcs
 					elif "MM" in attribute.attribute_value:
-						stock_entry_details = frappe.db.sql(
-							"""
-							SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
-							FROM `tabStock Entry Detail`
-							WHERE parent = %s
-						""",
-							(item.get("parent")),
-							as_dict=True,
-						)
+						# Every diamond row of the same Stock Entry needs the same totals: sum
+						# them once per parent instead of once per row.
+						se_parent = item.get("parent")
+						if se_parent not in se_qty_pcs_totals:
+							se_qty_pcs_totals[se_parent] = frappe.db.sql(
+								"""
+								SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
+								FROM `tabStock Entry Detail`
+								WHERE parent = %s
+							""",
+								(se_parent),
+								as_dict=True,
+							)
+						stock_entry_details = se_qty_pcs_totals[se_parent]
 						# SQL SUM() returns NULL (-> None) when no detail rows match; flt() keeps
 						# the division operands numeric so None/None can't raise TypeError.
 						row["total_qty"] = (
