@@ -119,6 +119,10 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	untouched, so ownership ordering does NOT reach it: no ``s_warehouse``
 	(produce rows), a serial, a ``batch_no`` already picked by the caller, a
 	non-batched item, and finally "no positive batch", which drops the row.
+
+	A consuming draw stamped with a casting tree, out of that tree's own MSL warehouse, takes
+	the tree's metal first (``_tree_draw_claim``): its own batches, then its owner's, then the
+	ordering above for the rest. Without that, one tree's draw ate another tree's customer metal.
 	"""
 	item_code = row.get("item_code") if isinstance(row, dict) else row.item_code
 	s_wh = row.get("s_warehouse") if isinstance(row, dict) else row.s_warehouse
@@ -150,6 +154,7 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 		consider_negative_batches=False,
 	)
 	batches = capped_auto_batch_nos(kwargs) or []
+	claim = _tree_draw_claim(se, item_code, s_wh, mode)
 
 	# Transfer rows land in a MOP department warehouse where the EIR injection then
 	# creates a Stock Reservation Entry. ERPNext's SRE before_submit independently
@@ -160,7 +165,7 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	t_wh = row.get("t_warehouse") if isinstance(row, dict) else row.t_warehouse
 	if t_wh:
 		reservable = _select_fifo_batches_reservable_at_dest(
-			se, item_code, s_wh, t_wh, need, mode=mode
+			se, item_code, s_wh, t_wh, need, mode=mode, claim=claim
 		)
 		if reservable is not None:
 			batches = reservable
@@ -185,6 +190,13 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 			b.batch_no, ranks.get(b.batch_no), mode or "consume"
 		)
 	)
+	if claim:
+		# Stable: the ordering above still decides within each claim rank.
+		pool.sort(
+			key=lambda b: _tree_claim_rank(
+				claim, b.batch_no, ranks.get(b.batch_no), item_code
+			)
+		)
 
 	available = flt(sum(flt(b.qty) for b in pool))
 	allocation, shortfall = allocate_in_order(
@@ -224,6 +236,51 @@ def _fifo_precision():
 	return frappe.get_precision("Stock Entry Detail", "transfer_qty") or 3
 
 
+def _tree_draw_claim(se, item_code, s_wh, mode=None):
+	"""The drawing tree's claim on ``s_wh`` (``tree_stock_entry.tree_draw_claim``), or ``None``.
+
+	Only a CONSUMING draw out of the tree's own MSL warehouse is steered: the casting gain draw
+	(``Material Transfer (WORK ORDER)``) that ``_stamp_se_header`` tags with the tree it casts.
+	The employee's MSL is shared by every tree for that operator, and customer-first FIFO over it
+	let one tree's draw take another tree's customer metal, so that tree's Receive later found
+	nothing of its own ownership left. A loss write-off, a draw from any other warehouse, an
+	untagged entry, or a tree that issued nothing of this item there keeps the plain order.
+	"""
+	if (mode or "consume") != "consume" or not s_wh:
+		return None
+	tree_name = getattr(se, "custom_tree_number", None)
+	if not tree_name or not isinstance(tree_name, str):
+		return None
+	if frappe.db.get_value("Tree Number", tree_name, "msl_warehouse") != s_wh:
+		return None
+
+	# Imported here: tree_stock_entry imports this module.
+	from jewellery_erpnext.jewellery_erpnext.doctype.tree_number.doc_events.tree_stock_entry import (
+		tree_draw_claim,
+	)
+
+	return tree_draw_claim(tree_name, item_code, s_wh)
+
+
+def _tree_claim_rank(claim, batch_no, meta, item_code=None):
+	"""0 = the tree's own batch, 1 = another batch of the tree's owner, 2 = anything else.
+
+	``meta`` is the ``batch_priority_map`` entry for the batch (dict or ``_dict``); its owner is
+	normalised exactly as the row is stamped, so a Customer Goods batch with no customer counts as
+	Regular Stock here too.
+	"""
+	if batch_no in claim.own:
+		return 0
+	meta = meta or {}
+	owner = normalize_ownership(
+		meta.get("inventory_type"),
+		meta.get("customer"),
+		batch_no=batch_no,
+		item_code=item_code,
+	)
+	return 1 if owner in claim.tiers else 2
+
+
 def _throw_insufficient(item_code, need, s_wh, got):
 	frappe.throw(
 		_(
@@ -232,7 +289,9 @@ def _throw_insufficient(item_code, need, s_wh, got):
 	)
 
 
-def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mode=None):
+def _select_fifo_batches_reservable_at_dest(
+	se, item_code, s_wh, t_wh, need, mode=None, claim=None
+):
 	"""Pick source batches that can also be *reserved* at the destination.
 
 	Walks the source warehouse batches in ownership-tier order (then FIFO within a
@@ -241,6 +300,8 @@ def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mod
 	across the rest. Returns a list of ``frappe._dict(batch_no, qty)`` that covers
 	``need``, or ``None`` when the reservable batches cannot cover it (caller falls
 	back to the plain pool, which is ranked the same way).
+
+	``claim`` (``_tree_draw_claim``) puts the drawing tree's own metal ahead of that order.
 	"""
 	all_batches = (
 		capped_auto_batch_nos(
@@ -272,6 +333,12 @@ def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mod
 			c.batch_no, ranks.get(c.batch_no), mode or "consume"
 		)
 	)
+	if claim:
+		candidates.sort(
+			key=lambda c: _tree_claim_rank(
+				claim, c.batch_no, ranks.get(c.batch_no), item_code
+			)
+		)
 
 	# Destination actual qty (ignoring reservations) and active reserved qty,
 	# per batch — one round-trip each.
