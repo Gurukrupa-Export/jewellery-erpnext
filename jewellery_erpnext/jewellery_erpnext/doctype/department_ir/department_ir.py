@@ -168,6 +168,11 @@ class DepartmentIR(Document):
 			validate_refinery_department_ir,
 		)
 
+		# Receive-only field, hidden (not cleared) by the form when a draft is switched to Issue;
+		# left set, it blocks the real Receive of that Issue as a duplicate.
+		if self.type != "Receive":
+			self.receive_against = None
+
 		validate_no_reverted_operations(self, "department_ir_operation")
 		block_closed_mwo_operations(self, "department_ir_operation")
 		# A Refinery Work Order moves only within its refinery department.
