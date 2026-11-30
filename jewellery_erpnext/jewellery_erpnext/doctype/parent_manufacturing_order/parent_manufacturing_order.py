@@ -1913,7 +1913,25 @@ def hold_mop(self):
 			frappe.db.set_value(
 				"Manufacturing Operation", i["name"], "status", "Finished"
 			)
-
+			
+def _remote_error_message(response):
+	"""Pull the readable message out of a Frappe error response."""
+	if response is None:
+		return ""
+	try:
+		body = response.json()
+	except ValueError:
+		return (response.text or "")[:500]
+	messages = []
+	if body.get("_server_messages"):
+		try:
+			for m in json.loads(body["_server_messages"]):
+				messages.append(json.loads(m).get("message", ""))
+		except (ValueError, AttributeError):
+			messages.append(body["_server_messages"])
+	if not messages and body.get("exception"):
+		messages.append(body["exception"])
+	return "<br>".join(m for m in messages if m)
 
 def _create_cad_mwo_on_remote_site(to_site, fg_doc):
 	import requests
