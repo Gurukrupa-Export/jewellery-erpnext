@@ -17,7 +17,11 @@ HEADER_END = "column_break_7"
 def execute():
 	ps = frappe.db.get_value(
 		"Property Setter",
-		{"doc_type": "Sales Order", "property": "field_order"},
+		{
+			"doc_type": "Sales Order",
+			"property": "field_order",
+			"doctype_or_field": "DocType",
+		},
 		["name", "value"],
 		as_dict=True,
 	)
@@ -42,5 +46,7 @@ def execute():
 	else:
 		return
 
-	frappe.db.set_value("Property Setter", ps.name, "value", json.dumps(order))
+	frappe.db.set_value(
+		"Property Setter", ps.name, "value", json.dumps(order), update_modified=False
+	)
 	frappe.clear_cache(doctype="Sales Order")
