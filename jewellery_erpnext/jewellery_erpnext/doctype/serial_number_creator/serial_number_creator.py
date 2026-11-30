@@ -976,10 +976,14 @@ def to_prepare_data_for_make_mnf_stock_entry(self):
 	if target_item:
 		mop_filters["item_code"] = target_item
 	# Refinery Work Order operations are not part of this serial's manufacturing.
-	refinery_wos = frappe.get_all(
-		"Manufacturing Work Order",
-		{"manufacturing_order": pmo, "is_refinery_mwo": 1},
-		pluck="name",
+	refinery_wos = (
+		frappe.get_all(
+			"Manufacturing Work Order",
+			{"manufacturing_order": pmo, "is_refinery_mwo": 1},
+			pluck="name",
+		)
+		if frappe.get_meta("Manufacturing Work Order").has_field("is_refinery_mwo")
+		else []
 	)
 	if refinery_wos:
 		mop_filters["manufacturing_work_order"] = ["not in", refinery_wos]
