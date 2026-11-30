@@ -487,3 +487,29 @@ class TestRefineryTransferSourceAndCancel(IntegrationTestCase):
 		with patch.object(frappe.db, "delete") as delete:
 			refinery_mwo.release_cancelled_refinery_transfer(doc)
 		delete.assert_not_called()
+
+
+class TestRefineryMaterialLeft(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		return
+
+	def test_only_work_orders_whose_operation_has_a_balance_are_reported(self):
+		balances = {"MOP-FULL": [frappe._dict(), frappe._dict()], "MOP-EMPTY": []}
+		rows = [
+			frappe._dict(name="MWO-FULL", manufacturing_operation="MOP-FULL"),
+			frappe._dict(name="MWO-EMPTY", manufacturing_operation="MOP-EMPTY"),
+			frappe._dict(name="MWO-NOOP", manufacturing_operation=None),
+		]
+		with patch(f"{MODULE}.source_balance_rows", side_effect=lambda mop: balances[mop]):
+			self.assertEqual(refinery_mwo.refinery_material_left(rows), [("MWO-FULL", 2)])
+
+	def test_names_are_empty_before_migrate(self):
+		meta = MagicMock()
+		meta.has_field.return_value = False
+		with (
+			patch.object(frappe, "get_meta", return_value=meta),
+			patch(f"{MODULE}.refinery_mwos") as lookup,
+		):
+			self.assertEqual(refinery_mwo.refinery_mwo_names(["MWO-1"]), set())
+		lookup.assert_not_called()

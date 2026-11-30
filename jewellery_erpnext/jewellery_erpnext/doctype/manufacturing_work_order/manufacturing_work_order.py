@@ -1518,21 +1518,21 @@ def _validate_split_basics(docname):
 	on the parent's MOP is not carried to the split children -- they start from the
 	parent's header weights -- so splitting it would strand that weight on a closed MWO.
 	"""
-	refuse_refinery_mwo(docname, _("Split Work Order"))
-	mwo = frappe.db.get_value(
-		"Manufacturing Work Order",
-		docname,
-		[
-			"docstatus",
-			"status",
-			"has_split_mwo",
-			"department",
-			"gross_wt",
-			"manufacturing_operation",
-			"manufacturing_order",
-		],
-		as_dict=True,
-	)
+	fields = [
+		"docstatus",
+		"status",
+		"has_split_mwo",
+		"department",
+		"gross_wt",
+		"manufacturing_operation",
+		"manufacturing_order",
+	]
+	# Read with the rest (after the migrate adds it) rather than in a second query.
+	if frappe.get_meta("Manufacturing Work Order").has_field("is_refinery_mwo"):
+		fields.append("is_refinery_mwo")
+	mwo = frappe.db.get_value("Manufacturing Work Order", docname, fields, as_dict=True)
+	if mwo and cint(mwo.get("is_refinery_mwo")):
+		refuse_refinery_mwo(docname, _("Split Work Order"))
 	if not mwo or cint(mwo.docstatus) != 1:
 		frappe.throw(
 			_("Work Order {0} must be submitted before it can be split.").format(

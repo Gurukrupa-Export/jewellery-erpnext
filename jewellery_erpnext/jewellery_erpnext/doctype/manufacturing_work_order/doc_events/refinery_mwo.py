@@ -506,6 +506,30 @@ def release_cancelled_refinery_transfer(doc, method=None):
 	frappe.db.delete("Refinery Source MWO", {"stock_entry": doc.name})
 
 
+# --- PMO Close ------------------------------------------------------------------------------
+
+
+def refinery_mwo_names(names):
+	"""The Refinery Work Orders among ``names`` (empty before the migrate adds the flag)."""
+	if not frappe.get_meta("Manufacturing Work Order").has_field(REFINERY_FLAG):
+		return set()
+	return set(refinery_mwos(names))
+
+
+def refinery_material_left(rows):
+	"""``[(name, rows)]`` for each Refinery Work Order in ``rows`` (dicts with ``name`` and
+	``manufacturing_operation``) whose operation still holds material: its header weights are
+	kept at 0, so its operation's MOP Log balance is what shows it is empty."""
+	left = []
+	for r in rows:
+		balance = (
+			source_balance_rows(r.manufacturing_operation) if r.manufacturing_operation else []
+		)
+		if balance:
+			left.append((r.name, len(balance)))
+	return left
+
+
 # --- guards on the regular flows ----------------------------------------------------------
 
 
