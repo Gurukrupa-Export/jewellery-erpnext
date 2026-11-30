@@ -435,3 +435,55 @@ class TestRefineryMwoOtherFlows(IntegrationTestCase):
 			self.assertRaisesRegex(frappe.ValidationError, "Row 2"),
 		):
 			refinery_mwo.refuse_refinery_rows(doc, "main_slip_operation", "Main Slip")
+
+
+class TestRefineryTransferSourceAndCancel(IntegrationTestCase):
+	"""Material is taken only from the refinery department's own warehouses, and a cancelled
+	transfer frees its source work order."""
+
+	@classmethod
+	def setUpClass(cls):
+		return
+
+	def _check(self, warehouses):
+		balance = [frappe._dict(warehouse=w) for w in warehouses]
+		rows = [frappe._dict(name=w, **info) for w, info in warehouses.items()]
+		with patch.object(frappe, "get_all", return_value=rows):
+			refinery_mwo.validate_balance_in_department(
+				balance, frappe._dict(name="MWO-SRC"), CENTRAL
+			)
+
+	def test_balance_in_refinery_department_passes(self):
+		self._check({"Central MFG - T": {"department": CENTRAL}})
+
+	def test_balance_with_an_employee_is_refused(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "Receive it back"):
+			self._check({"Emp WH - T": {"department": CENTRAL, "employee": "EMP-1"}})
+
+	def test_balance_with_a_subcontractor_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._check({"Sub WH - T": {"department": CENTRAL, "subcontractor": "SUP-1"}})
+
+	def test_balance_in_another_department_is_refused(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "Casting WH - T"):
+			self._check(
+				{
+					"Central MFG - T": {"department": CENTRAL},
+					"Casting WH - T": {"department": "Casting - T"},
+				}
+			)
+
+	def test_cancelled_transfer_drops_its_source_row(self):
+		doc = frappe._dict(stock_entry_type="Material Transfer to Department", name="STE-1")
+		with (
+			patch.object(frappe.db, "table_exists", return_value=True),
+			patch.object(frappe.db, "delete") as delete,
+		):
+			refinery_mwo.release_cancelled_refinery_transfer(doc)
+		delete.assert_called_once_with("Refinery Source MWO", {"stock_entry": "STE-1"})
+
+	def test_other_stock_entry_types_are_left_alone(self):
+		doc = frappe._dict(stock_entry_type="Material Transfer (WORK ORDER)", name="STE-2")
+		with patch.object(frappe.db, "delete") as delete:
+			refinery_mwo.release_cancelled_refinery_transfer(doc)
+		delete.assert_not_called()

@@ -364,6 +364,43 @@ def validate_transfer_source(refinery, source):
 		)
 
 
+def validate_balance_in_department(balance, source, department):
+	"""Refuse moving material that is not in the refinery department's own warehouses: a
+	balance held by an employee or a subcontractor (issued, not yet received back) comes back
+	through Employee IR / the subcontracting receipt first, never straight into the refinery."""
+	warehouses = sorted({r.warehouse for r in balance})
+	if not warehouses:
+		return
+	info = {
+		w.name: w
+		for w in frappe.get_all(
+			"Warehouse",
+			filters={"name": ["in", warehouses]},
+			fields=["name", "department", "employee", "subcontractor"],
+		)
+	}
+	bad = [
+		w
+		for w in warehouses
+		if not info.get(w)
+		or info[w].get("employee")
+		or info[w].get("subcontractor")
+		or info[w].get("department") != department
+	]
+	if bad:
+		frappe.throw(
+			_(
+				"{0} holds material outside the refinery department {1} ({2}). Receive it back "
+				"into the department first."
+			).format(
+				frappe.bold(source.name),
+				frappe.bold(department),
+				", ".join(frappe.bold(w) for w in bad),
+			),
+			title=_("Refinery Work Order"),
+		)
+
+
 def _post_source_outward_logs(se, source):
 	"""Take the moved material off the source operation's MOP Log, so the original work order
 	no longer shows it. Its status and current operation stay as they are."""
@@ -418,6 +455,7 @@ def transfer_to_refinery_mwo(refinery_mwo, source_mwos):
 			frappe.throw(
 				_("{0} has no material to transfer.").format(frappe.bold(source.name))
 			)
+		validate_balance_in_department(balance, source, refinery.department)
 
 		se = frappe.new_doc("Stock Entry")
 		se.stock_entry_type = "Material Transfer to Department"
@@ -455,6 +493,17 @@ def transfer_to_refinery_mwo(refinery_mwo, source_mwos):
 
 	keep_refinery_weights_zero(refinery.name)
 	return entries
+
+
+def release_cancelled_refinery_transfer(doc, method=None):
+	"""Stock Entry on_cancel hook: the cancel already reverses the stock and every MOP Log of
+	the entry (the source's outward rows included), so drop the Refinery Source MWO row that
+	recorded it. The source work order can then be transferred again."""
+	if doc.stock_entry_type != "Material Transfer to Department" or not frappe.db.table_exists(
+		"Refinery Source MWO"
+	):
+		return
+	frappe.db.delete("Refinery Source MWO", {"stock_entry": doc.name})
 
 
 # --- guards on the regular flows ----------------------------------------------------------

@@ -443,6 +443,8 @@ doc_events = {
 			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_receipt",
 			# Central cancelling a Refining Entry's hand-back takes the entry back to Completed.
 			"jewellery_erpnext.refining.doc_events.stock_entry.on_cancel",
+			# A cancelled transfer into a Refinery Work Order frees its source work order again.
+			"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo.release_cancelled_refinery_transfer",
 		],
 		"on_trash": "jewellery_erpnext.refining.doc_events.stock_entry.on_trash",
 		"before_update_after_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.guard_warehouse_change",
