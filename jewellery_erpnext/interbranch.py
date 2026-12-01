@@ -320,7 +320,9 @@ def validate_allocated_amount(jv_data, reconcile_type):
 	)
 	if not jv_data.allocated_amount:
 		frappe.throw(
-			f"Allocated amount must be greater than zero for <b>{msg_value}<b>"
+			_("Allocated amount must be greater than zero for {0}").format(
+				frappe.bold(frappe.utils.escape_html(msg_value or ""))
+			)
 		)
 
 	if reconcile_type in [

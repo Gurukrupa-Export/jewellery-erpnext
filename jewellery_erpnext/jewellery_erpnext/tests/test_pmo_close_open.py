@@ -1367,6 +1367,36 @@ class TestClosePermission(_Base):
 		doc.db_set.assert_not_called()
 
 
+class TestBulkActionJobUser(_Base):
+	"""The queued half of apply_bulk_action runs as the requester and hands the session back."""
+
+	def _run(self, body_error=None):
+		previous_user = frappe.session.user
+		with (
+			patch("frappe.set_user") as set_user,
+			patch(f"{CO}._run_bulk_action_job_as_user", side_effect=body_error) as body,
+		):
+			if body_error:
+				with self.assertRaises(type(body_error)):
+					close_open._run_bulk_action_job(
+						["PMO-1"], "Hold", "reason", "planner@example.com"
+					)
+			else:
+				close_open._run_bulk_action_job(
+					["PMO-1"], "Hold", "reason", "planner@example.com"
+				)
+		body.assert_called_once_with(["PMO-1"], "Hold", "reason", "planner@example.com")
+		return [c.args for c in set_user.call_args_list], previous_user
+
+	def test_runs_as_the_requester_then_restores_the_previous_user(self):
+		calls, previous_user = self._run()
+		self.assertEqual(calls, [("planner@example.com",), (previous_user,)])
+
+	def test_previous_user_is_restored_when_the_job_fails(self):
+		calls, previous_user = self._run(body_error=frappe.ValidationError("boom"))
+		self.assertEqual(calls, [("planner@example.com",), (previous_user,)])
+
+
 class TestCloseJob(_Base):
 	def _run(self, doc, steps, cancel_error=None):
 		request, entry = MagicMock(), MagicMock()
