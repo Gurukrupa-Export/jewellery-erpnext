@@ -26,6 +26,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.serial_no import set_stampin
 from jewellery_erpnext.jewellery_erpnext.doctype.department_ir.doc_events.product_tolerance import (
 	validate_snc_design_tolerance,
 )
+from jewellery_erpnext.permissions import require_doc_perm
 
 
 class SerialNumberCreator(Document):
@@ -1584,6 +1585,9 @@ def get_operation_details(
 	for_fg=None,
 	design_id_bom=None,
 ):
+	# The MOP form's Finish button; shop-floor roles holding MOP write may lack Serial Number
+	# Creator create, which is why the save below ignores permissions.
+	require_doc_perm("Manufacturing Operation", docname, "write")
 	exist_snc_doc = frappe.get_all(
 		"Serial Number Creator",
 		filters={"manufacturing_operation": docname, "docstatus": ["!=", 2]},

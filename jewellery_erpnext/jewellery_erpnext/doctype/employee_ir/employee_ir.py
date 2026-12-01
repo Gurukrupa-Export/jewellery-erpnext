@@ -132,6 +132,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.mop_eod_sync impor
 	_get_t_warehouse_from_logs,
 	_resolve_department_warehouse,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import (
 	ensure_operation_not_in_use,
 	get_item_from_attribute_full,  # noqa: F401 – patched by tests
@@ -1651,6 +1652,7 @@ def create_operation_for_next_op(docname, employee_ir=None, gross_wt=0):
 
 @frappe.whitelist()
 def get_manufacturing_operations(source_name, target_doc=None):
+	require_doc_perm("Manufacturing Operation", source_name)
 	if not target_doc:
 		target_doc = frappe.new_doc("Employee IR")
 	elif isinstance(target_doc, str):
@@ -1703,6 +1705,7 @@ def get_casting_group_operations(department, subcontracting, present_operations)
 	whole tree in one click is useful whether or not the rule is enforced, and gating it would
 	only make the helper disappear exactly when someone turns the rule on to use it.
 	"""
+	require_doctype_perm("Manufacturing Operation", "read")
 	from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.tree_casting import (
 		eligible_casting_group_mops,
 	)
@@ -1984,6 +1987,7 @@ def get_holidays_for_employee(employee, start_date, end_date):
 
 @frappe.whitelist()
 def calculation_time_log(doc, row, self):
+	require_doctype_perm("Employee IR", "write")
 	# calculation of from and to time
 	if row.from_time and row.to_time:
 		if get_datetime(row.from_time) > get_datetime(row.to_time):
@@ -2140,8 +2144,9 @@ def get_fg_bom_fields(operations):
 	the FG item's subcategory from its MWO and pull the active FG BOM Field
 	Configuration rows for that subcategory, one output row per configured field.
 	"""
+	require_doctype_perm("Manufacturing Work Order", "read")
 	from jewellery_erpnext.jewellery_erpnext.doctype.fg_bom_field_configuration.fg_bom_field_configuration import (
-		get_active_fields_for_subcategory,
+		_get_active_fields_for_subcategory,
 	)
 
 	if isinstance(operations, str):
@@ -2160,7 +2165,7 @@ def get_fg_bom_fields(operations):
 		subcategory = subcat_cache[mwo]
 		if not subcategory:
 			continue
-		for cfg in get_active_fields_for_subcategory(subcategory):
+		for cfg in _get_active_fields_for_subcategory(subcategory):
 			# One FG per subcategory -> show each configured field once, even when a
 			# receive has several operations of the same subcategory. First operation
 			# owns the row (the copy step matches on manufacturing_operation).
@@ -2227,6 +2232,7 @@ def get_repeat_work_orders(operations, operation, employee_ir=None):
 	work orders -- with one answer per document, knowing *which* one is rework is
 	what makes the question answerable.
 	"""
+	require_doctype_perm("Employee IR", "read")
 	if isinstance(operations, str):
 		operations = json.loads(operations or "[]")
 

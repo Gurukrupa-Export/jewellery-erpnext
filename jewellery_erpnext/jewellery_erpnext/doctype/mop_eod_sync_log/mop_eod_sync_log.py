@@ -4,6 +4,8 @@
 import frappe
 from frappe.model.document import Document
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 
 class MOPEODSyncLog(Document):
 	pass
@@ -15,6 +17,7 @@ def get_latest_eod_sync_progress(sync_log_name=None):
 
 	Does NOT expose technical tracebacks — those stay inside child rows and Error Log.
 	"""
+	require_doc_perm("MOP EOD Sync Log", sync_log_name)
 	if not sync_log_name:
 		sync_log_name = frappe.db.get_value(
 			"MOP EOD Sync Log",

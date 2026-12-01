@@ -44,6 +44,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	get_mwo_balance_rows,
 	get_operation_owners,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.refining.constants import BATCH_TYPE_UNUSED
 from jewellery_erpnext.utils import (
 	carat_to_gram,
@@ -3994,6 +3995,7 @@ def make_time_log(data):
 	if isinstance(data, str):
 		args = json.loads(data)
 	args = frappe._dict(args)
+	require_doc_perm("Manufacturing Operation", args.job_card_id, "write")
 	doc = frappe.get_doc("Manufacturing Operation", args.job_card_id)
 	# doc.validate_sequence_id()
 	doc.add_time_log(args)
@@ -4001,6 +4003,7 @@ def make_time_log(data):
 
 @frappe.whitelist()
 def get_bom_summary(design_id_bom: str = None):
+	require_doc_perm("BOM", design_id_bom)
 	if design_id_bom:
 		# use get_all with parent filter
 
@@ -4028,6 +4031,7 @@ def get_bom_summary(design_id_bom: str = None):
 def get_linked_stock_entries_for_serial_number_creator(
 	mwo, department, design_id_bom, qty
 ):
+	require_doc_perm("Manufacturing Work Order", mwo)
 	target_wh = frappe.db.get_value(
 		"Warehouse",
 		{"disabled": 0, "department": department, "warehouse_type": "Manufacturing"},
@@ -4101,6 +4105,7 @@ def get_linked_stock_entries_for_serial_number_creator(
 
 @frappe.whitelist()
 def get_linked_stock_entries(mwo, department):
+	require_doc_perm("Manufacturing Work Order", mwo)
 	target_wh = frappe.db.get_value(
 		"Warehouse", {"disabled": 0, "department": department}
 	)
@@ -4239,6 +4244,7 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	available_to_receive_qty = sre_remaining; ``create_mr_wo_stock_entry``
 	already silences the MOP cap when ``mop_data_present`` is False.
 	"""
+	require_doc_perm("Manufacturing Operation", manufacturing_operation)
 	mo = frappe.get_doc("Manufacturing Operation", manufacturing_operation)
 
 	if not mo.manufacturing_work_order:
@@ -4915,6 +4921,9 @@ def create_mr_wo_stock_entry(
 	"""
 	if isinstance(se_data, str):
 		se_data = json.loads(se_data)
+	require_doc_perm("Manufacturing Operation", se_data.get("manufacturing_operation"))
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
 
 	if not se_data.get("receive_items"):
 		return frappe.msgprint("No Receive Items Found.")
@@ -5433,6 +5442,7 @@ def get_make_scrap_entry_rows(manufacturing_operation):
 	same target (the department Raw Material warehouse), and the material is denoted the
 	same way Make Receive Entry denotes its received material.
 	"""
+	require_doc_perm("Manufacturing Operation", manufacturing_operation)
 	return get_make_receive_entry_rows(manufacturing_operation)
 
 
@@ -5462,6 +5472,11 @@ def create_scrap_wo_stock_entry(se_data, request_id=None):
 	"""
 	if isinstance(se_data, str):
 		se_data = json.loads(se_data)
+	require_doc_perm(
+		"Manufacturing Operation", se_data.get("manufacturing_operation"), "write"
+	)
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
 
 	# The pre-flight reads the CLIENT's rows, so it must only gate a genuinely new
 	# receive. On a replay (same request_id) create_mr_wo_stock_entry short-circuits to
@@ -6618,6 +6633,7 @@ def get_mop_log_balance(manufacturing_operation):
 	Used by client-side code (Swap Metal, Make Receive Entry) as a replacement for
 	the removed mop_balance_table child table.
 	"""
+	require_doc_perm("Manufacturing Operation", manufacturing_operation)
 	return get_current_mop_balance_rows(
 		manufacturing_operation,
 		include_fields=[

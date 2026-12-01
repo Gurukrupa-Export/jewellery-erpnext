@@ -53,6 +53,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.utils import (
 	update_parent_details,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import (
 	get_serial_bom,
 	is_purchase_order_repair,
@@ -1019,6 +1020,7 @@ def get_item_type(item_code):
 
 @frappe.whitelist()
 def get_item_code(sales_order_item):
+	require_doctype_perm("Sales Order", "read")
 	return frappe.db.get_value("Sales Order Item", sales_order_item, "item_code")
 
 
@@ -1031,6 +1033,7 @@ def make_manufacturing_order(
 	service_type=None,
 	mp_context=None,
 ):
+	require_doctype_perm("Parent Manufacturing Order", "create")
 	so_det = so_det or {}
 	service_type = service_type or []
 	mp_context = mp_context or {}
@@ -1778,6 +1781,7 @@ def validate_mfg_date(self):
 
 @frappe.whitelist()
 def get_linked_stock_entries(pmo_name):
+	require_doc_perm("Parent Manufacturing Order", pmo_name)
 	StockEntry = frappe.qb.DocType("Stock Entry")
 	StockEntryDetail = frappe.qb.DocType("Stock Entry Detail")
 
@@ -1814,6 +1818,7 @@ def get_linked_stock_entries(pmo_name):
 
 @frappe.whitelist()
 def get_stock_summary(pmo_name):
+	require_doc_perm("Parent Manufacturing Order", pmo_name)
 	mwo = frappe.get_all(
 		"Manufacturing Work Order", {"manufacturing_order": pmo_name}, pluck="name"
 	)
@@ -1890,6 +1895,10 @@ def get_stock_summary(pmo_name):
 
 @frappe.whitelist()
 def add_hold_comment(doctype, docname, reason):
+	# Only the PMO form's Hold dialog calls this; refuse any other doctype.
+	if doctype != "Parent Manufacturing Order":
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	require_doc_perm(doctype, docname, "write")
 	frappe.logger().info(
 		f"add_hold_comment called with: {doctype}, {docname}, {reason}"
 	)
@@ -1913,7 +1922,7 @@ def hold_mop(self):
 			frappe.db.set_value(
 				"Manufacturing Operation", i["name"], "status", "Finished"
 			)
-			
+
 def _remote_error_message(response):
 	import json
 	"""Pull the readable message out of a Frappe error response."""
@@ -1935,8 +1944,9 @@ def _remote_error_message(response):
 	return "<br>".join(m for m in messages if m)
 
 def _create_cad_mwo_on_remote_site(to_site, fg_doc):
-	import requests
 	from urllib.parse import urlparse
+
+	import requests
 
 	# Accept a pasted desk URL (e.g. http://host:8001/app/manufacturing-work-order)
 	parsed = urlparse(to_site if "://" in to_site else f"http://{to_site}")
@@ -1976,6 +1986,8 @@ def _create_cad_mwo_on_remote_site(to_site, fg_doc):
 
 @frappe.whitelist()
 def create_mwo(pmo, doc, reason=None):
+	require_doc_perm("Parent Manufacturing Order", pmo)
+	require_doctype_perm("Manufacturing Work Order", "create")
 	refuse_while_blocked(pmo, _("No new work order can be created for it."))
 	cad_mwo = frappe.db.get_value(
 		"Manufacturing Work Order", {"manufacturing_order": pmo, "for_cad_cam": 1}

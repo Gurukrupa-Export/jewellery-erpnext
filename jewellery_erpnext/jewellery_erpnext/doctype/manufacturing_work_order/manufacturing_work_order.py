@@ -34,6 +34,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 from jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.serial_number_creator import (
 	create_snc_from_mwo_submit,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	get_item_from_attribute,
@@ -1881,6 +1882,8 @@ def _report_split_cancel(docname, user, message, ok):
 
 @frappe.whitelist()
 def create_split_work_order(docname, company, manufacturer, count=1):
+	require_doc_perm("Manufacturing Work Order", docname, "write")
+	require_doctype_perm("Manufacturing Work Order", "create")
 	validate_split_eligibility(docname)
 	# limit = cint(frappe.db.get_value("Manufacturing Setting", {"company", company}, "wo_split_limit"))
 	limit = cint(
@@ -1945,6 +1948,7 @@ def create_split_work_order(docname, company, manufacturer, count=1):
 
 @frappe.whitelist()
 def get_linked_stock_entries(mwo_name):  # MWO Details Tab code
+	require_doc_perm("Manufacturing Work Order", mwo_name)
 	StockEntryDetail = frappe.qb.DocType("Stock Entry Detail")
 	StockEntry = frappe.qb.DocType("Stock Entry")
 
@@ -2079,6 +2083,7 @@ def get_missing_photoshop_images(
 	actually enforces the rule, so a stale bundle can never let an unphotographed
 	work order through.
 	"""
+	require_doc_perm("Manufacturing Work Order", manufacturing_work_order)
 	if not manufacturing_work_order:
 		return {"check_required": False}
 

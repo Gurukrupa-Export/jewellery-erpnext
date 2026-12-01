@@ -3,11 +3,17 @@ import json
 import frappe
 from frappe.utils import flt
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+
 
 @frappe.whitelist()
 def get_summary_data(doc):
 	if isinstance(doc, str):
 		doc = json.loads(doc)
+	if doc.get("name") and frappe.db.exists("Employee IR", doc.get("name")):
+		require_doc_perm("Employee IR", doc.get("name"))
+	else:
+		require_doctype_perm("Employee IR", "read")
 	data = [
 		{
 			"gross_wt": 0,

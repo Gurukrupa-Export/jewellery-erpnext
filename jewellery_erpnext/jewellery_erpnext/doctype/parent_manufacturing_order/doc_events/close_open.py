@@ -57,6 +57,7 @@ from jewellery_erpnext.jewellery_erpnext.lock_order import (
 	lock_material_requests,
 	lock_work_orders,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import set_values_in_bulk
 
 PMO = "Parent Manufacturing Order"
@@ -1059,6 +1060,7 @@ def check_action(pmo, action):
 	A Close of a Close Requested PMO takes the Close request's reason (``request_reason``):
 	the form only confirms, with nothing to choose.
 	"""
+	require_doc_perm(PMO, pmo)
 	doc = frappe.get_doc(PMO, pmo)
 	_require_action(doc, action)
 	if action not in REASON_ACTIONS:
@@ -1159,6 +1161,7 @@ def apply_action(pmo, action, reason=None):
 	but keeps its flags, and the action's own handler adds the reason row in the same
 	transaction (on_workflow_state_change). A refused action therefore leaves no row.
 	"""
+	require_doc_perm(PMO, pmo, "write")
 	if action not in REASON_ACTIONS:
 		frappe.throw(_("{0} is not done with a reason.").format(frappe.bold(_(action))))
 	doc = frappe.get_doc(PMO, pmo)
@@ -1239,6 +1242,7 @@ def _require_bulk_action(action):
 @frappe.whitelist()
 def bulk_action_reasons(action):
 	"""The reasons MOP Settings offers for ``action``, for the list's bulk dialog."""
+	require_doctype_perm(PMO, "read")
 	_require_bulk_action(action)
 	return _configured_reasons(action)
 
@@ -1252,6 +1256,7 @@ def apply_bulk_action(pmos, action, reason=None):
 	refused, so one refusal does not undo the others. Up to BULK_NOW_LIMIT run here and the
 	result comes back; more run in a background job that reports to the user when done.
 	"""
+	require_doctype_perm(PMO, "write")
 	_require_bulk_action(action)
 	if isinstance(pmos, str):
 		pmos = frappe.parse_json(pmos)
@@ -1439,6 +1444,7 @@ def enqueue_close(pmo, reason=None):
 	The reason chosen for the Close is kept with the job and recorded when the PMO closes;
 	the Hold in between is part of the Close and gets no reason row of its own.
 	"""
+	require_doc_perm(PMO, pmo, "write")
 	doc = frappe.get_doc(PMO, pmo)
 	reason = _action_reason_for(doc, CLOSE, reason)
 	_require_action(doc, CLOSE)

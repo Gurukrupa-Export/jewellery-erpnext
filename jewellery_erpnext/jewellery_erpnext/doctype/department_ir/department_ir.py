@@ -33,6 +33,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	create_mop_log_for_department_ir,
 	get_last_mop_index,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import (
 	ensure_operation_not_in_use,
 	is_mwo_refined,
@@ -930,6 +931,7 @@ def create_operation_for_next_dept_new(ir_name, mwo, mop, next_department):
 
 @frappe.whitelist()
 def get_manufacturing_operations(source_name, target_doc=None):
+	require_doc_perm("Manufacturing Operation", source_name)
 	if not target_doc:
 		target_doc = frappe.new_doc("Department IR")
 	elif isinstance(target_doc, str):
@@ -963,6 +965,7 @@ def get_manufacturing_operations(source_name, target_doc=None):
 
 @frappe.whitelist()
 def department_receive_query(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Department IR", "select")
 	DIR = frappe.qb.DocType("Department IR")
 	DP = frappe.qb.DocType("Department IR")
 	query = (

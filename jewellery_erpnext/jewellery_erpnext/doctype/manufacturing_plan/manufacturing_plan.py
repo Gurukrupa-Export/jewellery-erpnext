@@ -32,6 +32,11 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	make_finding_without_so_order,
 	make_manufacturing_order,
 )
+from jewellery_erpnext.permissions import (
+	require_doc_perm,
+	require_docs_perm,
+	require_doctype_perm,
+)
 from jewellery_erpnext.utils import get_repair_order_design_bom
 
 # Sales Order fieldname -> Manufacturing Plan fieldname. The names differ because the Sales Order
@@ -660,6 +665,7 @@ class ManufacturingPlan(Document):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_pending_ppo_sales_order(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Sales Order", "select")
 	SalesOrder = frappe.qb.DocType("Sales Order")
 	SalesOrderItem = frappe.qb.DocType("Sales Order Item")
 
@@ -716,6 +722,7 @@ def get_pending_ppo_sales_order(doctype, txt, searchfield, start, page_len, filt
 def get_repair_pending_ppo_sales_order(
 	doctype, txt, searchfield, start, page_len, filters
 ):
+	require_doctype_perm("Sales Order", "select")
 	SalesOrder = frappe.qb.DocType("Sales Order")
 	SalesOrderItem = frappe.qb.DocType("Sales Order Item")
 
@@ -768,6 +775,13 @@ def get_details_to_append(source_names, target_doc=None):
 		target_doc = frappe.new_doc("Manufacturing Plan")
 	elif isinstance(target_doc, str):
 		target_doc = frappe.get_doc(json.loads(target_doc))
+	# get_items_for_production reads Sales Orders for these modes, Work Orders otherwise.
+	source_doctype = (
+		"Sales Order"
+		if target_doc.select_manufacture_order in ["Manufacturing", "Repair"]
+		else "Manufacturing Work Order"
+	)
+	require_docs_perm(source_doctype, source_names)
 	target_doc.docs_to_append = json.loads(source_names)
 	target_doc.get_items_for_production()
 	return target_doc
@@ -811,6 +825,7 @@ def finding_attribute_query(doctype, txt, searchfield, start, page_len, filters)
 
 	``filters`` carries ``fieldname`` (the column being searched) and ``selected``
 	({fieldname: value} for the row's other filled attributes)."""
+	require_doctype_perm("Manufacturing Plan", "write")
 	if isinstance(filters, str):
 		filters = json.loads(filters)
 	filters = filters or {}
@@ -923,6 +938,7 @@ def get_allowed_manufacture_orders():
 	"""The Select Manufacture Order options the session user may pick: those whose roles in
 	Manufacturing Setting include one of the user's. Manufacturing Setting is readable by
 	System Manager only, so the form asks here instead of reading the table."""
+	require_doctype_perm("Manufacturing Plan", "read")
 	option_roles = get_manufacture_order_roles()
 	user_roles = set(frappe.get_roles())
 	options = frappe.get_meta("Manufacturing Plan").get_options(
@@ -938,6 +954,7 @@ def get_allowed_manufacture_orders():
 @frappe.whitelist()
 def get_user_department():
 	"""Department of the session user's active Employee: where a Without-SO plan's orders start."""
+	require_doctype_perm("Manufacturing Plan", "read")
 	return frappe.db.get_value(
 		"Employee", {"user_id": frappe.session.user, "status": "Active"}, "department"
 	)
@@ -1156,6 +1173,7 @@ def create_subcontracting_order(doc):
 @frappe.whitelist()
 def get_cad_eligible_items(manufacturing_plan):
 	"""Item codes in this plan whose earliest Parent Manufacturing Order has no CAD/CAM MWO yet."""
+	require_doc_perm("Manufacturing Plan", manufacturing_plan)
 	item_codes = frappe.db.sql(
 		"""
 		SELECT DISTINCT item_code
@@ -1190,6 +1208,8 @@ def create_cad_mwo(manufacturing_plan, item_code, reason=None):
 	Attaches to the earliest Parent Manufacturing Order for (manufacturing_plan, item_code),
 	since CAD/CAM design work happens once per item, not once per unit.
 	"""
+	require_doc_perm("Manufacturing Plan", manufacturing_plan, "write")
+	require_doctype_perm("Manufacturing Work Order", "create")
 	pmo = frappe.db.get_value(
 		"Parent Manufacturing Order",
 		{"manufacturing_plan": manufacturing_plan, "item_code": item_code},
@@ -1212,6 +1232,8 @@ def create_cad_mwo_bulk(manufacturing_plan, item_codes, reason=None):
 	Each item is committed as soon as it succeeds, so one item lacking a Parent
 	Manufacturing Order doesn't roll back the items already created before it.
 	"""
+	require_doc_perm("Manufacturing Plan", manufacturing_plan, "write")
+	require_doctype_perm("Manufacturing Work Order", "create")
 	if isinstance(item_codes, str):
 		item_codes = json.loads(item_codes)
 
