@@ -145,6 +145,9 @@ PROBLEM_TRANSFER = "transfer_pending"
 PROBLEM_WEIGHT = "weight"
 PROBLEM_DRAFTS = "drafts"
 PROBLEM_STOCK = "stock"
+# A Refinery Work Order still holding material: returning work orders does not clear it, the
+# material has to be refined or moved out first, so a request cannot wait for it.
+PROBLEM_REFINERY = "refinery_material"
 REQUESTABLE_PROBLEMS = (
 	PROBLEM_DEPARTMENT,
 	PROBLEM_IN_PROGRESS,
@@ -761,8 +764,19 @@ def _problems(pmo_name, action, docs, stock=True):
 def _problem_list(pmo_name, action, docs, stock=True):
 	"""``_problems`` with the kind of each (PROBLEM_*): a request is offered only when every
 	one of them is a kind the work orders' return clears (REQUESTABLE_PROBLEMS)."""
+	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+		refinery_material_left,
+		refinery_mwo_names,
+	)
+
 	verb = _("placed on Hold") if action == HOLD else _("closed")
 	submitted = [r for r in docs.mwos.values() if cint(r.docstatus) == 1]
+	# A Refinery Work Order never leaves its refinery department and keeps its header weights at
+	# 0, so the Close's department and weight rules do not apply to it; a Close instead needs
+	# its material cleared (checked further down). A Hold freezes it like any other.
+	refinery = (
+		refinery_mwo_names([r.name for r in submitted]) if action == CLOSE else set()
+	)
 	problems = []
 
 	# Only a Close needs the work orders back in planning; a Hold may freeze them anywhere.
@@ -771,7 +785,9 @@ def _problem_list(pmo_name, action, docs, stock=True):
 		allowed = _planning_departments(
 			{r.department for r in submitted if r.department}
 		)
-		elsewhere = [r for r in submitted if r.department not in allowed]
+		elsewhere = [
+			r for r in submitted if r.department not in allowed and r.name not in refinery
+		]
 	if elsewhere:
 		message = _(
 			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the Manufacturing Plan and Management Department."
@@ -823,8 +839,23 @@ def _problem_list(pmo_name, action, docs, stock=True):
 		)
 
 	if action == CLOSE:
+		left = refinery_material_left([r for r in submitted if r.name in refinery])
+		if left:
+			problems.append(
+				(
+					PROBLEM_REFINERY,
+					_(
+						"PMO cannot be closed while its Refinery Work Order still holds material. Refine it or transfer it out first:"
+					)
+					+ _bullets(
+						_("{0} ({1} item rows)").format(name, count) for name, count in left
+					),
+				)
+			)
 		heavy = []
 		for r in submitted:
+			if r.name in refinery:
+				continue
 			# The header gross_wt is only written for FG work orders; the material on any
 			# other one sits on its current operation (see _validate_split_basics).
 			operation = docs.mops.get(r.manufacturing_operation)
