@@ -4168,8 +4168,10 @@ class RefiningEntry(Document):
 		if not self.auto_create_batch:
 			return None
 
-		item = frappe.get_doc("Item", item_code)
-		if not item.has_batch_no:
+		item = frappe.get_cached_value(
+			"Item", item_code, ["has_batch_no", "batch_number_series"], as_dict=True
+		)
+		if not item or not item.has_batch_no:
 			return None
 
 		batch = frappe.new_doc("Batch")

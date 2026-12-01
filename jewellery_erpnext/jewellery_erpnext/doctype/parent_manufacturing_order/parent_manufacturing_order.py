@@ -51,6 +51,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 	update_parent_details,
 )
 from jewellery_erpnext.utils import (
+	get_doc_values,
 	get_serial_bom,
 	is_purchase_order_repair,
 	update_existing,
@@ -1419,7 +1420,9 @@ def set_metal_tolerance_table(self):
 	bom = self.custom_tracking_bom
 	if not bom:
 		frappe.throw(_("BOM is missing"))
-	bom_doc = frappe.get_doc("Tracking Bom", bom)
+	bom_doc = get_doc_values(
+		"Tracking Bom", bom, ["gross_weight", "metal_and_finding_weight"]
+	)
 
 	# Rebuilt from scratch on every run. The table carries no no_copy, so an amended PMO
 	# arrives holding the previous document's rows and would otherwise accumulate a

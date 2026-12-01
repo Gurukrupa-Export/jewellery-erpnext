@@ -225,10 +225,11 @@ def on_cancel(self, method):
 			tb = frappe.get_doc("Tracking Bom", row.custom_tracking_bom)
 			if tb.docstatus == 1:
 				tb.cancel()
-		# Also handle legacy BOM references
+		# Also handle legacy BOM references.
+		# The BOM is NOT deactivated: the old code loaded it and set is_active = 0 but never
+		# saved, so the load was wasted. Whether a cancel should deactivate the BOM is a
+		# business decision, not made here.
 		if row.bom:
-			bom = frappe.get_doc("BOM", row.bom)
-			bom.is_active = 0
 			row.bom = ""
 	# cancel_bom(self)
 	validate_snc(self)
@@ -3298,10 +3299,11 @@ def submit_bom(self):
 
 
 def cancel_bom(self):
+	# The BOM is NOT deactivated: the old code loaded it and set is_active = 0 but never
+	# saved, so the load was wasted. Whether a cancel should deactivate the BOM is a
+	# business decision, not made here.
 	for row in self.items:
 		if row.bom:
-			bom = frappe.get_doc("BOM", row.bom)
-			bom.is_active = 0
 			row.bom = ""
 
 

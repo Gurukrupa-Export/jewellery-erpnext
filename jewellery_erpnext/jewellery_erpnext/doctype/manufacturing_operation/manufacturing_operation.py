@@ -36,6 +36,7 @@ from jewellery_erpnext.refining.constants import BATCH_TYPE_UNUSED
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	clamp_negative_balance,
+	get_doc_values,
 	set_values_in_bulk,
 	update_existing,
 )
@@ -923,8 +924,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 	if not pmo_det.qty:
 		frappe.throw(f"{pmo_det.name} : Have {pmo_det.qty} Cannot Create Stock Entry")
 
-	get_item_doc = frappe.get_doc("Item", pmo_det.item_code)
-	if get_item_doc.has_serial_no == 0:
+	# A missing Item reads as falsy, so it still fails here as it did under get_doc.
+	if not frappe.get_cached_value("Item", pmo_det.item_code, "has_serial_no"):
 		frappe.throw(
 			f"The Item {pmo_det.name} does not have Serial No plese check item master"
 		)
@@ -3995,7 +3996,11 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	available_to_receive_qty = sre_remaining; ``create_mr_wo_stock_entry``
 	already silences the MOP cap when ``mop_data_present`` is False.
 	"""
-	mo = frappe.get_doc("Manufacturing Operation", manufacturing_operation)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		manufacturing_operation,
+		["department", "manufacturing_work_order"],
+	)
 
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
@@ -4628,7 +4633,17 @@ def create_mr_wo_stock_entry(
 	if not mo_name:
 		frappe.throw(_("Manufacturing Operation is required"))
 
-	mo = frappe.get_doc("Manufacturing Operation", mo_name)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		mo_name,
+		[
+			"name",
+			"status",
+			"department",
+			"manufacturing_order",
+			"manufacturing_work_order",
+		],
+	)
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
 	if mo.status == "Finished":

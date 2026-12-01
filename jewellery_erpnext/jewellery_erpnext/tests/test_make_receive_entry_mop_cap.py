@@ -21,6 +21,8 @@ dispatcher on `frappe.db.get_all` that switches on doctype.
 
 from unittest.mock import MagicMock, patch
 
+import unittest
+
 import frappe
 from frappe.tests import IntegrationTestCase
 
@@ -34,6 +36,25 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	get_available_qty_pcs_for_mop_item,
 	get_mop_transfer_pcs_rows,
 )
+
+
+from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
+	manufacturing_operation as _mo_module,
+)
+
+
+def setUpModule():
+	"""The code under test reads a few header fields through ``get_doc_values()`` instead
+	of a full ``frappe.get_doc()``. These tests stub ``frappe.get_doc`` per case, so route
+	the helper through that stub: every case keeps exactly the document it set up."""
+
+	def _via_get_doc(doctype, name, fields):
+		doc = _mo_module.frappe.get_doc(doctype, name)
+		return frappe._dict({field: getattr(doc, field, None) for field in fields})
+
+	patcher = patch.object(_mo_module, "get_doc_values", side_effect=_via_get_doc)
+	patcher.start()
+	unittest.addModuleCleanup(patcher.stop)
 
 
 def _make_mo(name="MOP-1", mwo="MWO-1", department="DEPT-1", status="WIP"):

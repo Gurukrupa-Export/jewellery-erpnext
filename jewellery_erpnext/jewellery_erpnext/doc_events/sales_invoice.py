@@ -10,6 +10,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	_calculate_diamond_amount,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.quotation import update_totals
+from jewellery_erpnext.utils import get_doc_values
 
 
 def _so_gold_rate_changed(si_gold_rate, sales_order):
@@ -490,7 +491,9 @@ def on_submit(self, method):
 			if row.item_code == "Subcontracting Charges":
 				return
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			# Only these two BOM fields are read (metal_touch from the LAST row, after the
+			# loop), so fetch them instead of the whole BOM with all its child tables.
+			bom_doc = get_doc_values("BOM", row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += bom_doc.making_charge
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -570,7 +573,8 @@ def on_submit(self, method):
 		for row in self.items:
 			if not row.bom:
 				continue
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			# Only certification_amount is read: fetch it, not the whole BOM.
+			bom_doc = get_doc_values("BOM", row.bom, ["certification_amount"])
 			if bom_doc.certification_amount and separate_hallmarking_invoice:
 				custom_item, hsn_code, uom = frappe.db.get_value(
 					"E Invoice Item",

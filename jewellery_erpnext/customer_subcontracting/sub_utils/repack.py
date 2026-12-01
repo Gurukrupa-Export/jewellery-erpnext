@@ -288,9 +288,15 @@ def process_repack_settlement(
 def create_gold_repack_entry(
 	source_batch, target_batch, qty, source_customer, reference_log, source_warehouse
 ):
-	source_batch_doc = frappe.get_doc("Batch", source_batch)
+	from jewellery_erpnext.utils import get_doc_values
 
-	target_batch_doc = frappe.get_doc("Batch", target_batch)
+	source_batch_doc = get_doc_values(
+		"Batch", source_batch, ["item", "custom_inventory_type"]
+	)
+
+	target_batch_doc = get_doc_values(
+		"Batch", target_batch, ["item", "custom_customer", "custom_inventory_type"]
+	)
 	target_qty = qty
 
 	se = frappe.new_doc("Stock Entry")
@@ -431,7 +437,13 @@ def validate_pending_repack_before_submit(doc):
 
 
 def process_pending_repack_for_mwo(doc_name):
-	doc = frappe.get_doc("Manufacturing Work Order", doc_name)
+	from jewellery_erpnext.utils import get_doc_values
+
+	doc = get_doc_values(
+		"Manufacturing Work Order",
+		doc_name,
+		["customer", "department", "manufacturing_order"],
+	)
 
 	customer = doc.customer
 
