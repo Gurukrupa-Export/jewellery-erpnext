@@ -1942,7 +1942,9 @@ def _create_cad_mwo_on_remote_site(to_site, fg_doc):
 	to_site = f"{parsed.scheme}://{parsed.netloc}"
 
 	api_key = frappe.db.get_single_value("Data Migration in KGGK", "api_key")
-	api_secret = frappe.db.get_single_value("Data Migration in KGGK", "api_secret")
+	# api_secret = frappe.db.get_single_value("Data Migration in KGGK", "api_secret")
+	migration_settings = frappe.get_single("Data Migration in KGGK")
+	api_secret = migration_settings.get_password("api_secret")
 	url = f"{to_site}/api/method/gke_customization.gke_order_forms.doc_events.manufacturing_work_order.create_cad_mwo"
 	payload = fg_doc.as_dict(convert_dates_to_str=True)
 	try:
