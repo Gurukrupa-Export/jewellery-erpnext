@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import frappe
+import json
 from erpnext.controllers.item_variant import create_variant, get_variant
 from frappe import _
 from frappe.model import no_value_fields, table_fields
