@@ -63,21 +63,18 @@ frappe.ui.form.on("Department IR", {
 	},
 	receive_against(frm) {
 		if (frm.doc.receive_against) {
-			frappe.call({
-				method: "jewellery_erpnext.utils.db_get_value",
-				args: {
-					doctype: "Department IR",
-					docname: frm.doc.receive_against,
-					fields: ["current_department", "next_department"],
-				},
-				callback(r) {
+			frappe.db
+				.get_value("Department IR", frm.doc.receive_against, [
+					"current_department",
+					"next_department",
+				])
+				.then((r) => {
 					var value = r.message;
 					frm.set_value({
 						previous_department: value.current_department,
 						current_department: value.next_department,
 					});
-				},
-			});
+				});
 			frappe.call({
 				method: "get_manufacturing_operations_from_department_ir",
 				doc: frm.doc,
