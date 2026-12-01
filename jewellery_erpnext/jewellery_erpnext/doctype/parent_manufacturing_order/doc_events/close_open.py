@@ -1319,7 +1319,15 @@ def _apply_one(pmo, action, reason):
 
 def _run_bulk_action_job(pmos, action, reason, user):
 	"""Background half of apply_bulk_action: the same run, reported in a popup and the bell."""
+	previous_user = frappe.session.user
 	frappe.set_user(user)
+	try:
+		_run_bulk_action_job_as_user(pmos, action, reason, user)
+	finally:
+		frappe.set_user(previous_user)
+
+
+def _run_bulk_action_job_as_user(pmos, action, reason, user):
 	result = _run_bulk_action(pmos, action, reason)
 	frappe.publish_realtime(
 		"msgprint",
@@ -1634,8 +1642,17 @@ def _close_with_stock(pmo, requested_by):
 	with what is done, and Close again carries on from there.
 	"""
 	# Frappe re-runs a job that hit 1205/1213 without its user -- as Administrator, which would
-	# skip the permission checks every cancel makes.
+	# skip the permission checks every cancel makes. The caller's user is restored afterwards
+	# so nothing run later in this process inherits the requester's session.
+	previous_user = frappe.session.user
 	frappe.set_user(requested_by)
+	try:
+		_close_with_stock_as_user(pmo, requested_by)
+	finally:
+		frappe.set_user(previous_user)
+
+
+def _close_with_stock_as_user(pmo, requested_by):
 	done, current = [], pmo
 	try:
 		doc = frappe.get_doc(PMO, pmo, for_update=True)

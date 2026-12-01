@@ -1390,8 +1390,13 @@ class TestCloseJob(_Base):
 			patch("frappe.db.rollback") as rollback,
 			patch("frappe.log_error"),
 		):
+			previous_user = frappe.session.user
 			close_open._close_with_stock("PMO-1", "planner@example.com")
-		set_user.assert_called_once_with("planner@example.com")
+		# Runs as the requester, then hands the session back to whoever ran it.
+		self.assertEqual(
+			[c.args for c in set_user.call_args_list],
+			[("planner@example.com",), (previous_user,)],
+		)
 		return frappe._dict(
 			request=request,
 			entry=entry,

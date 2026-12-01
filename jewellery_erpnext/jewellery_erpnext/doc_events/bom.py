@@ -504,7 +504,11 @@ def validate_rating(self):
 					break
 
 		except ValueError:
-			frappe.msgprint(f"Skipping invalid range value: {range_text}")
+			frappe.msgprint(
+				_("Skipping invalid range value: {0}").format(
+					frappe.utils.escape_html(range_text or "")
+				)
+			)
 
 
 def calculate_metal_qty(self):

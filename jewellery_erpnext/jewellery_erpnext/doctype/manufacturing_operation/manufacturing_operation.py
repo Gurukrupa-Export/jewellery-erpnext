@@ -1335,7 +1335,11 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 		hour_rate = ws.hour_rate if ws else 0
 
 		if not ws and employee:
-			frappe.msgprint(f"No workstation found for employee: {employee}")
+			frappe.msgprint(
+				_("No workstation found for employee: {0}").format(
+					frappe.utils.escape_html(employee)
+				)
+			)
 
 		operating_cost = (hour_rate / 60) * (total_minutes or 0)
 		total_operating_cost += operating_cost
@@ -2117,7 +2121,11 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 				hour_rate = 0
 				workstation_name = ""
 				if employee:
-					frappe.msgprint(f"No workstation found for employee: {employee}")
+					frappe.msgprint(
+						_("No workstation found for employee: {0}").format(
+							frappe.utils.escape_html(employee)
+						)
+					)
 
 			if not workstation_name:
 				continue
@@ -4751,7 +4759,9 @@ def _receive_tolerance(precision=None):
 	intentional.
 	"""
 	if precision is None:
-		precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
+		precision = cint(
+			frappe.db.get_single_value("System Settings", "float_precision")
+		)
 	return 0.5 * 10**-precision if precision else 0.0001
 
 
