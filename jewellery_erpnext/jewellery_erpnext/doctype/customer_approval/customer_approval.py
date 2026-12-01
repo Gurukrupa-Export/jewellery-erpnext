@@ -5,6 +5,8 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+
 
 class CustomerApproval(Document):
 	def before_save(self):
@@ -29,6 +31,7 @@ class CustomerApproval(Document):
 
 @frappe.whitelist()
 def get_stock_entry_data(stock_entry_reference):
+	require_doc_perm("Stock Entry", stock_entry_reference)
 	doc = frappe.get_doc("Stock Entry", stock_entry_reference)
 
 	quantities = dict(quantity_calculation(stock_entry_reference))
@@ -49,6 +52,7 @@ def get_stock_entry_data(stock_entry_reference):
 
 @frappe.whitelist()
 def get_items_filter(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Item", "select")
 	stock_entry_reference = filters["stock_entry_reference"]
 	result = quantity_calculation(stock_entry_reference)
 	return result
@@ -56,6 +60,7 @@ def get_items_filter(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def quantity_calculation(stock_entry_reference):
+	require_doc_perm("Stock Entry", stock_entry_reference)
 	StockEntryDetail = frappe.qb.DocType("Stock Entry Detail")
 	StockEntry = frappe.qb.DocType("Stock Entry")
 
@@ -127,6 +132,7 @@ def quantity_calculation(stock_entry_reference):
 
 @frappe.whitelist()
 def serial_no_filter(stock_entry_reference):
+	require_doc_perm("Stock Entry", stock_entry_reference)
 	StockEntryDetail = frappe.qb.DocType("Stock Entry Detail")
 	StockEntry = frappe.qb.DocType("Stock Entry")
 
@@ -207,6 +213,7 @@ def serial_no_filter(stock_entry_reference):
 
 @frappe.whitelist()
 def get_bom_no(serial_no):
+	require_doctype_perm("BOM", "read")
 	result = frappe.get_value("BOM", {"tag_no": serial_no}, ["name", "gross_weight"])
 	if result:
 		name, gross_weight = result

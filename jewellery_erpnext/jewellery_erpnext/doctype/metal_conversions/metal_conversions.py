@@ -59,6 +59,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.doc_events.ut
 	update_batch_details,
 	update_source_betch,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 
 #: The Stock Entry Type every conversion voucher is booked under.
 CONVERSION_SE_TYPE = "Repack-Metal Conversion"
@@ -1488,6 +1489,7 @@ def _alloy_pool(self, qty):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_filtered_batches(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Batch", "select")
 	data = get_batch_no(doctype, txt, searchfield, start, page_len, filters)
 	return data
 
@@ -1501,6 +1503,7 @@ def get_source_batches(doctype, txt, searchfield, start, page_len, filters):
 	(point 4), a Finding target (point 1), a melting loss or a chain conversion -- so they
 	are not selectable.
 	"""
+	require_doctype_perm("Batch", "select")
 	if not filters.get("item_code"):
 		return []
 	batches = get_batch_no(doctype, txt, searchfield, start, page_len, filters)

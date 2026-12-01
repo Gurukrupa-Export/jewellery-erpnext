@@ -7,6 +7,7 @@ from frappe.utils import cint, flt
 from jewellery_erpnext.customer_subcontracting.customer_goods_eligibility import (
 	can_be_customer_goods,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 from jewellery_erpnext.refining.constants import (
 	BATCH_TYPE_UNUSED,
 	CONSOLIDATED_REFINING_TYPES,
@@ -229,6 +230,7 @@ def resolve_refining_defaults(company=None, department=None, refining_type=None)
 	* ``refinery_flow`` — whether that department runs the Refinery Flow.
 	* ``warehouse`` / ``warehouse_type`` — the Source Department's warehouse for the type.
 	"""
+	require_doctype_perm("Refining Entry", "read")
 	out = {
 		"is_external": 1 if is_external_refining_company(company) else None,
 		"refining_department": get_refinery_department(company),
@@ -251,6 +253,7 @@ def resolve_refining_defaults(company=None, department=None, refining_type=None)
 def get_refining_consumable_items():
 	"""The refining consumables a department can send with its scrap (REF-* stock items of the
 	Refining Scrap / Refining Chemical groups; the non-stock service item is left out)."""
+	require_doctype_perm("Item", "read")
 	return frappe.get_all(
 		"Item",
 		filters={

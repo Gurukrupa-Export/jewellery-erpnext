@@ -9,6 +9,7 @@ from frappe.utils import cint, flt
 from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority import (
 	stamp_produce_rows_from_consumes,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import get_item_from_attribute
 
 
@@ -428,6 +429,9 @@ def create_stock_entries(
 	metal_purity,
 	metal_colour=None,
 ):
+	require_doc_perm("Main Slip", main_slip, "write")
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
 	item = get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour)
 	if not item:
 		frappe.throw(_("No Item found for selected atrributes in main slip"))
@@ -577,6 +581,9 @@ def create_process_loss(
 	inventory_type,
 	customer=None,
 ):
+	require_doc_perm("Main Slip", main_slip, "write")
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
 	qty = flt(qty, 3)
 	metal_loss = flt(metal_loss, 3)
 
@@ -971,6 +978,7 @@ def create_loss_item(item, item_attr_dict):
 
 @frappe.whitelist()
 def get_any_item_from_attribute(variant_of, attributes):
+	require_doctype_perm("Item", "read")
 	Item = frappe.qb.DocType("Item")
 	ItemVariantAttribute = frappe.qb.DocType("Item Variant Attribute")
 	conditions = []

@@ -13,6 +13,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.doc_events.
 from jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip import (
 	get_item_loss_item,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 
 # The single attribute a conversion is allowed to change between source and target.
 GEMSTONE_PR_ATTRIBUTE = "Gemstone PR"
@@ -433,6 +434,7 @@ def make_gemstone_stock_entry(self):
 
 @frappe.whitelist()
 def get_loss_item(company, souce_item, loss_type=None):
+	require_doctype_perm("Item", "read")
 	return get_item_loss_item(company, souce_item, "G", loss_type)
 
 
@@ -746,5 +748,6 @@ def validate_gemstone_item(self):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_filtered_batches(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Batch", "select")
 	data = get_batch_no(doctype, txt, searchfield, start, page_len, filters)
 	return data
