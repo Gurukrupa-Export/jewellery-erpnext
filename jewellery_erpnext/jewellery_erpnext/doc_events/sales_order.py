@@ -18,6 +18,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
+from jewellery_erpnext.permissions import require_docs_perm, require_doctype_perm
 
 # Companies allowed to use Sales Type "Hybrid" (3% on company-owned material +
 # 5% on customer-supplied material within the same BOM). Extend this tuple to
@@ -2831,12 +2832,14 @@ def fill_items_from_serial_no(serial_nos):
 
 @frappe.whitelist()
 def get_customer_approval_data(customer_approval_data):
+	require_doctype_perm("Sales Order", "write")
 	doc = frappe.get_doc("Customer Approval", customer_approval_data)
 	return doc
 
 
 @frappe.whitelist()
 def customer_approval_filter(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Sales Order", "write")
 	CustomerApproval = frappe.qb.DocType("Customer Approval")
 	StockEntry = frappe.qb.DocType("Stock Entry")
 
@@ -4108,6 +4111,8 @@ def fetch_sales_type_from_quotation(doc, method=None):
 
 @frappe.whitelist()
 def make_sales_order_batch(sales_orders, target_doc=None):
+	require_doctype_perm("Sales Order", "create")
+	require_docs_perm("Sales Order", sales_orders)
 	if isinstance(sales_orders, str):
 		sales_orders = json.loads(sales_orders)
 

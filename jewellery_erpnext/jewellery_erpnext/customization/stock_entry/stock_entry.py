@@ -44,6 +44,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry import (
 	custom_get_bom_scrap_material,
 	custom_get_scrap_items_from_job_card,
 )
+from jewellery_erpnext.permissions import require_doc_perm
 from jewellery_erpnext.utils import bulk_map
 
 
@@ -467,6 +468,8 @@ class CustomStockEntry(StockEntry):
 def get_html_data(doc):
 	if isinstance(doc, str):
 		doc = json.loads(doc)
+	name = doc.get("name")
+	require_doc_perm("Stock Entry", name if name and frappe.db.exists("Stock Entry", name) else None)
 	itemwise_data = {}
 	for row in doc.get("items"):
 		row = frappe._dict(row)

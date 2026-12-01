@@ -17,6 +17,8 @@ from frappe.utils import (
     now_datetime,
 )
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 
 class SketchOrderForm(Document):
     def validate(self):
@@ -263,6 +265,7 @@ def create_purchase_order(doc):
 
 @frappe.whitelist()
 def get_customer_orderType(customer_code):
+    require_doc_perm("Customer", customer_code)
     OrderType = DocType("Order Type")
     return (
         frappe.qb.from_(OrderType)

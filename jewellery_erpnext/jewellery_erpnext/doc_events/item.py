@@ -5,6 +5,8 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+
 
 def before_validate(self, method):
 	add_item_attributes(self)
@@ -193,7 +195,7 @@ def get_allowed_attribute_values(item_attribute, txt="", selected=None):
 	the Gemstone Type already selected in the dialog.
 	"""
 	if not frappe.has_permission("Item"):
-		frappe.throw(_("No Permission"))
+		frappe.throw(_("No Permission"), frappe.PermissionError)
 
 	selected = frappe.parse_json(selected) or {}
 	values = frappe.get_all(
@@ -217,6 +219,7 @@ def get_allowed_attribute_values(item_attribute, txt="", selected=None):
 @frappe.whitelist()
 def get_blocked_attributes(selected=None):
 	"""Attributes whose selected value is blocked by the selected Gemstone Type."""
+	require_doctype_perm("Item", "read")
 	selected = frappe.parse_json(selected) or {}
 	blocked = get_not_allowed_attribute_values(selected)
 	return [
@@ -267,6 +270,7 @@ def get_variant(
 	Create would make a new one -- are blocked values rejected, so the message
 	shows while the dialog is still open.
 	"""
+	require_doc_perm("Item", template)
 	from erpnext.controllers.item_variant import get_variant as erpnext_get_variant
 
 	existing = erpnext_get_variant(
@@ -321,6 +325,8 @@ def set_attribute_and_value_in_description(self):
 def calculate_item_wt_details(doc, bom=None, item=None):
 	if isinstance(doc, str):
 		doc = json.loads(doc)
+	name = doc.get("name")
+	require_doc_perm("Item", name if name and frappe.db.exists("Item", name) else None)
 	if "cad_weight" not in doc:
 		frappe.throw(_("CAD Weight is required to calculate estimated weights."))
 	settings = frappe.get_doc("Jewellery Settings")

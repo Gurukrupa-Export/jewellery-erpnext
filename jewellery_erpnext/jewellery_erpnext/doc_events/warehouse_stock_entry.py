@@ -75,6 +75,7 @@ from jewellery_erpnext.jewellery_erpnext.lock_order import (
 	lock_bins,
 	preallocate_series_for_docs,
 )
+from jewellery_erpnext.permissions import require_doc_perm
 
 MATERIAL_TRANSFER = "Material Transfer"
 # Ledger-invisible transfer type used for the MSL transfer legs (issue + receive-return). Absent
@@ -287,6 +288,7 @@ def _refresh_tracking(warehouse):
 @frappe.whitelist()
 def get_receivable_items(warehouse):
 	"""Live ``[{item_code, pending_qty}]`` (pending > 0) to seed the Receive dialog grid."""
+	require_doc_perm("Warehouse", warehouse)
 	_validate_msl_warehouse(warehouse)
 	prec = _se_precision()
 	rows = get_warehouse_item_tracking({"warehouse": warehouse})

@@ -32,6 +32,8 @@ from frappe.utils import (
 	today,
 )
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 # Stock Entry types that represent a booked loss (not a return).
 LOSS_STOCK_ENTRY_TYPES = ("Process Loss",)
 
@@ -398,6 +400,7 @@ def recalculate_msl_tracking(warehouse):
 	mutation — so the maintained copy cannot drift. Bypasses the MSL guards
 	(``ignore_msl_guards``) since this is a system-driven derived-cache write.
 	"""
+	require_doc_perm("Warehouse", warehouse)
 	if not is_msl_warehouse(warehouse):
 		return 0
 

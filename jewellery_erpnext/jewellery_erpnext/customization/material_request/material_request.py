@@ -11,6 +11,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.material_request.utils.pr
 from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.transit import (
 	has_non_transit_target,
 )
+from jewellery_erpnext.permissions import require_doc_perm
 
 
 # Not whitelisted (removed with process control, GK-PROC-0014): the only caller is the Transfer
@@ -458,6 +459,7 @@ def make_department_mop_stock_entry(self, **kwargs):
 
 @frappe.whitelist()
 def get_pmo_data(source_name, target_doc=None):
+	require_doc_perm("Parent Manufacturing Order", source_name)
 	def set_missing_values(source, target):
 		MR = frappe.qb.DocType("Stock Entry")
 		MRI = frappe.qb.DocType("Stock Entry Detail")

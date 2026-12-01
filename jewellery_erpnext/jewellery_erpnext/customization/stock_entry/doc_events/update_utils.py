@@ -1,6 +1,8 @@
 import frappe
 from frappe.model.mapper import get_mapped_doc
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 
 def update_main_slip_se_details(
 	doc, stock_entry_type, se_row, warehouse_data, is_cancelled=False
@@ -138,6 +140,7 @@ def update_main_slip_se_details(
 
 @frappe.whitelist()
 def make_stock_in_entry(source_name, target_doc=None):
+	require_doc_perm("Parent Manufacturing Order", source_name)
 	def set_missing_values(source, target):
 		material_request = frappe.db.get_value(
 			"Material Request", {"manufacturing_order": source_name}
