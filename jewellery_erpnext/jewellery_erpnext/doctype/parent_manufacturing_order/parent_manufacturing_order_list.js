@@ -98,7 +98,7 @@ function bulk_message(action, count) {
 		);
 	}
 	return __(
-		"Close {0} Parent Manufacturing Orders? Each goes through the same checks as on its form: one whose work orders are not back in Manufacturing Plan & Management with no metal goes to Close Requested instead, and one whose Material Requests moved stock is closed in the background after its Stock Entries are cancelled.",
+		"Close {0} Parent Manufacturing Orders? Each goes through the same checks as on its form: one whose work orders are not back in the Close Department of MOP Settings with no metal goes to Close Requested instead, and one whose Material Requests moved stock is closed in the background after its Stock Entries are cancelled.",
 		[count]
 	);
 }
