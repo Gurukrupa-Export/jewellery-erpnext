@@ -2601,6 +2601,111 @@ class TestCancelAllLinked(UnitTestCase):
 			["TB-CANCELLED", "TB-SHARED-ACTIVE"],
 		)
 
+	def _clear_other_quotation_boms(self, rows, holders):
+		from jewellery_erpnext.jewellery_erpnext.doc_events import quotation
+
+		doc = SimpleNamespace(name="QTN-COPY", items=rows)
+		with (
+			patch.object(quotation.frappe, "get_all", return_value=holders) as get_all,
+			patch.object(quotation.frappe, "msgprint") as msgprint,
+		):
+			quotation.clear_tracking_boms_of_other_quotations(doc)
+		return get_all, msgprint
+
+	def test_duplicated_quotation_drops_tracking_boms_of_the_original(self):
+		# QTN-00465 was a Duplicate of QTN-00454 and carried its Tracking BOMs; its Sales Order
+		# then took them over and left the original order's PMOs on a cancelled Sales Order.
+		rows = [
+			frappe._dict(
+				idx=1, custom_tracking_bom="TB-ORIG", creation="2026-11-26 11:51:36"
+			),
+			frappe._dict(
+				idx=2, custom_tracking_bom="TB-OWN", creation="2026-11-26 11:51:36"
+			),
+			frappe._dict(idx=3, custom_tracking_bom="TB-ORIG-2", creation=None),
+		]
+		holders = [
+			frappe._dict(
+				parent="QTN-ORIG",
+				custom_tracking_bom="TB-ORIG",
+				creation="2026-11-23 11:40:21",
+			),
+			frappe._dict(
+				parent="QTN-ORIG",
+				custom_tracking_bom="TB-ORIG-2",
+				creation="2026-11-23 11:40:21",
+			),
+		]
+		get_all, msgprint = self._clear_other_quotation_boms(rows, holders)
+
+		self.assertEqual([r.custom_tracking_bom for r in rows], [None, "TB-OWN", None])
+		filters = get_all.call_args.kwargs["filters"]
+		self.assertEqual(filters["parent"], ["!=", "QTN-COPY"])
+		self.assertEqual(filters["docstatus"], ["!=", 2])
+		self.assertIn("QTN-ORIG", msgprint.call_args.args[0])
+
+	def test_oldest_quotation_keeps_its_tracking_bom(self):
+		# The original saved again must not lose its Tracking BOM to the newer copy.
+		rows = [
+			frappe._dict(
+				idx=1, custom_tracking_bom="TB-ORIG", creation="2026-11-23 11:40:21"
+			)
+		]
+		holders = [
+			frappe._dict(
+				parent="QTN-COPY-2",
+				custom_tracking_bom="TB-ORIG",
+				creation="2026-11-26 11:51:36",
+			)
+		]
+		_get_all, msgprint = self._clear_other_quotation_boms(rows, holders)
+
+		self.assertEqual(rows[0].custom_tracking_bom, "TB-ORIG")
+		msgprint.assert_not_called()
+
+	def test_sales_order_refuses_tracking_bom_of_a_submitted_order(self):
+		from jewellery_erpnext.jewellery_erpnext.doc_events import sales_order
+
+		rows = [
+			frappe._dict(idx=1, custom_tracking_bom="TB-SHARED"),
+			frappe._dict(idx=2, custom_tracking_bom="TB-SHARED"),
+			frappe._dict(idx=3, custom_tracking_bom="TB-OWN"),
+		]
+		doc = SimpleNamespace(name="SO-COPY", items=rows)
+		with patch.object(
+			sales_order.frappe,
+			"get_all",
+			return_value=[
+				frappe._dict(parent="SO-ORIG", custom_tracking_bom="TB-SHARED")
+			],
+		) as get_all:
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				sales_order.validate_tracking_bom_not_shared(doc)
+
+		message = str(ctx.exception)
+		self.assertIn("Row #1", message)
+		self.assertIn("Row #2", message)
+		self.assertNotIn("Row #3", message)
+		self.assertIn("SO-ORIG", message)
+		filters = get_all.call_args.kwargs["filters"]
+		# A draft made from the same Quotation and left behind must not block its replacement.
+		self.assertEqual(filters["docstatus"], 1)
+		self.assertEqual(filters["parent"], ["!=", "SO-COPY"])
+
+	def test_sales_order_with_its_own_tracking_boms_passes(self):
+		from jewellery_erpnext.jewellery_erpnext.doc_events import sales_order
+
+		doc = SimpleNamespace(
+			name="SO-1",
+			items=[
+				frappe._dict(idx=1, custom_tracking_bom="TB-1"),
+				frappe._dict(idx=2, custom_tracking_bom="TB-1"),
+				frappe._dict(idx=3, custom_tracking_bom=None),
+			],
+		)
+		with patch.object(sales_order.frappe, "get_all", return_value=[]):
+			sales_order.validate_tracking_bom_not_shared(doc)
+
 	def test_ir_rows_on_reverted_operations_are_refused(self):
 		from jewellery_erpnext import utils
 

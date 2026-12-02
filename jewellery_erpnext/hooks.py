@@ -134,7 +134,11 @@ doc_events = {
 		# the job's, the worker holds that exact operation, the acting user has access. Plain
 		# reads on save; locking reads at submit / cancel, which also mark this document as
 		# checked for the Stock Entries it makes in the same request.
-		"validate": "jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_employee_ir",
+		"validate": [
+			# The stored Process is always the Operation's (the form may choose a Process first).
+			"jewellery_erpnext.jewellery_erpnext.doc_events.process_control.set_employee_ir_process",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_employee_ir",
+		],
 		"before_save": [_EOD_LOCK_VALIDATOR, _RECON_WINDOW_MOVEMENT_VALIDATOR],
 		"before_submit": [
 			_EOD_LOCK_VALIDATOR,
@@ -162,6 +166,8 @@ doc_events = {
 			"jewellery_erpnext.jewellery_erpnext.doctype.department_ir.doc_events.product_tolerance.validate_product_tolerance",
 			# An Issue into a process-controlled department names its destination process.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.process_control.validate_department_ir_destination",
+			# A Receive shows each work order's process before the Issue (display only).
+			"jewellery_erpnext.jewellery_erpnext.doc_events.process_control.fill_department_ir_receive_processes",
 			# Source side out of a controlled department; receiving authority into one.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_department_ir",
 		],
@@ -567,11 +573,16 @@ doc_events = {
 		"before_validate": [
 			# A Material Request of a PMO on Hold or Closed cannot be saved or moved on.
 			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.refuse_material_request_while_blocked",
-			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_validate",
+			# Ahead of before_validate, which back-fills row warehouses and pure qty: the guard
+			# must compare only what the caller sent.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.guard_non_system_manager_field_edits",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_validate",
 		],
 		"before_update_after_submit": [
 			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.refuse_material_request_while_blocked",
+			# Covers the allow_on_submit item fields (Required By, BOM No ...); Frappe itself
+			# refuses every other field once submitted.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.guard_non_system_manager_field_edits",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_update_after_submit",
 		],
 		"validate": "jewellery_erpnext.jewellery_erpnext.doc_events.material_request.create_stock_entry",
