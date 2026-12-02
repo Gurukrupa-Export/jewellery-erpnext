@@ -41,6 +41,10 @@ from jewellery_erpnext.utils import (
 
 
 class ManufacturingWorkOrder(Document):
+	def _validate_links(self):
+		if self.department == "Computer Aided Designing - GEPL":
+			return
+		super()._validate_links()
 	def autoname(self):
 		if not getattr(self, "metal_purity", None):
 			filters = {"parent": self.manufacturer, "metal_touch": self.metal_touch}
