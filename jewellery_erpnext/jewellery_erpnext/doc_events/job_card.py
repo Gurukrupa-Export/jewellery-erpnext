@@ -1023,29 +1023,6 @@ def get_wastages_from_prev_combined_jc(self):
 
 
 def get_totals(self):
-	JobCardInternalTransferItem = frappe.qb.DocType("Job Card Internal Transfer Item")
-
-	query = (
-		frappe.qb.from_(JobCardInternalTransferItem)
-		.select(
-			IfNull(Sum(JobCardInternalTransferItem.gross_wt), 0).as_(
-				"internal_in_gross_wt"
-			),
-			IfNull(Sum(JobCardInternalTransferItem.net_wt), 0).as_(
-				"internal_in_net_wt"
-			),
-		)
-		.where(
-			(JobCardInternalTransferItem.docstatus == 1)
-			& (JobCardInternalTransferItem.to_job_card == self.name)
-			& (
-				JobCardInternalTransferItem.from_job_card.isnotnull()
-				| JobCardInternalTransferItem.from_combine_job_card.isnotnull()
-			)
-		)
-	)
-
-
 	# set_total_in_weight_fields(self, internal_in_weights[0]['internal_in_gross_wt'])
 	set_total_out_weight_fields(self)
 	self.balance_gross = self.total_in_gross_weight - self.total_out_gross_weight
