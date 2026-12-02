@@ -23,6 +23,12 @@ post_model_sync).
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+# The section must start AFTER the Transit section's last field. Inserted after
+# warehouse_type it landed between Warehouse Type and Default In-Transit Warehouse,
+# pulling the in-transit field into this section, which is hidden on every
+# warehouse that is not an employee Raw Material one.
+MSL_SECTION_INSERT_AFTER = "default_in_transit_warehouse"
+
 
 def execute():
 	custom_fields = {
@@ -31,7 +37,7 @@ def execute():
 				"fieldname": "custom_msl_tracking_section",
 				"fieldtype": "Section Break",
 				"label": "MSL Tracking",
-				"insert_after": "warehouse_type",
+				"insert_after": MSL_SECTION_INSERT_AFTER,
 				"depends_on": "eval:doc.employee && doc.warehouse_type=='Raw Material'",
 				"collapsible": 1,
 			},
