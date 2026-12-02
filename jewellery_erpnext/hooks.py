@@ -214,6 +214,10 @@ doc_events = {
 		# pre-lock takes it NOWAIT, after the Bins, instead of waiting. Inert for every other
 		# Stock Entry: no plan is recorded for it.
 		"before_naming": "jewellery_erpnext.jewellery_erpnext.lock_order.guard_unplanned_stock_entry_counter",
+		# Inside an Employee IR Receive, with site_config eir_receive_side_counter_naming on:
+		# take the number from a side connection that commits at once, so the shared counter
+		# row is not held until the receive commits. Inert otherwise.
+		"before_insert": "jewellery_erpnext.jewellery_erpnext.side_counter_naming.name_from_side_counter",
 		"validate": [
 			# No stock moves for a PMO on Hold or Closed. First, so nothing else runs for an
 			# entry that is refused anyway; validate never sees a cancel, so a Close's cancels
