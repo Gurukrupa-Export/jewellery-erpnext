@@ -496,7 +496,7 @@ class TestReceiveUnusedLoosePrelock(_PrelockCase):
 				side_effect=log.record("preflight"),
 			),
 			patch(
-				f"{_MOP}.create_mr_wo_stock_entry",
+				f"{_MOP}._create_mr_wo_stock_entry",
 				side_effect=log.record("make_receive", {"docname": "SE-RECV"}),
 			),
 			patch(
