@@ -14,11 +14,17 @@ def execute():
 
 
 def fix_sales_order():
-	"""A site-level Customize Form change moved `title` and the column break after it
-	(`column_break_yvzv`) to the top of the header. Keep Title there and put the break back
-	where stock ERPNext has it (between `represents_company` and
-	`inter_company_order_reference`). Acts only while the break still sits right after Title
-	inside the header (before `column_break_7`)."""
+	"""Title sits at the top of the header, and the column break that follows it in stock
+	ERPNext (`column_break_yvzv`) ends up right after it, giving Title a column of its own.
+	Two layouts lead there:
+
+	- the break is listed in field_order right after `title` (a Customize Form change moved
+	  both to the top of the header), or
+	- the break is missing from field_order (the setter predates v16), so Frappe places it
+	  after its stock predecessor, `title`.
+
+	Either way, put the break where stock ERPNext has it (between `represents_company` and
+	`inter_company_order_reference`). A break already listed anywhere else is left alone."""
 	doctype = "Sales Order"
 	column_break = "column_break_yvzv"
 	header_end = "column_break_7"
@@ -26,14 +32,15 @@ def fix_sales_order():
 	ps, order = _get_field_order(doctype)
 	if not order:
 		return
-	if "title" not in order or column_break not in order or header_end not in order:
+	if "title" not in order or header_end not in order:
 		return
 
-	break_idx = order.index(column_break)
-	if break_idx != order.index("title") + 1 or break_idx > order.index(header_end):
-		return
+	if column_break in order:
+		break_idx = order.index(column_break)
+		if break_idx != order.index("title") + 1 or break_idx > order.index(header_end):
+			return
+		order.pop(break_idx)
 
-	order.pop(break_idx)
 	if "represents_company" in order:
 		order.insert(order.index("represents_company") + 1, column_break)
 	elif "inter_company_order_reference" in order:
