@@ -3,7 +3,7 @@ from io import BytesIO
 
 import frappe
 from frappe import _
-from frappe.utils import flt
+from frappe.utils import flt, get_datetime
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
@@ -183,6 +183,7 @@ def validate(self, method):
 		)
 	if self.docstatus == 0:
 		clear_cancelled_tracking_boms(self)
+		clear_tracking_boms_of_other_quotations(self)
 		calculate_gst_rate(self)
 		if not self.get("__islocal"):
 			set_bom_item_details(self)
@@ -213,6 +214,70 @@ def clear_cancelled_tracking_boms(self):
 			== 2
 		):
 			row.custom_tracking_bom = None
+
+
+def clear_tracking_boms_of_other_quotations(self):
+	"""Drop row links to Tracking BOMs that an older, live Quotation already holds.
+
+	A Tracking BOM is one piece's BOM. Duplicating a Quotation copied those links, so two
+	Quotations -- and then two Sales Orders -- shared the same Tracking BOMs. Each Sales Order
+	re-points them at itself (_link_tracking_boms_to_sales_order), so cancelling the copy's
+	Sales Order left the original order's PMOs on a cancelled Sales Order and their submit
+	failed with "Cannot link cancelled document". The oldest live holder keeps the Tracking
+	BOM; this copy gets its own from Creating BOM, and before_submit stops a submit until then.
+	"""
+	names = list(
+		{
+			row.custom_tracking_bom
+			for row in self.items
+			if row.get("custom_tracking_bom")
+		}
+	)
+	if not names:
+		return
+
+	holders = {}
+	for other in frappe.get_all(
+		"Quotation Item",
+		filters={
+			"parenttype": "Quotation",
+			"parent": ["!=", self.name or ""],
+			"custom_tracking_bom": ["in", names],
+			"docstatus": ["!=", 2],
+		},
+		fields=["parent", "custom_tracking_bom", "creation"],
+	):
+		held = holders.get(other.custom_tracking_bom)
+		if not held or get_datetime(other.creation) < get_datetime(held.creation):
+			holders[other.custom_tracking_bom] = other
+
+	cleared = []
+	for row in self.items:
+		holder = holders.get(row.get("custom_tracking_bom"))
+		if not holder:
+			continue
+		# An unsaved row is always the newer one.
+		if row.get("creation") and get_datetime(row.creation) <= get_datetime(
+			holder.creation
+		):
+			continue
+		cleared.append(
+			_("Row #{0}: Tracking BOM {1} belongs to Quotation {2}").format(
+				row.idx, row.custom_tracking_bom, holder.parent
+			)
+		)
+		row.custom_tracking_bom = None
+
+	if cleared:
+		frappe.msgprint(
+			"<br>".join(cleared)
+			+ "<br><br>"
+			+ _(
+				"These rows were unlinked. Create the Tracking BOMs for this Quotation again."
+			),
+			title=_("Tracking BOM used by another Quotation"),
+			indicator="orange",
+		)
 
 
 def create_bom_scientifically(self):

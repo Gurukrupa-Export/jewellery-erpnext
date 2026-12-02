@@ -55,6 +55,9 @@ OPEN_ENDPOINTS = {
 	f"{_J}.doctype.manufacturing_plan.manufacturing_plan.map_docs": (
 		"dispatcher: refuses non-whitelisted methods; every mapper it calls has its own check"
 	),
+	f"{_J}.doctype.manufacturing_operation.dg_loss_booking.can_book_loss": (
+		"button visibility only: returns False when has_booking_permission refuses, no data"
+	),
 	# Both check Refining Entry read, but refining_entry.json grants read to the All role, so
 	# every user passes on a site without Custom DocPerm (CI). Sites with Custom DocPerm refuse.
 	"jewellery_erpnext.refining.doctype.refining_entry.refining_entry.resolve_refining_defaults": (
@@ -100,6 +103,7 @@ CHECK_AFTER_LOAD = {
 	),
 	f"{_J}.doctype.tracking_bom.tracking_bom.update_tracking_bom_detail": "write on the doc",
 	f"{_J}.doctype.tree_number.tree_number.get_batch_balance": "tree.check_permission('read')",
+	f"{_J}.doctype.tree_number.tree_number.get_work_order_summary": "tree.check_permission('read')",
 }
 
 QUERY_ARGS = ("doctype", "txt", "searchfield", "start", "page_len", "filters")
