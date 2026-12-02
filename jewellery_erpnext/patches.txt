@@ -151,6 +151,7 @@ jewellery_erpnext.patches.add_batch_worker_cost_fields
 jewellery_erpnext.patches.disable_mp_get_item_table_server_script
 jewellery_erpnext.patches.set_without_so_pmo_type
 jewellery_erpnext.patches.restore_missing_perf_indexes
+jewellery_erpnext.patches.add_department_dg_loss_booking_flag #2026-11-19 Department diamond/gemstone loss booking flag
 jewellery_erpnext.patches.add_stock_reconciliation_summary_fields #2026-11-17 Stock Reconciliation item group summary, pure weight and +/- difference fields
 jewellery_erpnext.patches.add_gk_refining_receipt_fields
 jewellery_erpnext.patches.fix_title_column_layout #2026-11-30 keep Title in the first header column on Sales Order and Sales Invoice
