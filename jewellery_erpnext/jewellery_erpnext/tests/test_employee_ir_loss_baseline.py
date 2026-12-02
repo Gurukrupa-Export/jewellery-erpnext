@@ -4388,14 +4388,14 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 
 	def test_first_ever_receive_is_not_a_repeat(self):
 		doc = _eir_worker(rows=[_row_worker()])
-		with patch.object(employee_ir, "get_repeat_work_orders", return_value=[]):
+		with patch.object(employee_ir, "_get_repeat_work_orders", return_value=[]):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 
 	def test_prior_submitted_receive_flags_it(self):
 		doc = _eir_worker(rows=[_row_worker()])
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=["MWO-0001"]
+			employee_ir, "_get_repeat_work_orders", return_value=["MWO-0001"]
 		):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 1)
@@ -4407,14 +4407,14 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 			rows=[_row_worker("MWO-NEW", "MOP-1"), _row_worker("MWO-OLD", "MOP-2")]
 		)
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=["MWO-OLD"]
+			employee_ir, "_get_repeat_work_orders", return_value=["MWO-OLD"]
 		):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 1)
 
 	def test_issue_never_asks_and_clears_any_value(self):
 		doc = _eir_worker(type="Issue", rows=[_row_worker()], worker_performance="YES")
-		with patch.object(employee_ir, "get_repeat_work_orders") as resolver:
+		with patch.object(employee_ir, "_get_repeat_work_orders") as resolver:
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 		self.assertIsNone(doc.worker_performance)
@@ -4424,7 +4424,7 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 		# The earlier Receive got cancelled after somebody answered; a hidden field
 		# must not keep a verdict that is no longer being asked for.
 		doc = _eir_worker(rows=[_row_worker()], worker_performance="YES")
-		with patch.object(employee_ir, "get_repeat_work_orders", return_value=[]):
+		with patch.object(employee_ir, "_get_repeat_work_orders", return_value=[]):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 		self.assertIsNone(doc.worker_performance)
@@ -4432,14 +4432,14 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 	def test_answer_survives_on_a_genuine_repeat(self):
 		doc = _eir_worker(rows=[_row_worker()], worker_performance="YES")
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=["MWO-0001"]
+			employee_ir, "_get_repeat_work_orders", return_value=["MWO-0001"]
 		):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.worker_performance, "YES")
 
 	def test_empty_grid_is_not_a_repeat(self):
 		doc = _eir_worker(rows=[])
-		with patch.object(employee_ir, "get_repeat_work_orders", return_value=[]):
+		with patch.object(employee_ir, "_get_repeat_work_orders", return_value=[]):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 
@@ -4448,7 +4448,7 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 			operation="Setting", name="EMP-IR-99", rows=[_row_worker("MWO-5", "MOP-5")]
 		)
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=[]
+			employee_ir, "_get_repeat_work_orders", return_value=[]
 		) as resolver:
 			doc.set_repeat_receive_flag()
 		ops, operation, name = resolver.call_args[0]

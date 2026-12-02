@@ -25,8 +25,8 @@ from frappe import _
 from frappe.utils import flt
 
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
-	create_mr_wo_stock_entry,
-	get_make_receive_entry_rows,
+	_create_mr_wo_stock_entry,
+	_get_make_receive_entry_rows,
 )
 
 
@@ -69,7 +69,7 @@ def finish_without_so_operation(mwo):
 	if mop.status == "Finished":
 		frappe.throw(_("Operation {0} is already Finished.").format(mop.name))
 
-	result = get_make_receive_entry_rows(mop.name)
+	result = _get_make_receive_entry_rows(mop.name)
 	rows = [
 		row
 		for row in (result or {}).get("rows") or []
@@ -93,7 +93,7 @@ def finish_without_so_operation(mwo):
 
 	stock_entry = None
 	if receive_items:
-		created = create_mr_wo_stock_entry(
+		created = _create_mr_wo_stock_entry(
 			{
 				"manufacturing_work_order": doc.name,
 				"manufacturing_operation": mop.name,

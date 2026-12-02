@@ -15,8 +15,8 @@ from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils im
 	snc_settlement_conversion,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
-	create_mr_wo_stock_entry,
-	get_make_receive_entry_rows,
+	_create_mr_wo_stock_entry,
+	_get_make_receive_entry_rows,
 )
 from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
@@ -743,7 +743,7 @@ def _get_receivable_gold_rows(mwo, target_warehouse=None):
 		target_warehouse = rm_warehouses[0] if rm_warehouses else None
 
 	rows = (
-		get_make_receive_entry_rows(
+		_get_make_receive_entry_rows(
 			mwo.manufacturing_operation, target_warehouse=target_warehouse
 		).get("rows")
 		or []
@@ -806,7 +806,7 @@ def trigger_make_receive(mwo, target_warehouse, receive_items=None):
 	if not receive_items:
 		frappe.throw(_("No Make Receive rows are available for SNC."))
 
-	result = create_mr_wo_stock_entry(
+	result = _create_mr_wo_stock_entry(
 		{
 			"manufacturing_operation": mwo.manufacturing_operation,
 			"receive_items": receive_items,
