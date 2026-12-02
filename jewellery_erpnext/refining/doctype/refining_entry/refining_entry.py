@@ -3742,8 +3742,8 @@ class RefiningEntry(Document):
 							b
 							for b, _q in self._scrap_in_range(s_wh).get(item.item_code, [])
 						}
-						if self._scrap_date_range()
-						and item.get("source_type") == SOURCE_TYPE_SCRAP
+						if item.get("source_type") == SOURCE_TYPE_SCRAP
+						and self._scrap_date_range()
 						else None
 					)
 					allocations = self.allocate_fifo_batches(
