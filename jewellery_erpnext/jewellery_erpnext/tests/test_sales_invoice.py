@@ -1304,6 +1304,8 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 				# Two different reads: customer_group gates the pricing block,
 				# custom_precision_variable is handed to round() and must be an int.
 				return 2 if fields == "custom_precision_variable" else "External"
+			if doctype == "Metal Criteria":
+				return self.CUSTOMER_PURITY
 			return None
 
 		def _fake_making_charges(row_s, bom, bom_row, gold_rate):
@@ -1316,10 +1318,6 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 			patch(f"{SI}.frappe.db.get_value", side_effect=_get_value),
 			patch(f"{SI}.frappe.get_doc", return_value=bom_doc),
 			patch(f"{SI}.frappe.db.get_single_value", return_value=self.GST),
-			patch(
-				f"{SI}.frappe.db.sql",
-				return_value=[{"metal_purity": self.CUSTOMER_PURITY}],
-			),
 			patch(f"{SI}.update_making_charges", side_effect=_fake_making_charges),
 			patch(f"{SI}.update_income_account"),
 			patch(f"{SI}.update_si_data"),
@@ -1372,3 +1370,37 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 			round(self._full_rate() * 4.0, 2),
 			msg="total_metal_amount included metal the customer supplied",
 		)
+
+
+class TestGetCustomerMetalPurity(IntegrationTestCase):
+	"""The Metal Criteria lookup is a bound filter, and a missing row names the item row."""
+
+	def _row(self):
+		return SimpleNamespace(metal_type="Gold", metal_touch="18K")
+
+	def test_returns_purity_and_filters_by_customer_type_and_touch(self):
+		with patch(f"{SI}.frappe.db.get_value", return_value=75.0) as get_value:
+			purity = si_events._get_customer_metal_purity(
+				"CUST-1", self._row(), SimpleNamespace(idx=3)
+			)
+
+		self.assertEqual(purity, 75.0)
+		get_value.assert_called_once_with(
+			"Metal Criteria",
+			{"parent": "CUST-1", "metal_type": "Gold", "metal_touch": "18K"},
+			"metal_purity",
+		)
+
+	def test_missing_criteria_throws_naming_the_row(self):
+		with (
+			patch(f"{SI}.frappe.db.get_value", return_value=None),
+			patch(f"{SI}.frappe.throw", side_effect=frappe.ValidationError) as throw,
+		):
+			with self.assertRaises(frappe.ValidationError):
+				si_events._get_customer_metal_purity(
+					"CUST-1", self._row(), SimpleNamespace(idx=3)
+				)
+
+		message = throw.call_args[0][0]
+		self.assertIn("3", message)
+		self.assertIn("CUST-1", message)
