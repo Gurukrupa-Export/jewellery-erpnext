@@ -190,7 +190,15 @@ class EmployeeIR(Document):
 			if self.subcontracting == "Yes":
 				self.create_subcontracting_order()
 		else:
-			self.on_submit_receive()
+			from jewellery_erpnext.jewellery_erpnext.side_counter_naming import (
+				receive_scope,
+			)
+
+			# With site_config eir_receive_side_counter_naming on, the Stock Entries this
+			# receive mints take their numbers from a side connection that commits at once,
+			# so the shared naming counters are not held until this submit commits.
+			with receive_scope():
+				self.on_submit_receive()
 			# A Receive may hand back the last work order of a PMO with a Close / Hold
 			# request: its requester is told once the submit commits.
 			queue_ready_check_after_transfer(self, "employee_ir_operations")
@@ -568,6 +576,9 @@ class EmployeeIR(Document):
 				lock_bins,
 				preallocate_stock_entry_counters,
 			)
+			from jewellery_erpnext.jewellery_erpnext.side_counter_naming import (
+				active_counter,
+			)
 
 			_eir_pairs = [
 				(getattr(r, "item_code", None), wh)
@@ -587,8 +598,13 @@ class EmployeeIR(Document):
 			# takes no naming lock at all, and one that books only a Process Loss no longer
 			# waits for the Repack rule. receive_mint_types is a superset of the mint sites;
 			# a Stock Entry it did not plan for is taken NOWAIT by the before_naming guard.
+			# With side-counter naming on, the Stock Entries are numbered on a side connection
+			# instead, so nothing is pinned and the empty plan sends any entry frappe still
+			# names itself through that NOWAIT guard.
 			self.flags.planned_stock_entry_types = preallocate_stock_entry_counters(
-				self.company, receive_mint_types(self), plan_for=self
+				self.company,
+				() if active_counter() is not None else receive_mint_types(self),
+				plan_for=self,
 			)
 			lock_bins(_eir_pairs)
 
