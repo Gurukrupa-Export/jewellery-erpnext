@@ -58,6 +58,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serialize
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_lock_order
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_refining_stock_entry_naming
+          bench --site test_site run-tests --module jewellery_erpnext.refining.doctype.refining_entry.test_scrap_date_range
           # Skips itself on test_site: runs only on kggk-pi-test.localhost (real row locks).
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_refining_stock_entry_naming_lock
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_c01_planned_counters
