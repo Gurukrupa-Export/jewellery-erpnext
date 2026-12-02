@@ -21,11 +21,11 @@ echo "::group::Get Apps"
 
 bench get-app erpnext --branch version-16
 bench get-app hrms --branch version-16
-bench get-app payments --branch version-16
+# bench get-app payments --branch version-16
 bench get-app lending --branch version-16-beta
-bench get-app wiki --branch version-3
-bench get-app helpdesk --branch main
-bench get-app telephony --branch develop
+# bench get-app wiki --branch version-3
+# bench get-app helpdesk --branch main
+# bench get-app telephony --branch develop
 
 bench get-app https://github.com/resilient-tech/india-compliance.git --branch version-16
 bench get-app https://github.com/Gurukrupa-Export/gke_customization.git --branch kggk_prod
@@ -131,12 +131,12 @@ mv \
 
 bench --site test_site install-app erpnext
 bench --site test_site install-app hrms
-bench --site test_site install-app payments
+# bench --site test_site install-app payments
 bench --site test_site install-app india_compliance
 bench --site test_site install-app lending
-bench --site test_site install-app wiki
-bench --site test_site install-app telephony
-bench --site test_site install-app helpdesk
+# bench --site test_site install-app wiki
+# bench --site test_site install-app telephony
+# bench --site test_site install-app helpdesk
 
 bench --site test_site install-app jewellery_erpnext
 bench --site test_site install-app gke_customization
