@@ -27,10 +27,10 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 	resolve_parent_chains,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order import (
+	_create_mwo,
+	_make_manufacturing_order,
 	_resolve_existing_variant_item_code,
-	create_mwo,
 	make_finding_without_so_order,
-	make_manufacturing_order,
 )
 from jewellery_erpnext.permissions import (
 	require_doc_perm,
@@ -1155,7 +1155,7 @@ def create_manufacturing_order(doc, row, cache_data=None):
 
 	mp_context = cache_data.get("mp_context") if cache_data else None
 	for i in range(0, cnt):
-		make_manufacturing_order(
+		_make_manufacturing_order(
 			doc,
 			row,
 			master_bom=master_bom,
@@ -1210,6 +1210,12 @@ def create_cad_mwo(manufacturing_plan, item_code, reason=None):
 	"""
 	require_doc_perm("Manufacturing Plan", manufacturing_plan, "write")
 	require_doctype_perm("Manufacturing Work Order", "create")
+	return _create_cad_mwo(
+		manufacturing_plan=manufacturing_plan, item_code=item_code, reason=reason
+	)
+
+
+def _create_cad_mwo(manufacturing_plan, item_code, reason=None):
 	pmo = frappe.db.get_value(
 		"Parent Manufacturing Order",
 		{"manufacturing_plan": manufacturing_plan, "item_code": item_code},
@@ -1222,7 +1228,7 @@ def create_cad_mwo(manufacturing_plan, item_code, reason=None):
 				"No Parent Manufacturing Order found for Item {0} in Manufacturing Plan {1}"
 			).format(item_code, manufacturing_plan)
 		)
-	return create_mwo(pmo, None, reason)
+	return _create_mwo(pmo, None, reason)
 
 
 @frappe.whitelist()
@@ -1240,7 +1246,7 @@ def create_cad_mwo_bulk(manufacturing_plan, item_codes, reason=None):
 	failed = []
 	for item_code in item_codes:
 		try:
-			create_cad_mwo(manufacturing_plan, item_code, reason)
+			_create_cad_mwo(manufacturing_plan, item_code, reason)
 			frappe.db.commit()
 		except Exception:
 			frappe.db.rollback()

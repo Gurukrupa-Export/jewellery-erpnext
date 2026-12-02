@@ -992,7 +992,7 @@ class TestRefiningEntry(IntegrationTestCase):
 		with (
 			patch(
 				"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation."
-				"manufacturing_operation.create_mr_wo_stock_entry"
+				"manufacturing_operation._create_mr_wo_stock_entry"
 			) as receive,
 			patch.object(frappe.db, "get_all", side_effect=only_sre_lookup_is_faked),
 		):
@@ -1041,7 +1041,7 @@ class TestRefiningEntry(IntegrationTestCase):
 			) as preflight,
 			patch(
 				"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation."
-				"manufacturing_operation.create_mr_wo_stock_entry",
+				"manufacturing_operation._create_mr_wo_stock_entry",
 				return_value={"docname": None},
 			),
 		):

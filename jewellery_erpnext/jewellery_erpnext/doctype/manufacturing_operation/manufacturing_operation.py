@@ -4245,6 +4245,12 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	already silences the MOP cap when ``mop_data_present`` is False.
 	"""
 	require_doc_perm("Manufacturing Operation", manufacturing_operation)
+	return _get_make_receive_entry_rows(
+		manufacturing_operation=manufacturing_operation, target_warehouse=target_warehouse
+	)
+
+
+def _get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	mo = frappe.get_doc("Manufacturing Operation", manufacturing_operation)
 
 	if not mo.manufacturing_work_order:
@@ -4924,6 +4930,22 @@ def create_mr_wo_stock_entry(
 	require_doc_perm("Manufacturing Operation", se_data.get("manufacturing_operation"))
 	require_doctype_perm("Stock Entry", "create")
 	require_doctype_perm("Stock Entry", "submit")
+	return _create_mr_wo_stock_entry(
+		se_data,
+		request_id=request_id,
+		target_warehouse=target_warehouse,
+		stock_entry_type=stock_entry_type,
+	)
+
+
+def _create_mr_wo_stock_entry(
+	se_data,
+	request_id=None,
+	target_warehouse=None,
+	stock_entry_type="Material Receive (WORK ORDER)",
+):
+	if isinstance(se_data, str):
+		se_data = json.loads(se_data)
 
 	if not se_data.get("receive_items"):
 		return frappe.msgprint("No Receive Items Found.")
@@ -5443,7 +5465,7 @@ def get_make_scrap_entry_rows(manufacturing_operation):
 	same way Make Receive Entry denotes its received material.
 	"""
 	require_doc_perm("Manufacturing Operation", manufacturing_operation)
-	return get_make_receive_entry_rows(manufacturing_operation)
+	return _get_make_receive_entry_rows(manufacturing_operation)
 
 
 @frappe.whitelist()
@@ -5509,7 +5531,7 @@ def create_scrap_wo_stock_entry(se_data, request_id=None):
 
 	frappe.db.savepoint("receive_unused_loose")
 	try:
-		result = create_mr_wo_stock_entry(se_data, request_id=request_id)
+		result = _create_mr_wo_stock_entry(se_data, request_id=request_id)
 		receive_se = result.get("docname") if isinstance(result, dict) else None
 		if receive_se:
 			# The receive SE creates MOP Log entries as a side effect of the on-submit hook.

@@ -184,7 +184,7 @@ class _OpTestBase(IntegrationTestCase):
 			patch.object(wse, "_apply_fifo_batches_to_stock_entry"),
 			patch.object(wse, "preallocate_series_for_docs"),
 			patch.object(wse, "lock_bins"),
-			patch.object(wse, "recalculate_msl_tracking"),
+			patch.object(wse, "_recalculate_msl_tracking"),
 			# Month-start close has its own suite (TestPriorPeriodGate); here it
 			# must not reach the database.
 			patch.object(wse, "validate_no_prior_period_pending"),
@@ -246,7 +246,7 @@ class TestIssueMaterial(_OpTestBase):
 		self.assertEqual(row["s_warehouse"], "DEPT-RM")  # dept RM auto-resolved
 		self.assertEqual(row["t_warehouse"], "MSL-WH")  # target = this MSL warehouse
 		self.assertEqual(name, se.name)
-		wse.recalculate_msl_tracking.assert_called_once_with("MSL-WH")
+		wse._recalculate_msl_tracking.assert_called_once_with("MSL-WH")
 
 	def test_issue_with_explicit_source(self):
 		wse.issue_material("MSL-WH", "M-G", 5, source_warehouse="OTHER-RM")
