@@ -293,7 +293,9 @@ def on_update(doc, method):
 	target_purity = _resolve_metal_purity(doc.item)
 
 	def _is_alloy(item_code):
-		item = frappe.get_doc("Item", item_code)
+		# Read-only: the cached Item (cleared when the Item is saved) instead of a fresh
+		# load for every origin entry.
+		item = frappe.get_cached_doc("Item", item_code)
 		res = False
 
 		if item.item_group == "Alloy":
