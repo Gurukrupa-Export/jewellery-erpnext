@@ -231,6 +231,12 @@ def resolve_refining_defaults(company=None, department=None, refining_type=None)
 	* ``warehouse`` / ``warehouse_type`` — the Source Department's warehouse for the type.
 	"""
 	require_doctype_perm("Refining Entry", "read")
+	return _resolve_refining_defaults(
+		company=company, department=department, refining_type=refining_type
+	)
+
+
+def _resolve_refining_defaults(company=None, department=None, refining_type=None):
 	out = {
 		"is_external": 1 if is_external_refining_company(company) else None,
 		"refining_department": get_refinery_department(company),
@@ -1566,7 +1572,7 @@ class RefiningEntry(Document):
 		re-fetched when blank or when the department or type changes, internal and external
 		alike, and a warehouse of another department is refused. Multiple-department scrap
 		reads each department's warehouse instead, so it has none of its own."""
-		defaults = resolve_refining_defaults(
+		defaults = _resolve_refining_defaults(
 			company=self.company,
 			department=self.department,
 			refining_type=self.refining_type,

@@ -52,7 +52,7 @@ class GemstoneConversion(Document):
 	def validate(self):
 		loss_item = None
 		if self.loss_type:
-			loss_item = get_loss_item(self.company, self.g_source_item, self.loss_type)
+			loss_item = _get_loss_item(self.company, self.g_source_item, self.loss_type)
 		remove_list = []
 		self.g_target_qty = 0
 		for row in self.sc_target_table:
@@ -326,7 +326,7 @@ def make_gemstone_stock_entry(self):
 	target_wh = self.target_warehouse
 	inventory_type = self.inventory_type
 	batch_no = self.batch
-	loss_item = get_loss_item(self.company, self.g_source_item, self.loss_type)
+	loss_item = _get_loss_item(self.company, self.g_source_item, self.loss_type)
 	is_resize = self.conversion_type == "Resize"
 	# Resize: the source item was moved to target_warehouse at Issue and never brought
 	# back - repack consumes it directly from there instead of a separate transfer first.
@@ -435,6 +435,10 @@ def make_gemstone_stock_entry(self):
 @frappe.whitelist()
 def get_loss_item(company, souce_item, loss_type=None):
 	require_doctype_perm("Item", "read")
+	return _get_loss_item(company=company, souce_item=souce_item, loss_type=loss_type)
+
+
+def _get_loss_item(company, souce_item, loss_type=None):
 	return get_item_loss_item(company, souce_item, "G", loss_type)
 
 
@@ -517,7 +521,7 @@ def make_target_item_transfer_stock_entry(self):
 	if self.target_warehouse == self.source_warehouse:
 		return
 
-	loss_item = get_loss_item(self.company, self.g_source_item, self.loss_type)
+	loss_item = _get_loss_item(self.company, self.g_source_item, self.loss_type)
 	target_batch_map = self.flags.repack_target_batch_map or {}
 
 	se = frappe.get_doc(
