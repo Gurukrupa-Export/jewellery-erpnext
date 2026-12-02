@@ -57,6 +57,7 @@ def before_validate(self, method):
 	set_company_address_from_branch(self)
 	validate_sales_type(self)
 	validate_quotation_item(self)
+	validate_tracking_bom_not_shared(self)
 	set_repair_serial_bom(self)
 	if should_create_boms_in_background(self):
 		enqueue_bom_creation(self)
@@ -2240,6 +2241,59 @@ def _tracking_bom_exists(name, ctx):
 	if name and name in ctx.tracking_bom_data:
 		return True
 	return frappe.db.exists("Tracking Bom", name)
+
+
+def validate_tracking_bom_not_shared(self):
+	"""Refuse a row whose Tracking BOM a submitted Sales Order already uses.
+
+	Every save re-points the rows' Tracking BOMs at this Sales Order
+	(_link_tracking_boms_to_sales_order). When two orders share one, the later order takes it
+	over, and cancelling that order leaves the first order's PMOs linked to a cancelled Sales
+	Order: their submit fails with "Cannot link cancelled document". Rows of this same order
+	may share one. Only submitted orders count: a draft made from the same Quotation and left
+	behind must not block the order that replaces it.
+	"""
+	names = list(
+		{
+			row.custom_tracking_bom
+			for row in self.items
+			if row.get("custom_tracking_bom")
+		}
+	)
+	if not names:
+		return
+
+	used_by = {}
+	for other in frappe.get_all(
+		"Sales Order Item",
+		filters={
+			"parenttype": "Sales Order",
+			"parent": ["!=", self.name or ""],
+			"custom_tracking_bom": ["in", names],
+			"docstatus": 1,
+		},
+		fields=["parent", "custom_tracking_bom"],
+		order_by="creation asc",
+	):
+		used_by.setdefault(other.custom_tracking_bom, other.parent)
+
+	messages = [
+		_(
+			"Row #{0}: Tracking BOM {1} is already used by submitted Sales Order {2}"
+		).format(row.idx, row.custom_tracking_bom, used_by[row.custom_tracking_bom])
+		for row in self.items
+		if row.get("custom_tracking_bom") in used_by
+	]
+	if messages:
+		frappe.throw(
+			"<br>".join(messages)
+			+ "<br><br>"
+			+ _(
+				"Each Tracking BOM belongs to one order. Make this Sales Order from a Quotation "
+				"with its own Tracking BOMs."
+			),
+			title=_("Tracking BOM used by another Sales Order"),
+		)
 
 
 def _link_tracking_boms_to_sales_order(self, tracking_bom_names):
