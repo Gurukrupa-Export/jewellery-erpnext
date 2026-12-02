@@ -1054,6 +1054,24 @@ def make_manufacturing_order(
 	mp_context=None,
 ):
 	require_doctype_perm("Parent Manufacturing Order", "create")
+	return _make_manufacturing_order(
+		source_doc=source_doc,
+		row=row,
+		master_bom=master_bom,
+		so_det=so_det,
+		service_type=service_type,
+		mp_context=mp_context,
+	)
+
+
+def _make_manufacturing_order(
+	source_doc,
+	row,
+	master_bom=None,
+	so_det=None,
+	service_type=None,
+	mp_context=None,
+):
 	so_det = so_det or {}
 	service_type = service_type or []
 	mp_context = mp_context or {}
@@ -2009,6 +2027,10 @@ def _create_cad_mwo_on_remote_site(to_site, fg_doc):
 def create_mwo(pmo, doc, reason=None):
 	require_doc_perm("Parent Manufacturing Order", pmo)
 	require_doctype_perm("Manufacturing Work Order", "create")
+	return _create_mwo(pmo=pmo, doc=doc, reason=reason)
+
+
+def _create_mwo(pmo, doc, reason=None):
 	refuse_while_blocked(pmo, _("No new work order can be created for it."))
 	cad_mwo = frappe.db.get_value(
 		"Manufacturing Work Order", {"manufacturing_order": pmo, "for_cad_cam": 1}

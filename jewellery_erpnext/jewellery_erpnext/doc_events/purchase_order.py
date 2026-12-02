@@ -397,6 +397,7 @@ def validate_copy_bom(po_doc):
 def make_quotation(source_name, target_doc=None):
 	require_doc_perm("Purchase Order", source_name)
 	require_doctype_perm("Quotation", "create")
+
 	def set_missing_values(source, target):
 		from erpnext.controllers.accounts_controller import (
 			get_default_taxes_and_charges,
