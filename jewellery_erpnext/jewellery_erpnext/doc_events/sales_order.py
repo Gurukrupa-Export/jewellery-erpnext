@@ -4154,14 +4154,15 @@ def make_sales_order_batch(sales_orders, target_doc=None):
 			available_serials = []
 			for stock_entry in stock_entries:
 				serial_no = frappe.db.sql(
-					f"""
+					"""
 					SELECT sed.serial_no, sed.item_code
 					FROM `tabStock Entry Detail` sed
-					WHERE sed.parent = '{stock_entry}'
-					AND sed.item_code = '{it.item_code}'
+					WHERE sed.parent = %s
+					AND sed.item_code = %s
 					ORDER BY sed.idx DESC
 					LIMIT 1
 				""",
+					(stock_entry, it.item_code),
 					as_dict=1,
 				)
 

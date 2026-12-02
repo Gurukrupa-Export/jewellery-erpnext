@@ -146,10 +146,26 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						customer_metal_purity = frappe.db.get_value(
+							"Metal Criteria",
+							{
+								"parent": self.customer,
+								"metal_type": row.metal_type,
+								"metal_touch": row.metal_touch,
+							},
+							"metal_purity",
+						)
+						if customer_metal_purity is None:
+							frappe.throw(
+								_(
+									"Item row {0}: Metal Criteria is not set for customer {1} ({2}, {3})"
+								).format(
+									row_s.idx,
+									self.customer,
+									row.metal_type,
+									row.metal_touch,
+								)
+							)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -182,10 +198,26 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						customer_metal_purity = frappe.db.get_value(
+							"Metal Criteria",
+							{
+								"parent": self.customer,
+								"metal_type": row.metal_type,
+								"metal_touch": row.metal_touch,
+							},
+							"metal_purity",
+						)
+						if customer_metal_purity is None:
+							frappe.throw(
+								_(
+									"Item row {0}: Metal Criteria is not set for customer {1} ({2}, {3})"
+								).format(
+									row_s.idx,
+									self.customer,
+									row.metal_type,
+									row.metal_touch,
+								)
+							)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
