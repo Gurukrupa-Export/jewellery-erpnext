@@ -55,6 +55,14 @@ OPEN_ENDPOINTS = {
 	f"{_J}.doctype.manufacturing_plan.manufacturing_plan.map_docs": (
 		"dispatcher: refuses non-whitelisted methods; every mapper it calls has its own check"
 	),
+	# Both check Refining Entry read, but refining_entry.json grants read to the All role, so
+	# every user passes on a site without Custom DocPerm (CI). Sites with Custom DocPerm refuse.
+	"jewellery_erpnext.refining.doctype.refining_entry.refining_entry.resolve_refining_defaults": (
+		"checks Refining Entry read, which the doctype grants to All"
+	),
+	"jewellery_erpnext.refining.doctype.refining_entry.refining_entry.get_blocked_variants_for": (
+		"checks Refining Entry read, which the doctype grants to All"
+	),
 }
 
 # Endpoints that check permissions only after loading the named document (or after a site
