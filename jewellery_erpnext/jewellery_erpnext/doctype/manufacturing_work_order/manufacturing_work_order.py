@@ -36,8 +36,8 @@ from jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.serial_nu
 )
 from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import (
+	_get_item_from_attribute,
 	carat_to_gram,
-	get_item_from_attribute,
 	get_repair_order_design_bom,
 	set_values_in_bulk,
 )
@@ -422,7 +422,7 @@ class ManufacturingWorkOrder(Document):
 		mwo_map = {}
 
 		for row in mwo_data:
-			metal_item = get_item_from_attribute(
+			metal_item = _get_item_from_attribute(
 				row.metal_type, row.metal_touch, row.metal_purity, row.metal_colour
 			)
 			mwo_map.update(

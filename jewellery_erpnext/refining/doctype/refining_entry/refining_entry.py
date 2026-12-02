@@ -33,7 +33,7 @@ from jewellery_erpnext.refining.doctype.refinery_price_list.refinery_price_list 
 )
 from jewellery_erpnext.refining.stock_entry_naming import apply_refining_naming_series
 from jewellery_erpnext.utils import (
-	get_item_from_attribute,
+	_get_item_from_attribute,
 	get_variant_of_item,
 	resolve_manufacturing_setting,
 )
@@ -3953,7 +3953,7 @@ class RefiningEntry(Document):
 		)
 		if not header or not header.metal_type:
 			return
-		metal_item = get_item_from_attribute(
+		metal_item = _get_item_from_attribute(
 			header.metal_type,
 			header.metal_touch,
 			header.metal_purity or sn_row.metal_purity,

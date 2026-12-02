@@ -169,6 +169,15 @@ def bulk_map(doctype, names, fields):
 @frappe.whitelist()
 def get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour=None):
 	require_doctype_perm("Item", "read")
+	return _get_item_from_attribute(
+		metal_type=metal_type,
+		metal_touch=metal_touch,
+		metal_purity=metal_purity,
+		metal_colour=metal_colour,
+	)
+
+
+def _get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour=None):
 	# items are created without metal_touch as attribute so not considering it in condition for now
 	ItemVariantAttribute = frappe.qb.DocType("Item Variant Attribute")
 	Item = frappe.qb.DocType("Item")

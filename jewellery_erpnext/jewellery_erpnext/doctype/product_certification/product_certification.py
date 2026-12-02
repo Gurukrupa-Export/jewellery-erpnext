@@ -1683,7 +1683,7 @@ class ProductCertification(Document):
 		consumer of Main Slip in the app works against draft ("In Use") slips, so requiring
 		``docstatus == 1`` rejected the live ones.
 		"""
-		from jewellery_erpnext.utils import get_item_from_attribute
+		from jewellery_erpnext.utils import _get_item_from_attribute
 
 		tree = frappe.db.get_value(
 			"Tree Number",
@@ -1738,7 +1738,7 @@ class ProductCertification(Document):
 			order_by="idx asc",
 		)
 
-		item_code = get_item_from_attribute(
+		item_code = _get_item_from_attribute(
 			metal.metal_type,
 			metal.metal_touch,
 			metal.metal_purity,

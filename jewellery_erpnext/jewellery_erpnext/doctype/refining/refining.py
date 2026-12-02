@@ -10,7 +10,7 @@ from frappe.model.document import Document
 from frappe.utils import cint, flt, today
 
 from jewellery_erpnext.permissions import require_doc_perm
-from jewellery_erpnext.utils import get_item_from_attribute
+from jewellery_erpnext.utils import _get_item_from_attribute
 
 
 class Refining(Document):
@@ -479,7 +479,7 @@ def get_item_based_on_purity(self):
 
 	metal_touch = frappe.db.get_value("Attribute Value", {"name": self.metal_purity}, "metal_touch")
 
-	recovered_item = get_item_from_attribute("Gold", metal_touch, self.metal_purity, "Yellow")
+	recovered_item = _get_item_from_attribute("Gold", metal_touch, self.metal_purity, "Yellow")
 
 	recovered_item = recovered_item if recovered_item else "Refined Gold - Test"
 

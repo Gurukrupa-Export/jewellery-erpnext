@@ -3626,7 +3626,7 @@ class TestSerialMaterialRows(IntegrationTestCase):
 				side_effect=lambda code: code.startswith(("M-", "ML-")),
 			),
 			patch.object(RefiningEntry, "_is_returned_intact", return_value=False),
-			patch.object(re_module, "get_item_from_attribute", return_value=metal_item),
+			patch.object(re_module, "_get_item_from_attribute", return_value=metal_item),
 		):
 			re.build_material_table()
 		return re, serial_purity

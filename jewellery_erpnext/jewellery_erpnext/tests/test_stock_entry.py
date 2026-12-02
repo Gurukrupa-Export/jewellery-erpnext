@@ -3597,7 +3597,7 @@ class TestConvertMetalPurity(_StockEntryTestCase):
 		doc.submit = MagicMock()
 
 		with patch.object(
-			se_events, "get_item_from_attribute", side_effect=["ITM-F", "ITM-T"]
+			se_events, "_get_item_from_attribute", side_effect=["ITM-F", "ITM-T"]
 		), patch.object(se_events.frappe, "new_doc", return_value=doc):
 			se_events.convert_metal_purity(f_item, t_item, "WH-S", "WH-T")
 

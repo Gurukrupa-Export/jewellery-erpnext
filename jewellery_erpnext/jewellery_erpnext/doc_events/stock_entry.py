@@ -50,8 +50,8 @@ from jewellery_erpnext.jewellery_erpnext.lock_order import (
 )
 from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import (
+	_get_item_from_attribute,
 	bulk_map,
-	get_item_from_attribute,
 	get_variant_of_item,
 	group_aggregate_with_concat,
 )
@@ -2477,13 +2477,13 @@ def convert_metal_purity(from_item: dict, to_item: dict, s_warehouse, t_warehous
 	refactor to subscripting. Prefer EIR/MOP injection builders + shared FIFO helpers
 	for production metal flows.
 	"""
-	f_item = get_item_from_attribute(
+	f_item = _get_item_from_attribute(
 		from_item.metal_type,
 		from_item.metal_touch,
 		from_item.metal_purity,
 		from_item.metal_colour,
 	)
-	t_item = get_item_from_attribute(
+	t_item = _get_item_from_attribute(
 		to_item.metal_type,
 		to_item.metal_touch,
 		to_item.metal_purity,
