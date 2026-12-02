@@ -1304,6 +1304,8 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 				# Two different reads: customer_group gates the pricing block,
 				# custom_precision_variable is handed to round() and must be an int.
 				return 2 if fields == "custom_precision_variable" else "External"
+			if doctype == "Metal Criteria":
+				return self.CUSTOMER_PURITY
 			return None
 
 		def _fake_making_charges(row_s, bom, bom_row, gold_rate):
@@ -1316,10 +1318,6 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 			patch(f"{SI}.frappe.db.get_value", side_effect=_get_value),
 			patch(f"{SI}.frappe.get_doc", return_value=bom_doc),
 			patch(f"{SI}.frappe.db.get_single_value", return_value=self.GST),
-			patch(
-				f"{SI}.frappe.db.sql",
-				return_value=[{"metal_purity": self.CUSTOMER_PURITY}],
-			),
 			patch(f"{SI}.update_making_charges", side_effect=_fake_making_charges),
 			patch(f"{SI}.update_income_account"),
 			patch(f"{SI}.update_si_data"),
@@ -1372,3 +1370,28 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 			round(self._full_rate() * 4.0, 2),
 			msg="total_metal_amount included metal the customer supplied",
 		)
+
+
+class TestGetCustomerMetalPurity(_SIBase):
+	"""The Metal Criteria lookup used to splice customer / metal values into raw SQL."""
+
+	def test_values_are_bound_not_spliced(self):
+		with patch(f"{SI}.frappe.db.get_value", return_value=91.6) as get_value:
+			purity = si_events._get_customer_metal_purity("O'Brien", "Gold", "22KT")
+
+		self.assertEqual(purity, 91.6)
+		get_value.assert_called_once_with(
+			"Metal Criteria",
+			{"parent": "O'Brien", "metal_type": "Gold", "metal_touch": "22KT"},
+			"metal_purity",
+		)
+
+	def test_a_quote_in_the_customer_name_reaches_the_database_safely(self):
+		"""Against the real table: a quote used to end the string literal early."""
+		with self.assertRaises(frappe.ValidationError):
+			si_events._get_customer_metal_purity("O'Brien' OR '1'='1", "Gold", "22KT")
+
+	def test_missing_criteria_is_a_clear_error_not_an_index_error(self):
+		with patch(f"{SI}.frappe.db.get_value", return_value=None):
+			with self.assertRaises(frappe.ValidationError):
+				si_events._get_customer_metal_purity("CUST-1", "Gold", "22KT")
