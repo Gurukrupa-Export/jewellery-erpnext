@@ -21,11 +21,7 @@ echo "::group::Get Apps"
 
 bench get-app erpnext --branch version-16
 bench get-app hrms --branch version-16
-bench get-app payments --branch develop
 bench get-app lending --branch version-16-beta
-bench get-app wiki --branch version-3
-bench get-app helpdesk --branch main
-bench get-app telephony --branch develop
 
 bench get-app https://github.com/resilient-tech/india-compliance.git --branch version-16
 bench get-app https://github.com/Gurukrupa-Export/gke_customization.git --branch kggk_prod
@@ -87,29 +83,49 @@ cp -rf \
 # git_action_v16 can still carry a Custom Field this branch has made a standard field (e.g.
 # Manufacturing Plan estimated_delivery_date); Frappe refuses to insert it and the install
 # stops. Drop those, and the field_order setters of the same DocTypes, from the copy.
-python3 - "$HOME/frappe-bench/apps/jewellery_erpnext/jewellery_erpnext" <<'PY'
+#
+# It can also carry Custom Fields on DocTypes of apps CI does not install (e.g. GoCardless
+# Mandate from payments). Frappe's fixture sync catches the DoesNotExistError and silently
+# skips the REST of custom_field.json, so every later field (Warehouse department/employee…)
+# goes missing and setup fails much later. Drop rows whose DocType is not on this bench.
+python3 - "$HOME/frappe-bench/apps/jewellery_erpnext/jewellery_erpnext" "$HOME/frappe-bench/apps" <<'PY'
 import glob, json, os, sys
 
-app = sys.argv[1]
-standard = {}
-for path in glob.glob(os.path.join(app, "**", "doctype", "*", "*.json"), recursive=True):
-	try:
-		doc = json.load(open(path))
-	except Exception:
-		continue
-	if isinstance(doc, dict) and doc.get("doctype") == "DocType":
-		standard[doc["name"]] = {f.get("fieldname") for f in doc.get("fields", [])}
+app, bench_apps = sys.argv[1], sys.argv[2]
+
+
+def doctypes_under(root):
+	found = {}
+	for path in glob.glob(os.path.join(root, "**", "doctype", "*", "*.json"), recursive=True):
+		try:
+			doc = json.load(open(path))
+		except Exception:
+			continue
+		if isinstance(doc, dict) and doc.get("doctype") == "DocType":
+			found[doc["name"]] = {f.get("fieldname") for f in doc.get("fields", [])}
+	return found
+
+
+standard = doctypes_under(app)
+on_bench = set(doctypes_under(bench_apps))
+dt_fixture = os.path.join(app, "fixtures", "doctype.json")
+if os.path.exists(dt_fixture):
+	on_bench |= {d.get("name") for d in json.load(open(dt_fixture))}
 
 cf_path = os.path.join(app, "fixtures", "custom_field.json")
 ps_path = os.path.join(app, "fixtures", "property_setter.json")
 moved = set()
 if os.path.exists(cf_path):
 	fields = json.load(open(cf_path))
-	keep = [f for f in fields if f.get("fieldname") not in standard.get(f.get("dt"), ())]
+	keep = []
 	for f in fields:
-		if f not in keep:
+		if f.get("dt") not in on_bench:
+			print(f"Skipping fixture Custom Field {f['name']}: DocType {f.get('dt')} is not on this bench")
+		elif f.get("fieldname") in standard.get(f.get("dt"), ()):
 			moved.add(f["dt"])
 			print(f"Skipping fixture Custom Field {f['name']}: now a standard field")
+		else:
+			keep.append(f)
 	json.dump(keep, open(cf_path, "w"), indent=4, ensure_ascii=False)
 if moved and os.path.exists(ps_path):
 	setters = json.load(open(ps_path))
@@ -131,12 +147,8 @@ mv \
 
 bench --site test_site install-app erpnext
 bench --site test_site install-app hrms
-bench --site test_site install-app payments
 bench --site test_site install-app india_compliance
 bench --site test_site install-app lending
-bench --site test_site install-app wiki
-bench --site test_site install-app telephony
-bench --site test_site install-app helpdesk
 
 bench --site test_site install-app jewellery_erpnext
 bench --site test_site install-app gke_customization
