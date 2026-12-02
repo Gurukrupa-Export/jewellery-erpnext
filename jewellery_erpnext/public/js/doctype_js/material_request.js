@@ -45,25 +45,29 @@ frappe.ui.form.on("Material Request", {
 				});
 			});
 		}
-		frm.add_custom_button(
-			__("Parent Manufacturing Order"),
-			function () {
-				erpnext.utils.map_current_doc({
-					method: "jewellery_erpnext.jewellery_erpnext.customization.material_request.material_request.get_pmo_data",
-					source_doctype: "Parent Manufacturing Order",
-					target: frm,
-					date_field: "posting_date",
-					setters: {
-						company: frm.doc.company,
-					},
-					get_query_filters: {
-						docstatus: 1,
-					},
-					size: "extra-large",
-				});
-			},
-			__("Get Items From")
-		);
+		// Past Draft the Items table is read-only for non-System-Manager users (patch
+		// lock_material_request_items_only), so do not offer a button that would add rows to it.
+		if (!mr_items_locked(frm)) {
+			frm.add_custom_button(
+				__("Parent Manufacturing Order"),
+				function () {
+					erpnext.utils.map_current_doc({
+						method: "jewellery_erpnext.jewellery_erpnext.customization.material_request.material_request.get_pmo_data",
+						source_doctype: "Parent Manufacturing Order",
+						target: frm,
+						date_field: "posting_date",
+						setters: {
+							company: frm.doc.company,
+						},
+						get_query_filters: {
+							docstatus: 1,
+						},
+						size: "extra-large",
+					});
+				},
+				__("Get Items From")
+			);
+		}
 		// if (!frm.doc.custom_mop_se && frm.doc.docstatus == 1) {
 		// 	frm.add_custom_button(__("Transfer To MOP"), () => frm.events.make_stock_entry(frm));
 		// }
@@ -600,6 +604,13 @@ function apply_reservation_warehouse(frm) {
 		// keeping header and rows consistent so reset_default_field_value cannot clear it.
 		frm.set_value("set_warehouse", targets[0]);
 	});
+}
+
+// Same condition as the read_only_depends_on the lock_material_request_items_only patch puts
+// on the Items table; the server guard (guard_non_system_manager_field_edits) enforces it.
+function mr_items_locked(frm) {
+	const state = frm.doc.workflow_state;
+	return !!state && state !== "Draft" && !frappe.user_roles.includes("System Manager");
 }
 
 // Mirrors _current_material_warehouse in doc_events/material_request.py: a completed
