@@ -2566,7 +2566,7 @@ _RESOLVE = (
 )
 _RECALC = (
 	"jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_tracking."
-	"recalculate_msl_tracking"
+	"_recalculate_msl_tracking"
 )
 _QUEUE = (
 	"jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_tracking."
@@ -2712,7 +2712,7 @@ class TestEmployeeIRMSLTracking(IntegrationTestCase):
 				"Warehouse Issue/Receive",
 				lambda: warehouse_stock_entry._refresh_tracking("MSL-WH"),
 				"jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_stock_entry."
-				"recalculate_msl_tracking",
+				"_recalculate_msl_tracking",
 			),
 		):
 			with self.subTest(label):

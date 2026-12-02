@@ -460,6 +460,7 @@ def make_department_mop_stock_entry(self, **kwargs):
 @frappe.whitelist()
 def get_pmo_data(source_name, target_doc=None):
 	require_doc_perm("Parent Manufacturing Order", source_name)
+
 	def set_missing_values(source, target):
 		MR = frappe.qb.DocType("Stock Entry")
 		MRI = frappe.qb.DocType("Stock Entry Detail")

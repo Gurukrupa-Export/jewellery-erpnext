@@ -469,7 +469,9 @@ def get_html_data(doc):
 	if isinstance(doc, str):
 		doc = json.loads(doc)
 	name = doc.get("name")
-	require_doc_perm("Stock Entry", name if name and frappe.db.exists("Stock Entry", name) else None)
+	require_doc_perm(
+		"Stock Entry", name if name and frappe.db.exists("Stock Entry", name) else None
+	)
 	itemwise_data = {}
 	for row in doc.get("items"):
 		row = frappe._dict(row)

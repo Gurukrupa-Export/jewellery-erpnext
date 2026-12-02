@@ -401,6 +401,10 @@ def recalculate_msl_tracking(warehouse):
 	(``ignore_msl_guards``) since this is a system-driven derived-cache write.
 	"""
 	require_doc_perm("Warehouse", warehouse)
+	return _recalculate_msl_tracking(warehouse=warehouse)
+
+
+def _recalculate_msl_tracking(warehouse):
 	if not is_msl_warehouse(warehouse):
 		return 0
 
@@ -524,7 +528,7 @@ def refresh_msl_tracking_job(warehouse):
 		# reads Redis.
 		frappe.cache.delete_value(key)
 		frappe.db.commit()
-		run_with_retry(recalculate_msl_tracking, warehouse)
+		run_with_retry(_recalculate_msl_tracking, warehouse)
 		frappe.db.commit()
 		if not frappe.cache.get_value(key):
 			return

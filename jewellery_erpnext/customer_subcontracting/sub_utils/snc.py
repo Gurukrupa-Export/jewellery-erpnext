@@ -31,7 +31,9 @@ SETTLEABLE_METAL_TYPE = "G"
 
 @frappe.whitelist()
 def validate_button_visibility(mwo):
-	require_doc_perm("Manufacturing Work Order", mwo if isinstance(mwo, str) else mwo.name)
+	require_doc_perm(
+		"Manufacturing Work Order", mwo if isinstance(mwo, str) else mwo.name
+	)
 	mwo = _get_mwo(mwo)
 	# Already settled: nothing to do. This also short-circuits the heavier live
 	# Make Receive computation below for the common already-done case.
@@ -201,7 +203,9 @@ def stamp_snc_requirement(doc, method=None):
 
 @frappe.whitelist()
 def create_snc(mwo):
-	require_doc_perm("Manufacturing Work Order", mwo if isinstance(mwo, str) else mwo.name)
+	require_doc_perm(
+		"Manufacturing Work Order", mwo if isinstance(mwo, str) else mwo.name
+	)
 	require_doctype_perm("Stock Entry", "create")
 	require_doctype_perm("Stock Entry", "submit")
 	mwo = _get_mwo(mwo)
