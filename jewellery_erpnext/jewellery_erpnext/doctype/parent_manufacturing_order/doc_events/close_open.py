@@ -14,11 +14,12 @@ on_update_after_submit (a submitted PMO's):
 
 Hold has no readiness check: it freezes the work wherever it is, in progress or in transit
 included -- while held, no IR (Issue or Receive), Stock Entry or Material Request moves for
-it, and Open puts every record back. Close needs every open work order back in planning -- the department a Split is allowed in
-(SPLIT_ALLOWED_DEPARTMENT), whatever the company suffix -- with no material on it or its
-current operation and no draft transaction for them. The Close / Hold Request Departments
-of MOP Settings are only where a requested PMO's work orders may be transferred; they do not
-count as planning.
+it, and Open puts every record back. Close needs every open work order in the Close
+Department of MOP Settings -- or, when none is set, in planning: the department a Split is
+allowed in (SPLIT_ALLOWED_DEPARTMENT), whatever the company suffix -- with no material on it
+or its current operation and no draft transaction for them. The Close / Hold Request
+Departments of MOP Settings are only where a requested PMO's work orders may be transferred;
+they do not count for a Close.
 
 Close requests. The buttons are only Hold, Open and Close. When the only reason a Close is
 refused is that the work orders are not back yet (elsewhere, in progress or in transit,
@@ -134,6 +135,7 @@ REASON_LIST_OF = {REQUEST_CLOSE: CLOSE, WITHDRAW: OPEN}
 # raw material to them.
 CLOSE_HOLD_DEPARTMENTS_DOCTYPE = "PMO Close Hold Department"
 CLOSE_HOLD_DEPARTMENTS_FIELD = "pmo_close_hold_departments"
+CLOSE_DEPARTMENT_FIELD = "pmo_close_department"
 BLOCKED_TYPES_DOCTYPE = "PMO Request Blocked Stock Entry Type"
 BLOCKED_TYPES_FIELD = "pmo_request_blocked_stock_entry_types"
 
@@ -774,8 +776,8 @@ def _problem_list(pmo_name, action, docs, stock=True):
 		elsewhere = [r for r in submitted if r.department not in allowed]
 	if elsewhere:
 		message = _(
-			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the Manufacturing Plan and Management Department."
-		)
+			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the {0} Department."
+		).format(frappe.bold(_planning_label()))
 		problems.append(
 			(
 				PROBLEM_DEPARTMENT,
@@ -873,15 +875,24 @@ def _problem_list(pmo_name, action, docs, stock=True):
 	return problems
 
 
+def close_department():
+	"""MOP Settings > Close Department: where a Close needs the work orders, or None."""
+	return frappe.db.get_single_value(REASONS_SETTINGS, CLOSE_DEPARTMENT_FIELD) or None
+
+
 def _planning_departments(departments):
-	"""Those of ``departments`` that are the planning department (by its name, whatever the
-	company suffix): where a Close needs the work orders. The Close / Hold Request
-	Departments of MOP Settings do not count -- they are transfer destinations only."""
+	"""Those of ``departments`` where a Close needs the work orders: the Close Department of
+	MOP Settings, or -- when none is set -- the planning department (by its name, whatever the
+	company suffix). The Close / Hold Request Departments do not count -- they are transfer
+	destinations only."""
 	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order import (
 		SPLIT_ALLOWED_DEPARTMENT,
 	)
 
 	departments = sorted(d for d in departments if d)
+	configured = close_department()
+	if configured:
+		return {d for d in departments if d == configured}
 	allowed = set()
 	if departments:
 		names = dict(
@@ -1117,7 +1128,11 @@ def _request_plan(doc, action, docs=None):
 		frappe.throw(
 			"<br><br>".join(transfers), title=_("{0} Refused").format(_(action))
 		)
-	return {"departments": departments, "pending": _work_orders_to_return(target, docs)}
+	return {
+		"departments": departments,
+		"close_department": _planning_label(),
+		"pending": _work_orders_to_return(target, docs),
+	}
 
 
 def _request_offer(doc, action, docs):
@@ -1141,6 +1156,7 @@ def _request_offer(doc, action, docs):
 		"problems": [message for _kind, message in problems],
 		"reasons": _configured_reasons(request),
 		"departments": departments,
+		"close_department": _planning_label(),
 		"pending": _work_orders_to_return(action, docs),
 	}
 
@@ -1986,11 +2002,12 @@ def _required_close_hold_departments():
 
 
 def _planning_label():
+	"""The department a Close needs the work orders in, for a message."""
 	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order import (
 		SPLIT_ALLOWED_DEPARTMENT,
 	)
 
-	return SPLIT_ALLOWED_DEPARTMENT
+	return close_department() or SPLIT_ALLOWED_DEPARTMENT
 
 
 def _transfer_targets(departments):
