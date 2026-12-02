@@ -19,6 +19,20 @@ from jewellery_erpnext.refining.doctype.refining_entry.refining_entry import Ref
 
 MOD = "jewellery_erpnext.refining.doctype.refining_entry.refining_entry"
 WH = "Diamond Setting Scrap - KG"
+_real_get_value = frappe.db.get_value
+
+
+def _get_value(answers):
+	"""frappe.db.get_value answering only ``answers`` ({doctype: value}). Everything else goes
+	to the real one: flt() reads the System Settings rounding method through it, and a blanket
+	mock rounds every quantity to 0 once that setting is not cached (as under run-tests)."""
+
+	def get_value(doctype, *args, **kwargs):
+		if doctype in answers:
+			return answers[doctype]
+		return _real_get_value(doctype, *args, **kwargs)
+
+	return get_value
 OCTOBER = {"ML-22": [("B-OCT-1", 2.5), ("B-OCT-2", 1.0)], "DBK-7": [("B-OCT-D", 0.032)]}
 
 
@@ -77,7 +91,7 @@ class TestScrapDateRange(IntegrationTestCase):
 	def test_system_quantity_and_fetch_count_only_the_period(self):
 		entry = _entry()
 		self.assertAlmostEqual(entry._dust_available_qty(WH), 3.532)
-		with patch(f"{MOD}.frappe.db.get_value", return_value="Gram"):
+		with patch(f"{MOD}.frappe.db.get_value", side_effect=_get_value({"Item": "Gram"})):
 			entry._fetch_loss_items_from_warehouse(WH)
 		self.assertEqual(
 			{r.item_code: r.qty for r in entry.material_items}, {"ML-22": 3.5, "DBK-7": 0.032}
@@ -93,7 +107,7 @@ class TestScrapDateRange(IntegrationTestCase):
 		]
 		with (
 			patch("erpnext.stock.doctype.batch.batch.get_batch_qty", return_value=stock),
-			patch(f"{MOD}.frappe.db.get_value", return_value=100.0),
+			patch(f"{MOD}.frappe.db.get_value", side_effect=_get_value({"Bin": 100.0})),
 		):
 			allocs = entry.allocate_fifo_batches(
 				"ML-22", WH, 3.0, throw_if_missing=False, only_batches={"B-OCT-1", "B-OCT-2"}
