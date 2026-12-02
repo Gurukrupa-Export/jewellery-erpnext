@@ -224,7 +224,7 @@ frappe.ui.form.on("Employee IR", {
 			// }
 			var query_filters = {
 				department: frm.doc.department,
-				manufacturing_work_order: frm.doc.scan_mwo,
+				manufacturing_work_order: scanned,
 			};
 			if (frm.doc.type == "Issue") {
 				query_filters["department_ir_status"] = ["not in", ["In-Transit", "Revert"]];
@@ -235,12 +235,12 @@ frappe.ui.form.on("Employee IR", {
 					)
 				)
 					query_filters["operation"] = ["is", "not set"];
-				if (
-					!["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
-						frm.doc.department
-					)
-				)
-					query_filters["department_ir_status"] = ["=", "Received"];
+				// if (
+				// 	["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
+				// 		frm.doc.department
+				// 	)
+				// )
+				// 	query_filters["department_ir_status"] = ["=", "Received"];
 
 				if (frm.doc.subcontracting == "Yes") {
 					query_filters["employee"] = ["is", "not set"];

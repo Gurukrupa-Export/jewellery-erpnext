@@ -3013,6 +3013,12 @@ def create_test_data():
 
 			_ensure_supplier_metal_weight_limit_field()
 
+			from jewellery_erpnext.patches.add_stock_reconciliation_summary_fields import (
+				execute as _ensure_stock_reconciliation_summary_fields,
+			)
+
+			_ensure_stock_reconciliation_summary_fields()
+
 			from jewellery_erpnext.patches.add_mr_is_free_item_field import (
 				execute as _ensure_mr_is_free_item_field,
 			)
@@ -3126,6 +3132,12 @@ def create_test_data():
 			)
 
 			refinery_flow_fields()
+
+			from jewellery_erpnext.patches.add_gk_refining_receipt_fields import (
+				execute as gk_refining_receipt_fields,
+			)
+
+			gk_refining_receipt_fields()
 
 			# Serial No.custom_order_type is NOT in the git_action_v16 fixtures, so — like
 			# the other custom-field patches above — it must be provisioned here for
