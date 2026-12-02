@@ -439,9 +439,13 @@ function request_message(detail) {
 	const destination = departments.length
 		? frappe.utils.comma_or(departments)
 		: `<b>${__("a Close / Hold Request Department")}</b>`;
+	// MOP Settings > Close Department (Manufacturing Plan & Management when it is empty).
+	const close_department = `<b>${frappe.utils.escape_html(
+		(detail && detail.close_department) || __("the Close Department")
+	)}</b>`;
 	return __(
-		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or Manufacturing Plan & Management (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in Manufacturing Plan & Management with no metal.",
-		[destination]
+		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or {1} (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in {1} with no metal.",
+		[destination, close_department]
 	);
 }
 
