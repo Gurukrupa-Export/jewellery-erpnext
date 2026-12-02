@@ -161,6 +161,14 @@ class _Base(IntegrationTestCase):
 		# Build the translation cache before any frappe.get_all stub is active.
 		frappe._("Work Order Closed or on Hold")
 
+	def setUp(self):
+		super().setUp()
+		# No Close Department in MOP Settings: a Close needs Manufacturing Plan & Management.
+		# TestCloseDepartment sets one.
+		stub = patch(f"{CO}.close_department", return_value=None)
+		stub.start()
+		self.addCleanup(stub.stop)
+
 
 class TestIRGuardChecksSubmitToo(_Base):
 	def _ir(self, docstatus):
@@ -845,7 +853,7 @@ class TestProblems(_Base):
 		self.assertEqual(self._problems("Hold", docs), [])
 		(problem,) = self._problems("Close", docs)
 		self.assertIn(
-			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the Manufacturing Plan and Management Department.",
+			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the <strong>Manufacturing Plan & Management</strong> Department.",
 			problem,
 		)
 		self.assertIn("MWO-1", problem)
@@ -1788,7 +1796,9 @@ class TestRequestReadiness(_Base):
 		with no metal and the PMO closed. A Close needs Manufacturing Plan & Management."""
 		docs = _docs(mwos=[_mwo("MWO-1", department="Central - T")])
 		(problem,) = self._problems("Close", docs, departments=["Central - T", MPM])
-		self.assertIn("must be in the Manufacturing Plan and Management", problem)
+		self.assertIn(
+			"must be in the <strong>Manufacturing Plan & Management</strong>", problem
+		)
 		self.assertIn("MWO-1 (Central - T)", problem)
 		self.assertNotIn("accepted too", problem)
 
@@ -3101,3 +3111,44 @@ class TestCloseTakesTheRequestReason(_Base):
 				frappe.ValidationError, "Choose one of the reasons"
 			):
 				close_open.apply_action("PMO-1", "Hold")
+
+
+class TestCloseDepartment(_Base):
+	"""MOP Settings > Close Department: where a Close needs the work orders, instead of
+	Manufacturing Plan & Management."""
+
+	DEPARTMENTS = TestProblems.DEPARTMENTS
+	_problems = TestProblems._problems
+
+	def setUp(self):
+		super().setUp()
+		stub = patch(f"{CO}.close_department", return_value="Central - T")
+		stub.start()
+		self.addCleanup(stub.stop)
+
+	def test_the_close_department_is_where_a_close_needs_the_work_orders(self):
+		docs = _docs(mwos=[_mwo("MWO-1", department="Central - T")])
+		self.assertEqual(self._problems("Close", docs), [])
+		# Manufacturing Plan & Management no longer counts once a Close Department is set.
+		docs = _docs(mwos=[_mwo("MWO-1")])
+		(problem,) = self._problems("Close", docs)
+		self.assertIn("must be in the <strong>Central - T</strong> Department", problem)
+
+	def test_label_and_transfer_targets_use_it(self):
+		self.assertEqual(close_open._planning_label(), "Central - T")
+		self.assertEqual(
+			close_open._transfer_targets(["Returns - T"]),
+			["Returns - T", "Central - T"],
+		)
+		self.assertEqual(close_open._transfer_targets(["Central - T"]), ["Central - T"])
+
+	def test_the_setting_is_read_from_mop_settings(self):
+		with patch("frappe.db.get_single_value", return_value="Central - T") as single:
+			self.assertEqual(_REAL_CLOSE_DEPARTMENT(), "Central - T")
+		single.assert_called_once_with("MOP Settings", "pmo_close_department")
+		with patch("frappe.db.get_single_value", return_value=""):
+			self.assertIsNone(_REAL_CLOSE_DEPARTMENT())
+
+
+# Taken at import, before _Base.setUp stubs it.
+_REAL_CLOSE_DEPARTMENT = close_open.close_department

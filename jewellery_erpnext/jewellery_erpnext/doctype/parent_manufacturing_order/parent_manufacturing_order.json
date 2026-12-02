@@ -27,6 +27,8 @@
   "customer",
   "item_code",
   "mould_id",
+  "stylebio",
+  "product_size",
   "serial_no",
   "rowname",
   "amended_from",
@@ -195,6 +197,20 @@
    "fieldtype": "Data",
    "label": "Mould List ID",
    "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fetch_from": "item_code.stylebio",
+   "fieldname": "stylebio",
+   "fieldtype": "Data",
+   "label": "StyleBio",
+   "read_only": 1
+  },
+  {
+   "description": "The design Item's Product Size attribute.",
+   "fieldname": "product_size",
+   "fieldtype": "Data",
+   "label": "Product Size",
    "read_only": 1
   },
   {
@@ -1031,7 +1047,7 @@
    "link_fieldname": "manufacturing_order"
   }
  ],
- "modified": "2026-11-26 12:00:00.000000",
+ "modified": "2026-12-02 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Parent Manufacturing Order",
