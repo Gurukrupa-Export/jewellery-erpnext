@@ -518,9 +518,16 @@ class TestSalesInvoiceValidate(_SIBase):
 		)
 		si.calculate_taxes_and_totals = MagicMock()
 		mocks = _run_with_patches(
-			si, si_events.validate, *_std_validate_patches(include_income_account=False)
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=[patch(f"{SI}._bom_values", return_value=_bom())],
+			),
 		)
-		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		mocks._bom_values.assert_called_once()
+		self.assertEqual(mocks._bom_values.call_args.args[0], "BOM-1")
+		mocks.get_doc.assert_not_called()
 		self._assert_bom_header_sums(si)
 		mocks.set_gst_details.assert_called_once_with(si)
 		mocks.update_si_data.assert_called_once_with(si)
@@ -619,8 +626,8 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
 			patch(
-				f"{SI}.frappe.get_doc",
-				side_effect=lambda dt, name: {
+				f"{SI}._bom_values",
+				side_effect=lambda name, fields: {
 					"BOM-1": _bom(making_charge=10.5),
 					"BOM-2": _bom(making_charge=20.25),
 				}[name],
@@ -668,7 +675,7 @@ class TestOnSubmit(_SIBase):
 		)
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
@@ -712,7 +719,7 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		new_si.insert = MagicMock(side_effect=Exception("boom"))
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
