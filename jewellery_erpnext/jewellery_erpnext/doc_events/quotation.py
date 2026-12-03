@@ -571,7 +571,7 @@ def validate_invoice_item(self):
 		for item_detail in customer_payment_term_doc.customer_payment_details:
 			item_type = item_detail.item_type
 			if item_type and frappe.db.exists("E Invoice Item", item_type):
-				e_invoice_item_doc = frappe.get_doc("E Invoice Item", item_type)
+				e_invoice_item_doc = frappe.get_cached_doc("E Invoice Item", item_type)
 				# Match specific sales_type
 				matched_sales_type_row = None
 				for row in e_invoice_item_doc.sales_type:
