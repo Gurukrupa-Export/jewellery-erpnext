@@ -3,9 +3,12 @@ import json
 import frappe
 from frappe import _
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 
 @frappe.whitelist()
 def update_metal_loss(data):
+	require_doctype_perm("Employee Metal Loss", "create")
 	dates = json.loads(data)
 	if not dates.get("from_date") or not dates.get("to_date"):
 		return frappe.throw(_("Please Specify From Date and To Date"))

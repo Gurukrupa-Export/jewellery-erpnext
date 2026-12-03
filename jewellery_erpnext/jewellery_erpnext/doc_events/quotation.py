@@ -24,6 +24,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 	set_tracking_bom_rate_in_quotation,
 )
+from jewellery_erpnext.permissions import require_doc_perm
 
 
 def _get_values_map(doctype, names, fields):
@@ -285,6 +286,7 @@ def create_bom_scientifically(self):
 
 @frappe.whitelist()
 def generate_bom(name):
+	require_doc_perm("Quotation", name, "write")
 	self = frappe.get_doc("Quotation", name)
 	self.flags.can_be_saved = True
 	frappe.enqueue(
@@ -1414,6 +1416,7 @@ create_new_bom = create_tracking_bom_directly
 
 @frappe.whitelist()
 def xl_preview(docname):
+	require_doc_perm("Quotation", docname)
 	doc = frappe.get_doc("Quotation", docname)
 	precision = frappe.get_value(
 		"Customer", doc.party_name, "custom_precision_variable"

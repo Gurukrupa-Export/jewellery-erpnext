@@ -32,6 +32,8 @@ import frappe
 from frappe import _
 from frappe.utils.nestedset import get_descendants_of
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 #: Roots of the Metal taxonomy. Descendants are resolved from the nested set at runtime.
 #: ``Metal DNU`` is deliberately absent — it is the deprecated group and out of scope.
 METAL_ROOT_ITEM_GROUPS = ("Metal - T", "Metal - V")
@@ -194,6 +196,7 @@ def supplier_item_query(doctype, txt, searchfield, start, page_len, filters):
 	``item_query`` so upstream behaviour (search fields, Party Specific Item, description
 	matching) is preserved; we only add a ``name not in [...]`` exclusion.
 	"""
+	require_doctype_perm("Item", "select")
 	from erpnext.controllers.queries import item_query
 
 	filters = dict(filters or {})
@@ -210,4 +213,5 @@ def supplier_item_query(doctype, txt, searchfield, start, page_len, filters):
 @frappe.whitelist()
 def get_metal_item_group_names() -> list:
 	"""Metal item groups, for the Supplier form's ``item_group`` link filter."""
+	require_doctype_perm("Item Group", "read")
 	return sorted(get_metal_item_groups())
