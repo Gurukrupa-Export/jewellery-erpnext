@@ -92,6 +92,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.test_serial_number_creator --case TestTrackingBomStaysThePlan
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.mop_log.test_mop_log
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.mop_log.test_mop_lineage_stock_entry_bridge
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.employee_loss_entry.test_employee_loss_entry
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.refining.test_refining
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.qc.test_qc
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.combine_job_card.test_combine_job_card
