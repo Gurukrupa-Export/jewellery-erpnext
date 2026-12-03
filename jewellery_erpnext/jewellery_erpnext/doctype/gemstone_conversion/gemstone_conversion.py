@@ -672,6 +672,21 @@ def _get_gemstone_pr_neighbours(source_pr):
 	return neighbours
 
 
+def _gemstone_size_product(size):
+	"""Area-like product of a Gemstone Size attribute: "1.60 MM" -> 1.6, "10.00*6.50 MM" -> 65.0.
+
+	Replaces an eval() of the attribute text; anything that is not numbers joined by "*"
+	is rejected instead of executed.
+	"""
+	try:
+		product = 1.0
+		for part in (size or "").replace("MM", "").split("*"):
+			product *= float(part.strip())
+		return product
+	except ValueError:
+		frappe.throw(_("Invalid Gemstone Size {0}").format(frappe.bold(size)))
+
+
 def validate_gemstone_item(self):
 	src_item = json.loads(
 		frappe.db.sql(
@@ -686,7 +701,7 @@ def validate_gemstone_item(self):
 		)[0]["final_dict"]
 	)
 	s_gemstone_size = src_item.get("Gemstone Size")
-	s_gemstone_size = eval("*".join(s_gemstone_size.replace(" MM", "").split("*")))
+	s_gemstone_size = _gemstone_size_product(s_gemstone_size)
 	src_pr = flt(src_item.get("Gemstone PR"))
 	allowed_prs = _get_gemstone_pr_neighbours(src_pr)
 
@@ -728,9 +743,7 @@ def validate_gemstone_item(self):
 
 			elif attribute == "Gemstone Size":
 				t_gemstone_size = item.get(attribute)
-				t_gemstone_size = eval(
-					"*".join(t_gemstone_size.replace(" MM", "").split("*"))
-				)
+				t_gemstone_size = _gemstone_size_product(t_gemstone_size)
 				if s_gemstone_size < t_gemstone_size:
 					frappe.throw(
 						f"Gemstone Size for this item {target_row.item_code} should not bigger than source item"
