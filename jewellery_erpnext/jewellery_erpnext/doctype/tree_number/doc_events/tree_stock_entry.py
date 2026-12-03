@@ -382,7 +382,16 @@ def _tree_netted_owed(tree, item_code, msl_wh):
 	The loss leg's produce row can never be double-counted: it carries no ``s_warehouse`` and its
 	item is the ML variant, so the warehouse and ``item_code`` predicates both exclude it.
 	"""
-	rows = frappe.db.sql(
+	return _net_owed(_tree_msl_rows(tree.name, item_code, msl_wh), msl_wh)
+
+
+def _tree_msl_rows(tree_name, item_code, msl_wh):
+	"""This tree's own submitted Stock Entry rows of ``item_code`` moving into or out of ``msl_wh``.
+
+	One query feeds both the netted claim (``_net_owed``) and the ownership the tree issued
+	(``tree_draw_claim``).
+	"""
+	return frappe.db.sql(
 		"""
 		SELECT sed.batch_no, sed.s_warehouse, sed.t_warehouse, sed.qty
 		FROM `tabStock Entry Detail` sed
@@ -393,10 +402,13 @@ def _tree_netted_owed(tree, item_code, msl_wh):
 		  AND IFNULL(sed.batch_no, '') != ''
 		  AND (sed.t_warehouse = %(msl)s OR sed.s_warehouse = %(msl)s)
 		""",
-		{"tree": tree.name, "item_code": item_code, "msl": msl_wh},
+		{"tree": tree_name, "item_code": item_code, "msl": msl_wh},
 		as_dict=True,
 	)
 
+
+def _net_owed(rows, msl_wh):
+	"""``{batch_no: qty}`` of ``_tree_msl_rows``: issued into MSL minus taken back out, > eps."""
 	owed = {}
 	for r in rows:
 		qty = flt(r.qty)
@@ -407,6 +419,33 @@ def _tree_netted_owed(tree, item_code, msl_wh):
 
 	eps = _pending_eps()
 	return {b: q for b, q in owed.items() if q > eps}
+
+
+def tree_draw_claim(tree_name, item_code, msl_wh):
+	"""``_dict(own, tiers)``: the metal at ``msl_wh`` that a draw for this tree should take first.
+
+	A casting operation's ``Material Transfer (WORK ORDER)`` draw is stamped with the tree it casts
+	(``main_slip_inject._stamp_se_header``), but its batches used to come from plain FIFO over the
+	employee's whole MSL warehouse, customer metal first. Every tree for that operator shares the
+	warehouse, so the draw for one tree regularly took another tree's customer batch and left its
+	own company metal behind. The starved tree's Receive then found nothing of its own ownership
+	left and ``_throw_tree_shortfall`` refused it (GEPL-TR-26-00360; KGJPL-TR-26-00437 on KGGK).
+
+	* ``own`` -- batches this tree's own entries still net a positive claim on at ``msl_wh``
+	  (``_net_owed``, the same netting as ``_tree_netted_owed``).
+	* ``tiers`` -- the normalised ``(inventory_type, customer)`` ownerships of every batch the tree
+	  ever issued into ``msl_wh``, so a tree whose own batches were already drawn still names its
+	  owner (the same read ``_stock_outside_pool`` makes).
+
+	``None`` when the tree issued nothing of ``item_code`` into ``msl_wh``; the caller then keeps
+	its plain order. Ordering only: this never caps or blocks a draw.
+	"""
+	rows = _tree_msl_rows(tree_name, item_code, msl_wh)
+	issued = {r.batch_no for r in rows if r.t_warehouse == msl_wh}
+	tiers = _tree_issued_tiers(issued)
+	if not tiers:
+		return None
+	return frappe._dict(own=set(_net_owed(rows, msl_wh)), tiers=tiers)
 
 
 def _tree_owed_batches(se, tree, item_code, msl_wh):
