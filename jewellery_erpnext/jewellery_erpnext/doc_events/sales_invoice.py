@@ -10,6 +10,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	_calculate_diamond_amount,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.quotation import update_totals
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 
 def _so_gold_rate_changed(si_gold_rate, sales_order):
@@ -857,6 +858,7 @@ def set_gst_details(self):
 
 @frappe.whitelist()
 def xl_preview_sales_invoice(docname):
+	require_doc_perm("Sales Invoice", docname)
 	# openpyxl is only needed by this one export, so it is imported lazily rather than at
 	# module level — the module is loaded on every Sales Invoice save.
 	from io import BytesIO
@@ -2296,6 +2298,7 @@ def update_income_account(self):
 def get_completed_product_return_orders(
 	doctype, txt, searchfield, start, page_len, filters
 ):
+	require_doctype_perm("Product Return Order Form", "select")
 	return frappe.db.sql(
 		"""
         SELECT pro.name

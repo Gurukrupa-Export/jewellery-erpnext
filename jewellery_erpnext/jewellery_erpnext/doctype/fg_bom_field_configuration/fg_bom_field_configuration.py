@@ -5,6 +5,8 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 
 class FGBOMFieldConfiguration(Document):
 	def validate(self):
@@ -61,6 +63,11 @@ class FGBOMFieldConfiguration(Document):
 @frappe.whitelist()
 def get_active_fields_for_subcategory(subcategory):
 	"""Active configured field rows for a subcategory (server source of truth)."""
+	require_doctype_perm("FG BOM Field Configuration", "read")
+	return _get_active_fields_for_subcategory(subcategory)
+
+
+def _get_active_fields_for_subcategory(subcategory):
 	if not subcategory:
 		return []
 	config = frappe.get_single("FG BOM Field Configuration")

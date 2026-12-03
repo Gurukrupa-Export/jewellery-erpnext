@@ -9,6 +9,7 @@ from frappe.utils import date_diff, flt, nowdate
 from jewellery_erpnext.customer_subcontracting.report.subcontracting_report.subcontracting_report import (
 	get_linked_batches,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 
 def create_gold_repack(doc, method=None):
@@ -800,6 +801,9 @@ def validate_category_waiting_days(doc, method=None):
 
 @frappe.whitelist()
 def create_pending_repack(mwo_name):
+	require_doc_perm("Manufacturing Work Order", mwo_name)
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
 	process_pending_repack_for_mwo(mwo_name)
 	return "Success"
 

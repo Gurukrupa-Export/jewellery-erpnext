@@ -4,6 +4,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 # from frappe.query_builder import Case
 # from frappe.query_builder.functions import Locate
 
@@ -186,6 +188,7 @@ def get_allowed_custom_diamond_grades(
 	The same answer the link query gives the dropdown and the controller enforces on save, so
 	the form can tell whether a value already in the field has just become invalid.
 	"""
+	require_doctype_perm("Parent Manufacturing Order", "read")
 	return custom_override_grades(
 		customer_grades(ref_customer or customer, diamond_quality),
 		sales_type,
@@ -219,6 +222,7 @@ def get_auto_diamond_grade(
 	customer=None, ref_customer=None, diamond_quality=None, is_customer_diamond=0
 ):
 	"""Form-side preview of the grade the PMO controller will store on save."""
+	require_doctype_perm("Parent Manufacturing Order", "read")
 	return resolve_diamond_grade(
 		ref_customer or customer, diamond_quality, is_customer_diamond
 	)
@@ -226,6 +230,7 @@ def get_auto_diamond_grade(
 
 @frappe.whitelist()
 def get_diamond_grade(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Attribute Value", "select")
 	if isinstance(filters, str):
 		filters = json.loads(filters)
 
