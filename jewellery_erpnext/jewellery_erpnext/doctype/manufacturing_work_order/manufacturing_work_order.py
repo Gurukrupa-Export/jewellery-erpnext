@@ -1144,6 +1144,7 @@ def create_manufacturing_operation(doc, last_operation=None):
 		mop.department = doc.department
 		mop.manufacturing_plan=""
 		mop.manufacturing_plan_kggk= doc.manufacturing_plan
+		mop.flags.ignore_links = True
 	else:
 		mop.operation = operation
 		mop.department = department
