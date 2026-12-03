@@ -992,7 +992,7 @@ class TestRefiningEntry(IntegrationTestCase):
 		with (
 			patch(
 				"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation."
-				"manufacturing_operation.create_mr_wo_stock_entry"
+				"manufacturing_operation._create_mr_wo_stock_entry"
 			) as receive,
 			patch.object(frappe.db, "get_all", side_effect=only_sre_lookup_is_faked),
 		):
@@ -1041,7 +1041,7 @@ class TestRefiningEntry(IntegrationTestCase):
 			) as preflight,
 			patch(
 				"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation."
-				"manufacturing_operation.create_mr_wo_stock_entry",
+				"manufacturing_operation._create_mr_wo_stock_entry",
 				return_value={"docname": None},
 			),
 		):
@@ -3626,7 +3626,7 @@ class TestSerialMaterialRows(IntegrationTestCase):
 				side_effect=lambda code: code.startswith(("M-", "ML-")),
 			),
 			patch.object(RefiningEntry, "_is_returned_intact", return_value=False),
-			patch.object(re_module, "get_item_from_attribute", return_value=metal_item),
+			patch.object(re_module, "_get_item_from_attribute", return_value=metal_item),
 		):
 			re.build_material_table()
 		return re, serial_purity

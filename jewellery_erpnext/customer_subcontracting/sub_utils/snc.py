@@ -15,9 +15,10 @@ from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils im
 	snc_settlement_conversion,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
-	create_mr_wo_stock_entry,
-	get_make_receive_entry_rows,
+	_create_mr_wo_stock_entry,
+	_get_make_receive_entry_rows,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 PURITY_PRIORITY = ("24KT", "22KT", "20KT", "18KT")
 # Item templates whose borrowed rows SNC settles: Metal and Finding variants...
@@ -30,6 +31,9 @@ SETTLEABLE_METAL_TYPE = "G"
 
 @frappe.whitelist()
 def validate_button_visibility(mwo):
+	require_doc_perm(
+		"Manufacturing Work Order", mwo if isinstance(mwo, str) else mwo.name
+	)
 	mwo = _get_mwo(mwo)
 	# Already settled: nothing to do. This also short-circuits the heavier live
 	# Make Receive computation below for the common already-done case.
@@ -199,6 +203,11 @@ def stamp_snc_requirement(doc, method=None):
 
 @frappe.whitelist()
 def create_snc(mwo):
+	require_doc_perm(
+		"Manufacturing Work Order", mwo if isinstance(mwo, str) else mwo.name
+	)
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
 	mwo = _get_mwo(mwo)
 	if not validate_button_visibility(mwo.name):
 		frappe.throw(
@@ -734,7 +743,7 @@ def _get_receivable_gold_rows(mwo, target_warehouse=None):
 		target_warehouse = rm_warehouses[0] if rm_warehouses else None
 
 	rows = (
-		get_make_receive_entry_rows(
+		_get_make_receive_entry_rows(
 			mwo.manufacturing_operation, target_warehouse=target_warehouse
 		).get("rows")
 		or []
@@ -797,7 +806,7 @@ def trigger_make_receive(mwo, target_warehouse, receive_items=None):
 	if not receive_items:
 		frappe.throw(_("No Make Receive rows are available for SNC."))
 
-	result = create_mr_wo_stock_entry(
+	result = _create_mr_wo_stock_entry(
 		{
 			"manufacturing_operation": mwo.manufacturing_operation,
 			"receive_items": receive_items,

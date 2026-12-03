@@ -49,6 +49,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.finding_
 	FINDING_CATEGORY_ATTRIBUTE,
 	FINDING_PREFIX,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 
 HYBRID_SALES_TYPE = "Hybrid"
 CUSTOMER_GOODS = "Customer Goods"
@@ -497,6 +498,7 @@ def get_batch_no(doctype, txt, searchfield, start, page_len, filters):
 	The Stock Entry form adds ``PICKER_CONTEXT_KEYS`` to the filters; anything else (another
 	doctype, a non-Hybrid order, an unlisted finding) gets ERPNext's result unchanged.
 	"""
+	require_doctype_perm("Stock Entry", "read")
 	filters = frappe._dict(filters or {})
 	context = {key: filters.pop(key, None) for key in PICKER_CONTEXT_KEYS}
 	batches = erpnext_get_batch_no(doctype, txt, searchfield, start, page_len, filters)
@@ -532,6 +534,7 @@ def get_finding_sub_categories(doctype, txt, searchfield, start, page_len, filte
 	The sibling of ``department_operation.get_finding_categories``: sourced from the Item
 	Attribute, which holds the strings finding items actually carry.
 	"""
+	require_doctype_perm("Item Attribute", "select")
 	IAV = frappe.qb.DocType("Item Attribute Value")
 	return (
 		frappe.qb.from_(IAV)

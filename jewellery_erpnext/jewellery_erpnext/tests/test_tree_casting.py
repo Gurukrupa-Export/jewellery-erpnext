@@ -424,7 +424,7 @@ class TestCastingIssueQtySeed(IntegrationTestCase):
 			(None, _MWODoc(name="B", metal_weight=2.343, gross_wt=0.0, **attrs)),
 		]
 		with patch.object(
-			tree_casting, "get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
+			tree_casting, "_get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
 		):
 			out = tree_casting.casting_issue_qty_by_item(rows)
 		# Both MWOs resolve to the same metal item -> summed; gross_wt (0) is irrelevant.
@@ -465,7 +465,7 @@ class TestCastingIssueQtySeed(IntegrationTestCase):
 			),
 			patch.object(tree_casting.frappe, "new_doc", return_value=fake_tree),
 			patch.object(
-				tree_casting, "get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
+				tree_casting, "_get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
 			),
 			patch.object(tree_casting.frappe.db, "set_value"),
 		):
@@ -535,7 +535,7 @@ class TestIssueStampsTreeOnEirRows(IntegrationTestCase):
 			),
 			patch.object(tree_casting.frappe, "new_doc", return_value=fake_tree),
 			patch.object(
-				tree_casting, "get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
+				tree_casting, "_get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
 			),
 			patch.object(tree_casting.frappe.db, "set_value"),
 		):
@@ -872,7 +872,7 @@ class TestValidateCastingReceive(IntegrationTestCase):
 			patch.object(tree_casting.frappe, "get_doc", return_value=tree),
 			patch.object(tree_casting.frappe, "get_precision", return_value=3),
 			patch.object(
-				tree_casting, "get_item_from_attribute", return_value=self.ITEM
+				tree_casting, "_get_item_from_attribute", return_value=self.ITEM
 			),
 		):
 			tree_casting.validate_casting_receive(eir)
@@ -956,7 +956,7 @@ class TestUpdateTreeOnReceiveCancel(IntegrationTestCase):
 			patch.object(tree_casting.frappe, "get_doc", return_value=tree),
 			patch.object(tree_casting.frappe, "get_precision", return_value=3),
 			patch.object(
-				tree_casting, "get_item_from_attribute", return_value=self.ITEM
+				tree_casting, "_get_item_from_attribute", return_value=self.ITEM
 			),
 			# _credit_wo_received_gross reads child rows directly for any tree this
 			# receive only REPORTS against (no draw); keep it off the real DB.
@@ -1311,7 +1311,7 @@ class TestCastingGroupStamp(IntegrationTestCase):
 			),
 			patch.object(tree_casting.frappe, "new_doc", return_value=fake_tree),
 			patch.object(
-				tree_casting, "get_item_from_attribute", return_value="M-ITEM"
+				tree_casting, "_get_item_from_attribute", return_value="M-ITEM"
 			),
 			patch.object(tree_casting.frappe.db, "set_value") as set_value,
 		):
@@ -3643,7 +3643,7 @@ class TestMopCarriesTheTree(IntegrationTestCase):
 			),
 			patch.object(tree_casting.frappe, "new_doc", return_value=fake_tree),
 			patch.object(
-				tree_casting, "get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
+				tree_casting, "_get_item_from_attribute", return_value="M-G-22KT-91.9-Y"
 			),
 			patch.object(tree_casting.frappe.db, "set_value") as set_value,
 		):

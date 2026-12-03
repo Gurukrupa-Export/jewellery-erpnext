@@ -9,7 +9,8 @@ from frappe.utils import cint, flt
 from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority import (
 	stamp_produce_rows_from_consumes,
 )
-from jewellery_erpnext.utils import get_item_from_attribute
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+from jewellery_erpnext.utils import _get_item_from_attribute
 
 
 class MainSlip(Document):
@@ -388,7 +389,7 @@ class MainSlip(Document):
 def create_material_request(doc):
 	mr = frappe.new_doc("Material Request")
 	mr.material_request_type = "Material Transfer"
-	item = get_item_from_attribute(
+	item = _get_item_from_attribute(
 		doc.metal_type, doc.metal_touch, doc.metal_purity, doc.metal_colour
 	)
 	if not item:
@@ -428,7 +429,10 @@ def create_stock_entries(
 	metal_purity,
 	metal_colour=None,
 ):
-	item = get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour)
+	require_doc_perm("Main Slip", main_slip, "write")
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
+	item = _get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour)
 	if not item:
 		frappe.throw(_("No Item found for selected atrributes in main slip"))
 	if flt(actual_qty) <= 0:
@@ -577,6 +581,9 @@ def create_process_loss(
 	inventory_type,
 	customer=None,
 ):
+	require_doc_perm("Main Slip", main_slip, "write")
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
 	qty = flt(qty, 3)
 	metal_loss = flt(metal_loss, 3)
 
@@ -940,7 +947,7 @@ def get_main_slip_item(main_slip):
 		["metal_type", "metal_touch", "metal_purity", "metal_colour"],
 		as_dict=1,
 	)
-	item = get_item_from_attribute(
+	item = _get_item_from_attribute(
 		ms.metal_type, ms.metal_touch, ms.metal_purity, ms.metal_colour
 	)
 	return item
@@ -971,6 +978,7 @@ def create_loss_item(item, item_attr_dict):
 
 @frappe.whitelist()
 def get_any_item_from_attribute(variant_of, attributes):
+	require_doctype_perm("Item", "read")
 	Item = frappe.qb.DocType("Item")
 	ItemVariantAttribute = frappe.qb.DocType("Item Variant Attribute")
 	conditions = []

@@ -36,6 +36,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.material_request.utils.pr
 from jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement import (
 	check_material_request_transfer,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 
 def _get_default_gemstone_item(manufacturer):
@@ -1240,6 +1241,8 @@ def make_stock_entry(source_name, target_doc=None):
 def make_in_transit_stock_entry(
 	source_name, to_warehouse, transfer_type, pmo=None, mnfr=None
 ):
+	require_doc_perm("Material Request", source_name)
+	require_doctype_perm("Stock Entry", "create")
 	# All three fields come off the same Warehouse row, so read it once.
 	to_department, warehouse_type, in_transit_warehouse = frappe.db.get_value(
 		"Warehouse",
@@ -1328,7 +1331,6 @@ def make_in_transit_stock_entry(
 	return ste_doc
 
 
-@frappe.whitelist()
 def create_stock_entry(self, method):
 	validate_gemstone_alternative_items(self)
 
@@ -1475,11 +1477,13 @@ def create_stock_entry(self, method):
 @frappe.whitelist()
 def get_reservation_warehouses(manufacturer):
 	"""``{variant: target_warehouse}`` for the desk form's set_warehouse auto-fill."""
+	require_doctype_perm("Material Request", "read")
 	return get_variant_warehouse_map(manufacturer)
 
 
 @frappe.whitelist()
 def get_item_details(args, for_update=False):
+	require_doctype_perm("Material Request", "read")
 	if isinstance(args, str):
 		args = json.loads(args)
 

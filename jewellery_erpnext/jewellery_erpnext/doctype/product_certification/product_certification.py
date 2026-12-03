@@ -40,6 +40,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.serial_nu
 from jewellery_erpnext.jewellery_erpnext.doctype.tree_number.tree_material_balance import (
 	tree_metal_qty,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 
 def _row_key(row):
@@ -1682,7 +1683,7 @@ class ProductCertification(Document):
 		consumer of Main Slip in the app works against draft ("In Use") slips, so requiring
 		``docstatus == 1`` rejected the live ones.
 		"""
-		from jewellery_erpnext.utils import get_item_from_attribute
+		from jewellery_erpnext.utils import _get_item_from_attribute
 
 		tree = frappe.db.get_value(
 			"Tree Number",
@@ -1737,7 +1738,7 @@ class ProductCertification(Document):
 			order_by="idx asc",
 		)
 
-		item_code = get_item_from_attribute(
+		item_code = _get_item_from_attribute(
 			metal.metal_type,
 			metal.metal_touch,
 			metal.metal_purity,
@@ -2656,6 +2657,8 @@ def get_stock_item_against_mwo(
 
 @frappe.whitelist()
 def create_product_certification_receive(source_name, target_doc=None):
+	require_doc_perm("Product Certification", source_name)
+	require_doctype_perm("Product Certification", "create")
 	if (
 		frappe.db.get_value("Product Certification", source_name, "receive_status")
 		== FULLY_RECEIVED

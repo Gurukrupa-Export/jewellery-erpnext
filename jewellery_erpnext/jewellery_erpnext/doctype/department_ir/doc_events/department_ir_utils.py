@@ -11,6 +11,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.sample_goods import
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.validation_utils import (
 	update_mop_balance,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 # The weight buckets a Department IR Operation row mirrors from its Manufacturing
 # Operation. Same names on both doctypes, so one list drives the read and the write and
@@ -110,6 +111,10 @@ def validate_mwo(self):
 def get_summary_data(doc):
 	if isinstance(doc, str):
 		doc = json.loads(doc)
+	if doc.get("name") and frappe.db.exists("Department IR", doc.get("name")):
+		require_doc_perm("Department IR", doc.get("name"))
+	else:
+		require_doctype_perm("Department IR", "read")
 
 	data = [
 		{

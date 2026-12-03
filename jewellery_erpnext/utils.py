@@ -10,6 +10,12 @@ from frappe.query_builder import CustomFunction
 from frappe.query_builder.functions import Locate
 from frappe.utils import flt
 
+from jewellery_erpnext.permissions import (
+	require_doc_perm,
+	require_docs_perm,
+	require_doctype_perm,
+)
+
 # One carat is 0.2 g. A ``*_wt_in_gram`` field is a DERIVED view of its carat
 # counterpart -- convert the total once, at the end, never per ledger row.
 CARAT_TO_GRAM = 0.2
@@ -88,6 +94,7 @@ def set_items_from_attribute(item_template, item_template_attribute, stockable=F
 	It defaults to False because this is also the generic variant resolver for
 	ordinary templates, where the template's own flags are the right answer.
 	"""
+	require_doctype_perm("Item", "read")
 	if isinstance(item_template_attribute, str):
 		item_template_attribute = json.loads(item_template_attribute)
 	args = {}
@@ -161,6 +168,16 @@ def bulk_map(doctype, names, fields):
 
 @frappe.whitelist()
 def get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour=None):
+	require_doctype_perm("Item", "read")
+	return _get_item_from_attribute(
+		metal_type=metal_type,
+		metal_touch=metal_touch,
+		metal_purity=metal_purity,
+		metal_colour=metal_colour,
+	)
+
+
+def _get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour=None):
 	# items are created without metal_touch as attribute so not considering it in condition for now
 	ItemVariantAttribute = frappe.qb.DocType("Item Variant Attribute")
 	Item = frappe.qb.DocType("Item")
@@ -235,6 +252,7 @@ def get_item_from_attribute(metal_type, metal_touch, metal_purity, metal_colour=
 def get_item_from_attribute_full(
 	metal_type, metal_touch, metal_purity, metal_colour=None
 ):
+	require_doctype_perm("Item", "read")
 	# items are created without metal_touch as attribute so not considering it in condition for now
 	ItemVariantAttribute = frappe.qb.DocType("Item Variant Attribute")
 	Item = frappe.qb.DocType("Item")
@@ -521,20 +539,12 @@ def get_value(doctype, filters, fields, default=None, debug=0):
 	return default
 
 
-@frappe.whitelist()
-def db_get_value(doctype, docname, fields):
-	# this is created to bypass permission issue during db call from client script
-	import json
-
-	fields = json.loads(fields)
-	return frappe.db.get_value(doctype, docname, fields, as_dict=1)
-
-
 # searches for customers with Sales Type
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def customer_query(doctype, txt, searchfield, start, page_len, filters):
 	"""query to filter customers with sales type"""
+	require_doctype_perm("Customer", "select")
 
 	Customer = frappe.qb.DocType("Customer")
 	SalesType = frappe.qb.DocType("Sales Type")
@@ -600,6 +610,7 @@ def customer_query(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def get_sales_invoice_items(sales_invoices):
+	require_docs_perm("Sales Invoice", sales_invoices)
 	if isinstance(sales_invoices, str):
 		sales_invoices = json.loads(sales_invoices)
 
@@ -631,6 +642,7 @@ def get_sales_invoice_items(sales_invoices):
 
 @frappe.whitelist()
 def get_sales_order_items(customer_approval_name):
+	require_doc_perm("Customer Approval", customer_approval_name)
 	doc = frappe.get_doc("Customer Approval", customer_approval_name)
 
 	if doc.docstatus != 1:
@@ -659,6 +671,7 @@ def get_sales_order_items(customer_approval_name):
 @frappe.validate_and_sanitize_search_inputs
 def supplier_query(doctype, txt, searchfield, start, page_len, filters):
 	"""query to filter suppliers with purchase type"""
+	require_doctype_perm("Supplier", "select")
 	Supplier = frappe.qb.DocType("Supplier")
 	PurchaseType = frappe.qb.DocType("Purchase Type")
 
@@ -722,6 +735,10 @@ def supplier_query(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def get_type_of_party(doc, parent, field):
+	party_doctype = {"Sales Type Multiselect": "Customer", "Purchase Type Multiselect": "Supplier"}.get(doc)
+	if not party_doctype:
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	require_doc_perm(party_doctype, parent)
 	return frappe.db.get_value(doc, {"parent": parent}, field)
 
 

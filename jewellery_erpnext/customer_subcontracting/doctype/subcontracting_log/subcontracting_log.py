@@ -67,10 +67,10 @@ def _configured_receipt_type():
 	module importable on its own.
 	"""
 	from jewellery_erpnext.customer_subcontracting.doctype.subcontracting_settings.subcontracting_settings import (
-		get_customer_gold_receipt_type,
+		_get_customer_gold_receipt_type,
 	)
 
-	return get_customer_gold_receipt_type()
+	return _get_customer_gold_receipt_type()
 
 
 def _entry_config(stock_entry_type, configured_type):

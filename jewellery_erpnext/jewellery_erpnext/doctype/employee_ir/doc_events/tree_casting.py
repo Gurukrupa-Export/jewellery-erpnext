@@ -60,7 +60,7 @@ from frappe.utils import cint, flt
 from jewellery_erpnext.jewellery_erpnext.doctype.tree_number import (
 	tree_material_balance as tree_balance,
 )
-from jewellery_erpnext.utils import get_item_from_attribute
+from jewellery_erpnext.utils import _get_item_from_attribute
 
 METAL_ATTRS = ("metal_type", "metal_touch", "metal_purity", "metal_colour")
 
@@ -126,7 +126,7 @@ def _mwo_rows(eir):
 
 
 def _metal_item(mwo):
-	return get_item_from_attribute(
+	return _get_item_from_attribute(
 		mwo.metal_type, mwo.metal_touch, mwo.metal_purity, mwo.metal_colour
 	)
 

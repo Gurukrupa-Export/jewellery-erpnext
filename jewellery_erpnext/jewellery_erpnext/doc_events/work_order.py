@@ -3,6 +3,8 @@ from frappe import _
 from frappe.query_builder.functions import Count
 from frappe.utils import get_link_to_form
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+
 
 def validate(self, method):
 	self.defualt_specifications = frappe.db.get_value(
@@ -22,14 +24,11 @@ def validate(self, method):
 		self.set_work_order_operations()
 
 
-@frappe.whitelist()
 def get_work_orders(self):
 	if not self.get("is_combine"):
 		return
 
 	operations = frappe.get_list("Operation", {"combine_job_card": 1}, pluck="name")
-	# ops = ", ".join(map(frappe.db.escape, operations))
-	ops = ", ".join([frappe.db.escape(op) for op in operations])
 
 	JobCard = frappe.qb.DocType("Job Card")
 	WorkOrderDetails = frappe.qb.DocType("Work Order Details")
@@ -259,6 +258,8 @@ def validate_operations(self):
 # Overriden Function For Creating Material Request in Work Order
 @frappe.whitelist()
 def create_material_request(docname):
+	require_doc_perm("Work Order", docname)
+	require_doctype_perm("Material Request", "create")
 	doc = frappe.get_doc("Work Order", docname)
 	item_dict = {}
 

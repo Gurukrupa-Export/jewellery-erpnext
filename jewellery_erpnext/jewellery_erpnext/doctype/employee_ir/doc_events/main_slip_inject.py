@@ -82,7 +82,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
 	row_problem,
 	same,
 )
-from jewellery_erpnext.utils import get_item_from_attribute
+from jewellery_erpnext.utils import _get_item_from_attribute
 
 REPACK_STOCK_ENTRY_TYPE = "Repack"
 MATERIAL_TRANSFER_STOCK_ENTRY_TYPE = "Material Transfer (WORK ORDER)"
@@ -517,7 +517,7 @@ def _resolve_fallback_inject_segments(eir, mwo_name, total_extra, dept_wh):
 	purity_cache = {}
 
 	for colour in colours:
-		alloy_item = get_item_from_attribute(
+		alloy_item = _get_item_from_attribute(
 			mwo["metal_type"], mwo["metal_touch"], mwo["metal_purity"], colour
 		)
 		if not alloy_item:
@@ -1262,7 +1262,7 @@ def _resolve_inject_metal_items(mwo_name, total_extra):
 	per_colour_qty = round(float(total_extra) / len(colours), 3)
 	items = []
 	for colour in colours:
-		item_code = get_item_from_attribute(
+		item_code = _get_item_from_attribute(
 			mwo["metal_type"], mwo["metal_touch"], mwo["metal_purity"], colour
 		)
 		if not item_code:

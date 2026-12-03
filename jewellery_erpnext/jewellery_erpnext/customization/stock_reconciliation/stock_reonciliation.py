@@ -14,6 +14,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import 
 	_metal_items,
 	pure_weight,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 from jewellery_erpnext.utils import bulk_map
 
 PRECISION = 3
@@ -477,6 +478,7 @@ def get_items_for_reconciliation(
 	"""ERPNext's ``get_items`` for several items at once: every item of ``warehouse`` when
 	``select_all``, else each of ``item_codes``. With Main Slip ticked the same is done for each of
 	its employee warehouses; every row keeps its own warehouse. Permission checks stay ERPNext's."""
+	require_doctype_perm("Stock Reconciliation", "write")
 	args = {
 		"posting_date": posting_date,
 		"posting_time": posting_time,

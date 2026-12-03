@@ -2321,7 +2321,7 @@ class TestCreateParentBatches(_StockEntryTestCase):
 		), patch.object(
 			batch_rename.frappe.db, "exists", return_value=False
 		), patch.object(
-			batch_rename, "get_customer_gold_receipt_type", return_value=receipt_type
+			batch_rename, "_get_customer_gold_receipt_type", return_value=receipt_type
 		), patch.object(
 			batch_rename, "get_customer_goods_eligible_items", new=self.eligibility
 		), patch.object(batch_rename, "datetime", mock_dt):
@@ -2444,7 +2444,7 @@ class TestCreateParentBatches(_StockEntryTestCase):
 		), patch.object(batch_rename.frappe, "new_doc") as new_doc, patch.object(
 			batch_rename.frappe.db, "exists", side_effect=self._batch_exists_dispatch()
 		), patch.object(
-			batch_rename, "get_customer_gold_receipt_type", return_value=None
+			batch_rename, "_get_customer_gold_receipt_type", return_value=None
 		), patch.object(
 			batch_rename, "get_customer_goods_eligible_items"
 		) as eligibility, patch.object(batch_rename, "datetime", mock_dt):
@@ -3597,7 +3597,7 @@ class TestConvertMetalPurity(_StockEntryTestCase):
 		doc.submit = MagicMock()
 
 		with patch.object(
-			se_events, "get_item_from_attribute", side_effect=["ITM-F", "ITM-T"]
+			se_events, "_get_item_from_attribute", side_effect=["ITM-F", "ITM-T"]
 		), patch.object(se_events.frappe, "new_doc", return_value=doc):
 			se_events.convert_metal_purity(f_item, t_item, "WH-S", "WH-T")
 

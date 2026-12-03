@@ -173,7 +173,7 @@ class _TreeReceiveHarness(IntegrationTestCase):
 			),
 			patch.object(tree_casting.frappe, "get_doc", return_value=tree),
 			patch.object(tree_casting.frappe, "get_precision", return_value=3),
-			patch.object(tree_casting, "get_item_from_attribute", return_value=ITEM),
+			patch.object(tree_casting, "_get_item_from_attribute", return_value=ITEM),
 			# _credit_wo_received_gross reads child rows directly for any tree this
 			# receive only REPORTS against (no draw). Nothing to find here, and the
 			# real DB is off limits in these unit tests.
@@ -198,7 +198,7 @@ class _TreeReceiveHarness(IntegrationTestCase):
 			),
 			patch.object(tree_casting.frappe, "get_doc", return_value=tree),
 			patch.object(tree_casting.frappe, "get_precision", return_value=3),
-			patch.object(tree_casting, "get_item_from_attribute", return_value=ITEM),
+			patch.object(tree_casting, "_get_item_from_attribute", return_value=ITEM),
 		):
 			tree_casting.validate_casting_receive(eir)
 

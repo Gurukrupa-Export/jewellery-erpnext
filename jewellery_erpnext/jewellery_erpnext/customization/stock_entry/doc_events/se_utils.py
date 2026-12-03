@@ -47,6 +47,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.sample_goods import
 	SAMPLE_ALLOWED_SE_TYPES,
 	is_customer_sample_batch,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 from jewellery_erpnext.utils import bulk_map
 
 # from jewellery_erpnext.utils import get_item_from_attribute
@@ -831,6 +832,7 @@ def get_jwelex_tag_no(serial_no):
 	Shares ``_row_serials`` / ``_join_tags`` with ``set_jwelex_tag_no`` so the form
 	shows exactly what the server will store.
 	"""
+	require_doctype_perm("Stock Entry", "read")
 	serials = _row_serials(serial_no)
 	return _join_tags(serials, bulk_map("Serial No", serials, ["custom_jwelex_tag_no"]))
 

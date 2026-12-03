@@ -48,9 +48,10 @@ from jewellery_erpnext.jewellery_erpnext.lock_order import (
 	preallocate_series_for_docs,
 	sorted_stock_rows,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import (
+	_get_item_from_attribute,
 	bulk_map,
-	get_item_from_attribute,
 	get_variant_of_item,
 	group_aggregate_with_concat,
 )
@@ -2390,6 +2391,7 @@ def _issue_row_mapped(row, issue_left, precision):
 
 @frappe.whitelist()
 def make_stock_in_entry(source_name, target_doc=None):
+	require_doc_perm("Stock Entry", source_name)
 	issue_type, issue_left = _customer_gold_issue_plan(source_name)
 	department_destination = _department_destination_lookup()
 	qty_precision = frappe.get_precision("Stock Entry Detail", "transfer_qty")
@@ -2475,13 +2477,13 @@ def convert_metal_purity(from_item: dict, to_item: dict, s_warehouse, t_warehous
 	refactor to subscripting. Prefer EIR/MOP injection builders + shared FIFO helpers
 	for production metal flows.
 	"""
-	f_item = get_item_from_attribute(
+	f_item = _get_item_from_attribute(
 		from_item.metal_type,
 		from_item.metal_touch,
 		from_item.metal_purity,
 		from_item.metal_colour,
 	)
-	t_item = get_item_from_attribute(
+	t_item = _get_item_from_attribute(
 		to_item.metal_type,
 		to_item.metal_touch,
 		to_item.metal_purity,
@@ -2600,6 +2602,8 @@ creates a return receipt for items issued. i.e. Stock Enty to Stock Entry.
 
 @frappe.whitelist()
 def create_material_receipt_for_sales_person(source_name):
+	require_doc_perm("Stock Entry", source_name)
+	require_doctype_perm("Stock Entry", "create")
 	source_doctype = "Stock Entry"
 	# target_doctype = "Stock Entry"
 	source_doc = frappe.get_doc("Stock Entry", source_name)
@@ -2698,6 +2702,9 @@ creates a return receipt for items issued. i.e. Customer Approval to Stock Entry
 
 @frappe.whitelist()
 def create_material_receipt_for_customer_approval(source_name, cust_name):
+	require_doc_perm("Customer Approval", cust_name)
+	require_doc_perm("Stock Entry", source_name)
+	require_doctype_perm("Stock Entry", "create")
 	CustomerApproval = frappe.qb.DocType("Customer Approval")
 	SalesOrderItemChild = frappe.qb.DocType("Sales Order Item Child")
 
@@ -2824,6 +2831,7 @@ def make_stock_in_entry_on_transit_entry(source_name, target_doc=None):
 
 @frappe.whitelist()
 def validation_of_serial_item(issue_doc):
+	require_doc_perm("Stock Entry", issue_doc)
 	doc = frappe.get_doc("Stock Entry", issue_doc)
 	serial_item = {}
 	for item in doc.items:
@@ -2837,6 +2845,7 @@ def validation_of_serial_item(issue_doc):
 
 @frappe.whitelist()
 def set_filter_for_main_slip(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Manufacturing Work Order", "read")
 	mnf = filters.get("mnf")
 	metal_purity = frappe.db.get_value(
 		"Manufacturing Work Order", {mnf}, "metal_purity"
