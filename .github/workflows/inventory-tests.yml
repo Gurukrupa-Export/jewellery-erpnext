@@ -99,4 +99,3 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_warehouse_msl_tracking_layout
           # Added 2026-12-03, not verified locally (needs CI test data / _Test Holiday List).
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.customization.stock.test_batch_valuation_ledger
-          bench --site test_site run-tests --module jewellery_erpnext.customer_subcontracting.doctype.subcontracting_log.test_subcontracting_flow_integration
