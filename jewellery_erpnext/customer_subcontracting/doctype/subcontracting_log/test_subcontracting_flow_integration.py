@@ -23,7 +23,6 @@ from unittest.mock import patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from jewellery_erpnext.create_test_data import create_test_data
 from jewellery_erpnext.customer_subcontracting.sub_utils import repack
 
 
@@ -32,14 +31,16 @@ class TestSubcontractingFlowIntegration(IntegrationTestCase):
 
 	@classmethod
 	def setUpClass(cls):
-		super().setUpClass()
-		create_test_data()
+		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
 		cls.company = "Test_Company"
-		cls.warehouse = "Central RM - T"  # Raw Material warehouse owned by Test_Company
+		# Customer gold is received into the Raw Material warehouse, not Test_Warehouse.
+		cls.warehouse = "Central RM - T"
 		cls.customer = "Test_Customer_External"
-		cls.branch = frappe.db.get_value(
-			"Warehouse", cls.warehouse, "custom_branch"
-		) or frappe.db.get_value("Branch", {"branch_name": "Test Branch"}, "name")
 
 		# Customer is created by setup_data(); ensure it exists for standalone runs.
 		if not frappe.db.exists("Customer", cls.customer):
