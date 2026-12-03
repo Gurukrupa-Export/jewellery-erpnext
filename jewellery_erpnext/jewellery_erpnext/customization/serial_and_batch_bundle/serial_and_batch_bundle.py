@@ -1,19 +1,35 @@
+from collections import defaultdict
+
 import frappe
+from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
+	SerialandBatchBundle,
+	get_available_serial_nos,
+)
+from frappe import _, _dict, bold
+from frappe.query_builder.functions import CombineDatetime, Sum
+from frappe.utils import (
+	add_days,
+	cint,
+	cstr,
+	flt,
+	get_link_to_form,
+	now,
+	nowtime,
+	today,
+)
+
 from jewellery_erpnext.jewellery_erpnext.customization.serial_and_batch_bundle.doc_events.utils import (
 	update_parent_batch_id,
 )
-from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import get_available_serial_nos
-from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import SerialandBatchBundle
-from collections import defaultdict
-from frappe.utils import add_days, cint, cstr, flt, get_link_to_form, now, nowtime, today
-from frappe.query_builder.functions import CombineDatetime, Sum
-from frappe import _, _dict, bold
+
 
 def after_insert(self, method):
 	update_parent_batch_id(self)
 
+
 class SerialNoDuplicateError(frappe.ValidationError):
 	pass
+
 
 class CustomSerialandBatchBundle(SerialandBatchBundle):
 	def validate_serial_nos_duplicate(self):
@@ -24,7 +40,10 @@ class CustomSerialandBatchBundle(SerialandBatchBundle):
 		if not self.warehouse:
 			return
 
-		if self.voucher_type in ["Stock Reconciliation", "Stock Entry"] and self.docstatus != 1:
+		if (
+			self.voucher_type in ["Stock Reconciliation", "Stock Entry"]
+			and self.docstatus != 1
+		):
 			return
 
 		if not (self.has_serial_no and self.type_of_transaction == "Inward"):
@@ -34,10 +53,12 @@ class CustomSerialandBatchBundle(SerialandBatchBundle):
 
 		purchase_type = "Branch Purchase"
 		if self.voucher_type == "Purchase Receipt" and self.voucher_no:
-
-			pr_doc = frappe.get_doc("Purchase Receipt", self.voucher_no)
-
-			if pr_doc.purchase_type == "FG Purchase":
+			if (
+				frappe.db.get_value(
+					"Purchase Receipt", self.voucher_no, "purchase_type"
+				)
+				== "FG Purchase"
+			):
 				purchase_type = "FG Purchase"
 
 		kwargs = frappe._dict(
@@ -47,7 +68,7 @@ class CustomSerialandBatchBundle(SerialandBatchBundle):
 				"posting_time": self.posting_time,
 				"serial_nos": serial_nos,
 				"check_serial_nos": True,
-				"purchase_type": purchase_type
+				"purchase_type": purchase_type,
 			}
 		)
 		# frappe.throw(f"{kwargs}")
@@ -69,4 +90,3 @@ class CustomSerialandBatchBundle(SerialandBatchBundle):
 
 	def throw_error_message(self, message, exception=frappe.ValidationError):
 		frappe.throw(_(message), exception, title=_("Error"))
-

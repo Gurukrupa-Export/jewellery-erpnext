@@ -141,6 +141,36 @@ def _bom(**overrides):
 	return SimpleNamespace(**fields)
 
 
+_real_get_all = frappe.get_all
+
+
+def _bom_get_all(boms_by_name):
+	"""frappe.get_all side-effect for the return path's bulk BOM-totals read: answers
+	"BOM" from boms_by_name (name -> _bom()) and passes every other call through
+	unchanged, since Frappe reads translations and metadata through get_all too."""
+
+	def _get_all(*args, **kwargs):
+		doctype = args[0] if args else kwargs.get("doctype")
+		if doctype != "BOM":
+			return _real_get_all(*args, **kwargs)
+		return [
+			frappe._dict(
+				{
+					f: name if f == "name" else getattr(boms_by_name[name], f)
+					for f in kwargs["fields"]
+				}
+			)
+			for name in kwargs["filters"]["name"][1]
+			if name in boms_by_name
+		]
+
+	return _get_all
+
+
+def _bom_get_all_calls(mock_get_all):
+	return [c for c in mock_get_all.call_args_list if c.args[:1] == ("BOM",)]
+
+
 def _qb_chain_mock(run_rows):
 	"""Mock for frappe.qb.DocType().from_(...).select().distinct().where().run()."""
 	mock_qb = MagicMock()
@@ -544,9 +574,19 @@ class TestSalesInvoiceValidate(_SIBase):
 		mocks = _run_with_patches(
 			si,
 			si_events.validate,
-			*_std_validate_patches(get_value={"return_value": None}),
+			*_std_validate_patches(
+				get_value={"return_value": None},
+				extra=[
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					)
+				],
+			),
 		)
-		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		# The totals come from the one bulk read; no full BOM document is loaded.
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
 		self._assert_bom_header_sums(si)
 		mocks.update_income_account.assert_called_once_with(si)
 		mocks.set_gst_details.assert_called_once_with(si)
@@ -562,9 +602,17 @@ class TestSalesInvoiceValidate(_SIBase):
 			si_events.validate,
 			*_std_validate_patches(
 				get_value={"side_effect": [2, "External"]},
-				extra=[patch(f"{SI}.update_making_charges")],
+				extra=[
+					patch(f"{SI}.update_making_charges"),
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					),
+				],
 			),
 		)
+		# Totals from the bulk read; the full BOM is loaded once, for its child tables.
+		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
 		self.assertEqual(si.items[0].rate, 115.0)
 		self.assertEqual(si.items[0].amount, 115.0)
 		self.assertEqual(si.total, 115.0)
@@ -582,12 +630,71 @@ class TestSalesInvoiceValidate(_SIBase):
 		mocks = _run_with_patches(
 			si,
 			si_events.validate,
-			*_std_validate_patches(get_value={"side_effect": [2, "Internal"]}),
+			*_std_validate_patches(
+				get_value={"side_effect": [2, "Internal"]},
+				extra=[
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					)
+				],
+			),
 		)
 		self.assertEqual(si.items[0].rate, 999)
 		self.assertEqual(si.items[0].amount, 999)
 		self.assertEqual(si.total, 999)
+		# The header totals come from the bulk read and there is no total recompute, so
+		# no full BOM document is loaded.
+		mocks.get_doc.assert_not_called()
+
+	def test_non_return_reads_every_row_bom_in_one_query(self):
+		si = DummySalesInvoice(
+			company=KG_COMPANY,
+			is_return=0,
+			items=[
+				StubItemRow(bom="BOM-1"),
+				StubItemRow(bom="BOM-2"),
+				StubItemRow(bom="BOM-1"),
+			],
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				get_value={"return_value": None},
+				extra=[
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all(
+							{"BOM-1": _bom(), "BOM-2": _bom(gross_weight=4.0)}
+						),
+					)
+				],
+			),
+		)
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
+		self.assertEqual(si.custom_gross_weight, 6.0 + 4.0 + 6.0)
+
+	def test_non_return_falls_back_to_get_doc_for_a_bom_the_bulk_read_misses(self):
+		"""A BOM the bulk read does not return is loaded with get_doc, as before."""
+		si = DummySalesInvoice(
+			company=KG_COMPANY,
+			is_return=0,
+			items=[StubItemRow(bom="BOM-1"), StubItemRow()],
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				get_value={"return_value": None},
+				extra=[patch(f"{SI}.frappe.get_all", side_effect=_bom_get_all({}))],
+			),
+		)
 		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		self._assert_bom_header_sums(si)
 
 
 class TestOnSubmit(_SIBase):

@@ -4203,51 +4203,90 @@ def make_sales_order_batch(sales_orders, target_doc=None):
 			if stock_entry:
 				stock_entries.append(stock_entry)
 
-		for it in items:
-			available_serials = []
-			for stock_entry in stock_entries:
-				serial_no = frappe.db.sql(
-					"""
-					SELECT sed.serial_no, sed.item_code
-					FROM `tabStock Entry Detail` sed
-					WHERE sed.parent = %s
-					AND sed.item_code = %s
-					ORDER BY sed.idx DESC
-					LIMIT 1
+		# The last Stock Entry Detail row (highest idx) per (stock entry, item), read in
+		# ONE parameterized query for the whole order instead of one f-string query per
+		# item per stock entry. Keyed case-insensitively, as the database compared the
+		# item_code; the exact-match check below is unchanged.
+		last_sed_rows = {}
+		item_codes = {it.item_code for it in items if it.item_code}
+		if stock_entries and item_codes:
+			for sed in frappe.db.sql(
+				"""
+				SELECT sed.parent, sed.serial_no, sed.item_code
+				FROM `tabStock Entry Detail` sed
+				WHERE sed.parent IN %(parents)s
+				AND sed.item_code IN %(item_codes)s
+				ORDER BY sed.idx DESC
 				""",
-					(stock_entry, it.item_code),
-					as_dict=1,
+				{"parents": tuple(set(stock_entries)), "item_codes": tuple(item_codes)},
+				as_dict=1,
+			):
+				last_sed_rows.setdefault(
+					(sed.parent, (sed.item_code or "").casefold()), sed
 				)
 
-				if serial_no and serial_no[0]["item_code"] == it.item_code:
-					available_serials.append(serial_no[0]["serial_no"])
+		item_serials = []
+		for it in items:
+			available_serials = []
+			if it.item_code:
+				for stock_entry in stock_entries:
+					serial_no = last_sed_rows.get(
+						(stock_entry, it.item_code.casefold())
+					)
+					if serial_no and serial_no["item_code"] == it.item_code:
+						available_serials.append(serial_no["serial_no"])
 
 			if not available_serials:
 				continue
 
-			serial_count = 0
+			serials_to_add = []
 			for s_no in available_serials:
-				if serial_count < it.qty:
-					target_doc.append(
-						"items",
-						{
-							"item_code": it.item_code,
-							"item_name": it.item_name,
-							"serial_no": s_no,
-							"bom": frappe.db.get_value(
-								"Serial No", s_no, "custom_bom_no"
-							),
-							"diamond_quality": so.custom_diamond_quality,
-							"description": it.description,
-							"qty": 1,
-							"rate": it.rate,
-							"warehouse": it.warehouse,
-							"against_sales_order": so_name,
-							"uom": it.uom,
-						},
-					)
-					serial_count += 1
+				if len(serials_to_add) < it.qty:
+					serials_to_add.append(s_no)
 				else:
 					break
+			item_serials.append((it, serials_to_add))
+
+		# Serial No -> BOM for every serial being added, in one query.
+		serial_names = {
+			s_no for _it, serials in item_serials for s_no in serials if s_no
+		}
+		serial_boms = (
+			dict(
+				frappe.get_all(
+					"Serial No",
+					filters={"name": ["in", list(serial_names)]},
+					fields=["name", "custom_bom_no"],
+					as_list=True,
+				)
+			)
+			if serial_names
+			else {}
+		)
+
+		for it, serials_to_add in item_serials:
+			for s_no in serials_to_add:
+				if s_no in serial_boms:
+					bom = serial_boms[s_no]
+				else:
+					# Not returned by the bulk query (missing, or matched only by the
+					# database's case-insensitive collation): look it up as before.
+					bom = frappe.db.get_value("Serial No", s_no, "custom_bom_no")
+				target_doc.append(
+					"items",
+					{
+						"item_code": it.item_code,
+						"item_name": it.item_name,
+						"serial_no": s_no,
+						"bom": bom,
+						"diamond_quality": so.custom_diamond_quality,
+						"description": it.description,
+						"qty": 1,
+						"rate": it.rate,
+						"warehouse": it.warehouse,
+						"against_sales_order": so_name,
+						"uom": it.uom,
+					},
+				)
 
 	return target_doc
