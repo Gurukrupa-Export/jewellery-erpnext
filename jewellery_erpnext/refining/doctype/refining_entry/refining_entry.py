@@ -2,7 +2,7 @@ import frappe
 from erpnext.utilities.product import get_item_codes_by_attributes
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, flt
+from frappe.utils import cint, flt, getdate
 
 from jewellery_erpnext.refining.constants import (
 	BATCH_TYPE_UNUSED,
@@ -286,6 +286,7 @@ class RefiningEntry(Document):
 		# After the auto-fetch (which has already dropped restricted rows with a notice):
 		# anything restricted still in the table was added by hand or by the API.
 		self.validate_variant_restriction()
+		self.validate_scrap_date_range()
 		self.set_dust_system_quantity()
 		self.validate_quantities()
 		self.calculate_totals()
@@ -2100,6 +2101,12 @@ class RefiningEntry(Document):
 			return sum(
 				flt(r["qty"], 3) for r in self._dust_employee_batch_rows(warehouse)
 			)
+		if self._scrap_date_range():
+			return sum(
+				flt(qty, 3)
+				for rows in self._scrap_in_range(warehouse).values()
+				for _b, qty in rows
+			)
 		total = 0.0
 		bins = frappe.db.get_all(
 			"Bin",
@@ -2115,6 +2122,147 @@ class RefiningEntry(Document):
 				total += aq
 		return total
 
+	def _scrap_date_range(self):
+		"""``(from, to)`` when Scrap Refining takes only the scrap received between From
+		Date and To Date, else None. Refinery Flow sends the department's whole scrap, so
+		it is never narrowed (apply_refinery_flow also clears its dates)."""
+		if (
+			self.refining_type != REFINING_TYPE_SCRAP
+			or (cint(self.is_external) and cint(self.refinery_flow))
+			or not self.date_from
+			or not self.date_to
+		):
+			return None
+		return getdate(self.date_from), getdate(self.date_to)
+
+	def _scrap_in_range(self, warehouse):
+		"""``{item_code: [(batch_no, qty), ...]}``: the scrap still in ``warehouse`` that
+		was received between From Date and To Date.
+
+		Every scrap receipt mints its own batch, so a batch belongs to the period of its
+		first receipt into the warehouse; its qty is the available (SBB-aware) batch qty.
+		A batch-less item cannot carry its receipt date, so it gets the part of its stock
+		received in the period that is still left under FIFO: the period's receipts,
+		capped by the stock left after everything received later. Restricted variants are
+		skipped, as the unfiltered fetch skips them."""
+		date_range = self._scrap_date_range()
+		if not warehouse or not date_range:
+			return {}
+		cache = self.__dict__.setdefault("_scrap_in_range_cache", {})
+		if (warehouse, date_range) in cache:
+			return cache[(warehouse, date_range)]
+
+		from erpnext.stock.doctype.batch.batch import get_batch_qty
+
+		date_from, date_to = date_range
+		precision = 3
+		out = {}
+		batch_ref = "ifnull(sbe.batch_no, sle.batch_no)"
+		in_range = {}
+		for r in frappe.db.sql(
+			f"""
+			select sle.item_code, {batch_ref} as batch_no
+			from `tabStock Ledger Entry` sle
+			left join `tabSerial and Batch Entry` sbe
+				on sbe.parent = sle.serial_and_batch_bundle
+			where sle.warehouse = %(warehouse)s and sle.is_cancelled = 0
+				and sle.actual_qty > 0 and ifnull({batch_ref}, '') != ''
+			group by sle.item_code, {batch_ref}
+			having min(sle.posting_date) between %(date_from)s and %(date_to)s
+			""",
+			{"warehouse": warehouse, "date_from": date_from, "date_to": date_to},
+			as_dict=True,
+		):
+			in_range.setdefault(r.item_code, set()).add(r.batch_no)
+
+		bins = frappe.db.get_all(
+			"Bin",
+			filters={"warehouse": warehouse, "actual_qty": [">", 0]},
+			fields=["item_code", "actual_qty"],
+		)
+		restricted = self._blocked_item_codes(b.item_code for b in bins)
+		for b in bins:
+			if b.item_code in restricted:
+				continue
+			if frappe.db.get_value("Item", b.item_code, "has_batch_no"):
+				batches = in_range.get(b.item_code)
+				if not batches:
+					continue
+				rows = [
+					(x.get("batch_no"), flt(x.get("qty"), precision))
+					for x in (
+						get_batch_qty(item_code=b.item_code, warehouse=warehouse) or []
+					)
+					if x.get("batch_no") in batches and flt(x.get("qty"), precision) > 0
+				]
+			else:
+				received = frappe.db.sql(
+					"""
+					select
+						sum(if(posting_date between %(date_from)s and %(date_to)s, actual_qty, 0)),
+						sum(if(posting_date > %(date_to)s, actual_qty, 0))
+					from `tabStock Ledger Entry`
+					where warehouse = %(warehouse)s and item_code = %(item_code)s
+						and is_cancelled = 0 and actual_qty > 0
+					""",
+					{
+						"warehouse": warehouse,
+						"item_code": b.item_code,
+						"date_from": date_from,
+						"date_to": date_to,
+					},
+				)[0]
+				qty = flt(
+					min(flt(received[0]), flt(b.actual_qty) - flt(received[1])), precision
+				)
+				rows = [(None, qty)] if qty > 0 else []
+			if rows:
+				out[b.item_code] = rows
+		cache[(warehouse, date_range)] = out
+		return out
+
+	def validate_scrap_date_range(self):
+		"""With From/To Date set, Scrap Refining refines only the scrap received in that
+		period: the dates must be in order, and a scrap row carrying a batch must be one
+		received in the period."""
+		date_range = self._scrap_date_range()
+		if not date_range:
+			return
+		if date_range[0] > date_range[1]:
+			frappe.throw(_("From Date cannot be after To Date."))
+		if self.docstatus != 0:
+			return
+		outside = []
+		for row in self.material_items:
+			if (
+				not row.batch_no
+				or not row.warehouse
+				or row.get("source_type") != SOURCE_TYPE_SCRAP
+				or self.is_dust_opening_item(row)
+			):
+				continue
+			batches = {
+				b for b, _q in self._scrap_in_range(row.warehouse).get(row.item_code, [])
+			}
+			if row.batch_no not in batches:
+				outside.append(
+					_("Row {0}: {1} batch {2}").format(
+						row.idx, row.item_code, frappe.bold(row.batch_no)
+					)
+				)
+		if outside:
+			frappe.throw(
+				_(
+					"These scrap batches were not received between {0} and {1}, or have no "
+					"stock left in their warehouse:<br>{2}"
+				).format(
+					frappe.format(self.date_from, {"fieldtype": "Date"}),
+					frappe.format(self.date_to, {"fieldtype": "Date"}),
+					"<br>".join(outside),
+				),
+				title=_("Scrap outside the date range"),
+			)
+
 	def _dust_employee_batch_rows(self, warehouse):
 		"""Per-batch scrap rows in ``warehouse`` restricted to Batch.custom_employee ==
 		self.employee. Shared by _dust_available_qty (System Quantity) and
@@ -2129,6 +2277,18 @@ class RefiningEntry(Document):
 		"""
 		rows = []
 		if not warehouse or not self.employee:
+			return rows
+		if self._scrap_date_range():
+			for item_code, batches in self._scrap_in_range(warehouse).items():
+				for batch_no, qty in batches:
+					if (
+						batch_no
+						and frappe.db.get_value("Batch", batch_no, "custom_employee")
+						== self.employee
+					):
+						rows.append(
+							{"item_code": item_code, "batch_no": batch_no, "qty": qty}
+						)
 			return rows
 		bins = frappe.db.get_all(
 			"Bin",
@@ -3575,6 +3735,17 @@ class RefiningEntry(Document):
 							)
 
 				if use_fifo:
+					# Scrap with From/To Date: draw only the batches received in the period,
+					# never FIFO's older ones.
+					window = (
+						{
+							b
+							for b, _q in self._scrap_in_range(s_wh).get(item.item_code, [])
+						}
+						if item.get("source_type") == SOURCE_TYPE_SCRAP
+						and self._scrap_date_range()
+						else None
+					)
 					allocations = self.allocate_fifo_batches(
 						item.item_code,
 						s_wh,
@@ -3582,6 +3753,7 @@ class RefiningEntry(Document):
 						throw_if_missing=(self.refining_type != "Scrap Refining"),
 						exclude_blocked_customer=block_customer,
 						ignore_reserved_stock=ignore_reserved,
+						only_batches=window,
 						diagnostics={
 							"batch_no": item.batch_no,
 							"manufacturing_work_order": item.manufacturing_work_order,
@@ -5284,11 +5456,22 @@ class RefiningEntry(Document):
 				)
 			return
 
-		bins = frappe.db.get_all(
-			"Bin",
-			filters={"warehouse": warehouse, "actual_qty": [">", 0]},
-			fields=["item_code", "actual_qty"],
-		)
+		if self._scrap_date_range():
+			# Only the scrap received between From and To Date, one row per item; the
+			# material transfer draws the qty from exactly those batches.
+			bins = [
+				frappe._dict(
+					item_code=item_code,
+					actual_qty=flt(sum(flt(q, 3) for _b, q in rows), 3),
+				)
+				for item_code, rows in self._scrap_in_range(warehouse).items()
+			]
+		else:
+			bins = frappe.db.get_all(
+				"Bin",
+				filters={"warehouse": warehouse, "actual_qty": [">", 0]},
+				fields=["item_code", "actual_qty"],
+			)
 		# Skipped at source rather than dropped later, so the per-row purity/UOM lookups are
 		# never paid for a row that cannot be refined. _dust_available_qty applies the same
 		# skip, keeping System Quantity equal to the sum of these rows.
@@ -6554,9 +6737,13 @@ class RefiningEntry(Document):
 		exclude_blocked_customer=False,
 		ignore_reserved_stock=False,
 		diagnostics=None,
+		only_batches=None,
 	):
 		"""FIFO-allocate ``required_qty`` of ``item_code`` across the batches in
 		``warehouse``, as ``[{"batch_no": ..., "qty": ...}, ...]``.
+
+		``only_batches`` (a set) restricts the candidates to those batches: Scrap
+		Refining's From/To Date window.
 
 		``ignore_reserved_stock`` reads PHYSICAL batch qty instead of the
 		reservation-netted figure, for callers about to cancel the very reservations
@@ -6589,6 +6776,8 @@ class RefiningEntry(Document):
 		if exclude_blocked_customer:
 			blocked = self._blocked_customer_batches(b.get("batch_no") for b in batches)
 			batches = [b for b in batches if b.get("batch_no") not in blocked]
+		if only_batches is not None:
+			batches = [b for b in batches if b.get("batch_no") in only_batches]
 
 		allocations = []
 		precision = 3
