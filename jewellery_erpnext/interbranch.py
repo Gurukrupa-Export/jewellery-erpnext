@@ -1,7 +1,10 @@
-import frappe
 import json
-from frappe.utils import get_link_to_form, nowdate, flt
+
+import frappe
+from frappe.utils import flt, get_link_to_form, nowdate
 from pypika import Order
+
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 
 def create_inter_branch_journal_entries(args, reconcile_type):
@@ -245,8 +248,15 @@ def get_branch_account(branch_name):
 
 @frappe.whitelist()
 def reconcile_inter_branch_payment(data, reconcile_type):
+	require_doctype_perm("Journal Entry", "create")
+	require_doctype_perm("Journal Entry", "submit")
 	if isinstance(data, str):
 		data = json.loads(data)
+
+	for row in data:
+		require_doc_perm("Payment Entry", row.get("pe_name"), "write")
+		if row.get("si_name"):
+			require_doc_perm("Sales Invoice", row.get("si_name"))
 
 	jv_list = []
 
@@ -268,6 +278,7 @@ def get_unreconciled_sales_invoices(company, customer):
 	"""
 	Get unreconciled Sales Invoices for given company and customer.
 	"""
+	require_doctype_perm("Sales Invoice", "read")
 	SI = frappe.qb.DocType("Sales Invoice")
 
 	query = (
@@ -325,6 +336,8 @@ def create_inter_branch_contra_entry(**kwargs):
 	"""
 	Create inter-branch Internal Transfer Payment Entries
 	"""
+	require_doctype_perm("Payment Entry", "create")
+	require_doctype_perm("Payment Entry", "submit")
 	args = frappe._dict(kwargs)
 
 	# --- Validations ---

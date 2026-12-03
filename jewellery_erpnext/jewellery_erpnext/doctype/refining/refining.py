@@ -9,6 +9,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, flt, today
 
+from jewellery_erpnext.permissions import require_doc_perm
 from jewellery_erpnext.utils import get_item_from_attribute
 
 
@@ -189,6 +190,7 @@ class Refining(Document):
 
 @frappe.whitelist()
 def get_manufacturing_operations(source_name, target_doc=None):
+	require_doc_perm("Manufacturing Operation", source_name)
 	if not target_doc:
 		target_doc = frappe.new_doc("Refining")
 	elif isinstance(target_doc, str):

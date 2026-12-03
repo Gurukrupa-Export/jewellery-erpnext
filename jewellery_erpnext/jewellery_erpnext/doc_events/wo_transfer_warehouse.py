@@ -17,6 +17,7 @@ from frappe.utils import cint, cstr
 from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_type import (
 	_is_direct_user_save,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 
 SE_TYPE = "Material Transfer (WORK ORDER)"
 
@@ -119,6 +120,7 @@ def get_transfer_warehouses(manufacturing_operation=None):
 	operation, the locked target, both from the user's own department.
 	System Managers: values suggested from the operation's own department, left editable.
 	"""
+	require_doctype_perm("Stock Entry", "read")
 	mop = None
 	if manufacturing_operation:
 		mop = frappe.db.get_value(

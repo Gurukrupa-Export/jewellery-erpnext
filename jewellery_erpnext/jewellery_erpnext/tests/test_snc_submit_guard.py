@@ -909,7 +909,7 @@ class TestSncFindingSettlement(IntegrationTestCase):
 			)
 		]
 		with patch.object(
-			snc, "get_make_receive_entry_rows", return_value={"rows": live_rows}
+			snc, "_get_make_receive_entry_rows", return_value={"rows": live_rows}
 		), patch.object(
 			snc, "_get_raw_material_warehouses", return_value=["Central RM"]
 		), patch.object(snc, "_item_template", side_effect=_template_of), patch.object(
@@ -1263,7 +1263,7 @@ class TestSncHardening(IntegrationTestCase):
 			enter(
 				patch.object(
 					snc,
-					"create_mr_wo_stock_entry",
+					"_create_mr_wo_stock_entry",
 					return_value={"docname": "MR-OLD", "idempotent": True},
 				)
 			)
