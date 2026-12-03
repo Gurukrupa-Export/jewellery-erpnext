@@ -251,8 +251,6 @@ def on_cancel(self, method):
 				tb.cancel()
 		# Also handle legacy BOM references
 		if row.bom:
-			bom = frappe.get_doc("BOM", row.bom)
-			bom.is_active = 0
 			row.bom = ""
 	# cancel_bom(self)
 	validate_snc(self)
