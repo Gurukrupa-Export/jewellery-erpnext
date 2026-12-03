@@ -68,3 +68,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_tree_receive_split_backfill
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bounded_retry
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_db_isolation
+          # Added 2026-12-03: test modules that existed but were never listed here.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_submission_queue
+          # Added 2026-12-03, not verified locally (needs CI test data / _Test Holiday List).
+          bench --site test_site run-tests --module jewellery_erpnext.refining.test_kggk_po
