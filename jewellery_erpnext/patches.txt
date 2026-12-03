@@ -172,3 +172,4 @@ jewellery_erpnext.patches.set_pmo_stylebio_product_size
 jewellery_erpnext.patches.lock_material_request_items_only #2026-12-01 MR: lock only Items after Draft, not the whole form
 jewellery_erpnext.patches.move_warehouse_msl_tracking_below_transit #2026-12-02 Warehouse: MSL Tracking section no longer hides Default In-Transit Warehouse
 jewellery_erpnext.patches.ensure_read_path_indexes
+jewellery_erpnext.patches.add_serial_no_ref_customer_field #2026-11-25 Ref Customer on Serial No, read by Product Certification
