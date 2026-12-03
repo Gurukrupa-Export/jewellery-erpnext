@@ -255,8 +255,6 @@ def on_cancel(self, method):
 			cancel_tracking_bom_if_unused(row.custom_tracking_bom)
 		# Also handle legacy BOM references
 		if row.bom:
-			bom = frappe.get_doc("BOM", row.bom)
-			bom.is_active = 0
 			row.bom = ""
 	# cancel_bom(self)
 	validate_snc(self)
