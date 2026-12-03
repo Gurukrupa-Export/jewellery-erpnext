@@ -1110,6 +1110,7 @@ def check_action(pmo, action):
 		"request_reason": request_reason,
 		"entries": [details[se] for se in plan.entries if se in details],
 		"stopped": plan.stopped,
+		"issued": plan.issued,
 	}
 
 
@@ -1499,6 +1500,8 @@ def enqueue_close(pmo, reason=None):
 		message += " " + _("Material Request {0} will be re-opened first.").format(
 			", ".join(plan.stopped)
 		)
+	if plan.issued:
+		message += " " + _issued_message(plan.issued)
 	message += " " + _("It closes once they are all cancelled; you will be notified.")
 	doc.add_comment("Info", _with_reason(message, reason))
 	frappe.msgprint(message, title=_("Close Queued"), indicator="blue")
@@ -1585,12 +1588,28 @@ def _close_job_id(pmo_name):
 	return f"pmo_close::{pmo_name}"
 
 
+def _issued_message(requests):
+	return _(
+		"Material Request {0} issued stock to work orders, which has already come back by their own entries: its Stock Entries are left as they are and it is only closed."
+	).format(", ".join(requests))
+
+
 def _close_stock_plan(material_requests):
 	"""The submitted Stock Entries that moved stock for these requests, latest first, plus
-	their End Transit receipts; and the Stopped requests among their owners.
+	their End Transit receipts; the Stopped requests among their owners; and the requests
+	left as they are because their stock was issued to a work order (``issued``).
 
 	Ownership is read from the Stock Entry rows, not the requests' custom_*_se links: those are
 	copied between requests (copy_doc, desk Duplicate).
+
+	Issued stock is never cancelled. A Close needs every work order back with no metal, so
+	what a request issued to a work order (a row with a manufacturing_operation) has already
+	left the work order's warehouse by the work order's own entries (a Material Receive, a
+	loss). Cancelling that issue, or the reserve legs before it, would take the same stock
+	out again: from another order's stock of the batch when there is some, silently, or as a
+	negative-batch error when it is reserved (PMO-GEPL-BR01005-002-0014: MAT-STE-36511 after
+	MAT-STE-40154). So such a request keeps its entries and is only closed -- and so is every
+	request sharing an entry with it, since an entry is cancelled whole.
 	"""
 	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order import (
 		_entries_in_cancel_order,
@@ -1604,15 +1623,31 @@ def _close_stock_plan(material_requests):
 				"material_request": ["in", sorted(material_requests)],
 				"docstatus": 1,
 			},
-			fields=["material_request", "parent"],
+			fields=["material_request", "parent", "manufacturing_operation"],
 		)
 		if material_requests
 		else []
 	)
+	issued = _requests_issued_to_work_orders(moved)
+	kept = [r for r in moved if r.material_request not in issued]
 	return frappe._dict(
-		entries=_entries_in_cancel_order({r.parent for r in moved}) if moved else [],
-		stopped=_stopped_requests(sorted({r.material_request for r in moved})),
+		entries=_entries_in_cancel_order({r.parent for r in kept}) if kept else [],
+		stopped=_stopped_requests(sorted({r.material_request for r in kept})),
+		issued=sorted(issued),
 	)
+
+
+def _requests_issued_to_work_orders(rows):
+	"""The requests among ``rows`` (Stock Entry Detail: material_request, parent,
+	manufacturing_operation) whose stock reached a work order, plus every request tied to
+	one of them through a shared entry, and so on until nothing more joins."""
+	issued = {r.material_request for r in rows if r.manufacturing_operation}
+	while True:
+		held = {r.parent for r in rows if r.material_request in issued}
+		joined = {r.material_request for r in rows if r.parent in held} - issued
+		if not joined:
+			return issued
+		issued |= joined
 
 
 def _check_close_rights(doc, plan):
