@@ -371,14 +371,11 @@ class ManufacturingPlan(Document):
 
 	def validate_qty_with_bom_creation(self):
 		total = 0
+		tracking_boms = set()
 		for row in self.manufacturing_plan_table:
 			# Validate Qty
 			if row.custom_tracking_bom:
-				frappe.db.set_value(
-					"Tracking Bom",
-					row.custom_tracking_bom,
-					{"reference_doctype": self.doctype, "reference_docname": self.name},
-				)
+				tracking_boms.add(row.custom_tracking_bom)
 			if not row.subcontracting:
 				row.subcontracting_qty = 0
 				row.supplier = None
@@ -395,6 +392,15 @@ class ManufacturingPlan(Document):
 			if not row.manufacturing_bom:
 				row.manufacturing_bom = row.bom
 		self.total_planned_qty = total
+
+		# One UPDATE for every row's Tracking BOM instead of one per row (a plan carries
+		# up to ~200 rows); written once every row has passed the checks above.
+		if tracking_boms:
+			frappe.db.set_value(
+				"Tracking Bom",
+				{"name": ["in", list(tracking_boms)]},
+				{"reference_doctype": self.doctype, "reference_docname": self.name},
+			)
 
 	def get_manufacturing_plan_data(self):
 		so_items = set()
@@ -636,10 +642,10 @@ class ManufacturingPlan(Document):
 				item_code = item_row["item_code"]
 				frappe.throw(
 					_(
-						f"Copy BOM Not Found for <b>{item_code}</b>.</br>"
+						"Copy BOM Not Found for <b>{0}</b>.</br>"
 						"Set Copy BOM on the Purchase Order the Quotation was raised against, "
 						"then recreate the Quotation and Sales Order."
-					)
+					).format(item_code)
 				)
 
 		for row in mwo_data:
