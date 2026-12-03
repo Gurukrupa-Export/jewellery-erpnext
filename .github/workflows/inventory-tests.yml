@@ -76,3 +76,10 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_company_material_ownership
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_customer_goods_material_requests
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_customer_ownership_guard
+          # Added 2026-12-03: test modules that existed but were never listed here.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.department_ir.tests.test_pc_tagging_stock_sync
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_finding_repack
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_type_restriction
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stamping_no
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_batch_bundle_transfer
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.customization.stock.test_batch_valuation_ledger
