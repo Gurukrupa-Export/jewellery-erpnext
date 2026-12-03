@@ -342,9 +342,36 @@ def validate(self, method):
 		),
 		0,
 	)
+	# Only these totals are read from each BOM: fetch them for every row in one query
+	# rather than loading the full BOM (with all its child tables) per row.
+	bom_names = {row_s.bom for row_s in self.items if row_s.bom}
+	bom_totals = (
+		{
+			b.name: b
+			for b in frappe.get_all(
+				"BOM",
+				filters={"name": ["in", list(bom_names)]},
+				fields=[
+					"name",
+					"total_diamond_pcs",
+					"total_gemstone_pcs",
+					"total_other_weight",
+					"total_metal_weight",
+					"finding_weight",
+					"total_diamond_weight_in_gms",
+					"total_gemstone_weight_in_gms",
+					"gross_weight",
+				],
+			)
+		}
+		if bom_names
+		else {}
+	)
 	for row_s in self.items:
 		if row_s.bom:
-			bom_doc = get_bom(row_s.bom)
+			# Fallback keeps get_doc's behaviour (DoesNotExistError) for a BOM the
+			# bulk read did not return.
+			bom_doc = bom_totals.get(row_s.bom) or get_bom(row_s.bom)
 			row_s.custom_diamond_pcs = bom_doc.total_diamond_pcs
 			row_s.custom_gemstone_pcs = bom_doc.total_gemstone_pcs
 			row_s.custom_other_weight = bom_doc.total_other_weight

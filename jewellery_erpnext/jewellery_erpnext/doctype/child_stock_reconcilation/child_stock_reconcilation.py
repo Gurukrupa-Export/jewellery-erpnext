@@ -27,14 +27,18 @@ class ChildStockReconcilation(Document):
 	@frappe.whitelist()
 	def fetch_previous_child_stock_reconcilation(self):
 		if self.previous_child_stock_reconciliation == 1:
+			from jewellery_erpnext.utils import get_doc_values
+
 			for item in self.previous_child_stock:
-				stock = frappe.get_doc(
+				# Only the name is returned; still raises "not found" like get_doc did.
+				stock = get_doc_values(
 					"Child Stock Reconcilation",
 					{
 						"box_number": item.box_number,
 						"set_warehouse": self.set_warehouse,
 						"docstatus": 1,
 					},
+					["name"],
 				)
 				if stock:
 					return stock.name

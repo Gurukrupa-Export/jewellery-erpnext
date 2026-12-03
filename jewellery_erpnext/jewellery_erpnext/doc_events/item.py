@@ -359,7 +359,8 @@ def calculate_item_wt_details(doc, bom=None, item=None):
 		doc = json.loads(doc)
 	if "cad_weight" not in doc:
 		frappe.throw(_("CAD Weight is required to calculate estimated weights."))
-	settings = frappe.get_doc("Jewellery Settings")
+	# Read-only: the cached Single, not a fresh load on every call.
+	settings = frappe.get_cached_doc("Jewellery Settings")
 	if not flt(settings.cad_to_rpt):
 		frappe.throw(_("Cad to RPT Ratio must be non-zero in Jewellery Settings."))
 	if not flt(settings.rpt_to_wax):
