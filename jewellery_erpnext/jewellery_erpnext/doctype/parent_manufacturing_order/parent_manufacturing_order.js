@@ -559,6 +559,12 @@ function ask_close_with_stock(frm, plan, reject) {
 	const stopped = (plan.stopped || []).length
 		? `<p>${__("The Stopped Material Requests {0} are re-opened first.", [plan.stopped.join(", ")])}</p>`
 		: "";
+	const issued = (plan.issued || []).length
+		? `<p>${__(
+				"Material Requests {0} issued stock to work orders, which has already come back by their own entries: their Stock Entries are left as they are and they are only closed.",
+				[plan.issued.join(", ")]
+		  )}</p>`
+		: "";
 	const dialog = new frappe.ui.Dialog({
 		title: __("Close: cancel Stock Entries first"),
 		fields: [
@@ -573,6 +579,7 @@ function ask_close_with_stock(frm, plan, reject) {
 						"Date"
 					)}</th></tr></thead><tbody>${rows}</tbody></table>` +
 					stopped +
+					issued +
 					`<p>${__(
 						"It is on Hold until then. If a cancel fails it stays on Hold with what was done, and Close carries on from there."
 					)}</p>`,
