@@ -1602,6 +1602,7 @@ def batch_add_time_logs(self, mop_args_list):
 	for doc in full_docs.values():
 		doc.flags.ignore_validation = True
 		doc.flags.ignore_permissions = True
+		doc.flags.ignore_links = True
 		doc.save()
 
 
