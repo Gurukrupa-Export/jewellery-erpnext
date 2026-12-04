@@ -1252,12 +1252,19 @@ def update_si_data(self):
 					}
 
 			if bom_doc.certification_amount and not separate_hallmarking_invoice:
-				custom_item, hsn_code, uom = _cached_get_value(
+				certification_item = _cached_get_value(
 					cache,
 					"E Invoice Item",
 					{"is_for_certification": 1},
 					["name", "hsn_code", "uom"],
 				)
+				if not certification_item:
+					frappe.throw(
+						_(
+							"Set up an E Invoice Item with 'Is For Certification' ticked."
+						)
+					)
+				custom_item, hsn_code, uom = certification_item
 				if invoice_data.get(custom_item):
 					invoice_data[custom_item]["qty"] += 1
 					invoice_data[custom_item]["amount"] += bom_doc.certification_amount
