@@ -1471,6 +1471,7 @@ class RefiningEntry(Document):
 			fields=["item_code"],
 		)
 		restricted = self._blocked_item_codes(b.item_code for b in bins)
+		candidates = []
 		for b in bins:
 			if b.item_code in restricted:
 				continue
@@ -1482,14 +1483,32 @@ class RefiningEntry(Document):
 				aq = flt(a.get("qty"), 3)
 				if aq <= 0:
 					continue
-				if (
-					frappe.db.get_value("Batch", a.get("batch_no"), "custom_employee")
-					!= self.employee
-				):
-					continue
-				rows.append(
-					{"item_code": b.item_code, "batch_no": a.get("batch_no"), "qty": aq}
+				candidates.append((b.item_code, a.get("batch_no"), aq))
+
+		# Batch.custom_employee for every candidate in one query, not one per batch.
+		batch_names = {batch_no for _item, batch_no, _qty in candidates if batch_no}
+		batch_employee = (
+			dict(
+				frappe.get_all(
+					"Batch",
+					filters={"name": ["in", list(batch_names)]},
+					fields=["name", "custom_employee"],
+					as_list=True,
 				)
+			)
+			if batch_names
+			else {}
+		)
+		for item_code, batch_no, aq in candidates:
+			if batch_no in batch_employee:
+				employee = batch_employee[batch_no]
+			else:
+				# Not returned by the bulk query (missing, or matched only by the
+				# database's case-insensitive collation): look it up as before.
+				employee = frappe.db.get_value("Batch", batch_no, "custom_employee")
+			if employee != self.employee:
+				continue
+			rows.append({"item_code": item_code, "batch_no": batch_no, "qty": aq})
 		return rows
 
 	@frappe.whitelist()
@@ -1824,6 +1843,8 @@ class RefiningEntry(Document):
 
 			sre_wh_map = self._mwo_sre_warehouse_map(keys=wanted_keys)
 
+			# Thousands of balance rows share a few items: read each stock_uom once.
+			stock_uoms = {}
 			for mwo, last_mop, mop_warehouse, balance_rows in mwo_balances:
 				for row in balance_rows:
 					qty = flt(row.get("qty"), 3)
@@ -1837,7 +1858,11 @@ class RefiningEntry(Document):
 								"Metal Purity is mandatory for Item {0}. Please check Item Variant Attribute details."
 							).format(frappe.bold(item_code))
 						)
-					uom = frappe.db.get_value("Item", item_code, "stock_uom")
+					if item_code not in stock_uoms:
+						stock_uoms[item_code] = frappe.db.get_value(
+							"Item", item_code, "stock_uom"
+						)
+					uom = stock_uoms[item_code]
 					self.append(
 						"material_items",
 						{
@@ -3916,8 +3941,10 @@ class RefiningEntry(Document):
 		if not self.auto_create_batch:
 			return None
 
-		item = frappe.get_doc("Item", item_code)
-		if not item.has_batch_no:
+		item = frappe.get_cached_value(
+			"Item", item_code, ["has_batch_no", "batch_number_series"], as_dict=True
+		)
+		if not item or not item.has_batch_no:
 			return None
 
 		batch = frappe.new_doc("Batch")

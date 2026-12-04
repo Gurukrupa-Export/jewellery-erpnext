@@ -434,7 +434,12 @@ class DepartmentIR(Document):
 						"manufacturing_work_order": row.manufacturing_work_order,
 					},
 				)
-				new_operation = frappe.get_doc("Manufacturing Operation", new_operation)
+				from jewellery_erpnext.utils import get_doc_values
+
+				# Only .name is used below; this still fails if the operation is missing.
+				new_operation = get_doc_values(
+					"Manufacturing Operation", new_operation, ["name"]
+				)
 				se_list = frappe.db.get_list(
 					"Stock Entry", {"department_ir": self.name}
 				)
