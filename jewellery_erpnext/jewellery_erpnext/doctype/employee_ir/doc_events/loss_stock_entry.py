@@ -1271,8 +1271,13 @@ def _restore_reduced_sres(eir):
 		snapshot = {}
 		try:
 			snapshot = json.loads(sre_row.custom_replaced_sre_snapshot or "{}")
-		except Exception:
-			pass
+		except (ValueError, TypeError):
+			# A corrupt snapshot falls back to {} as before, but is no longer silent.
+			frappe.log_error(
+				title="Employee IR: unreadable SRE snapshot",
+				message=f"Stock Reservation Entry {sre_row.name}: "
+				f"custom_replaced_sre_snapshot is not valid JSON.\n\n{frappe.get_traceback()}",
+			)
 
 		# Restore the reservation the EIR actually took away: the pre-loss REMAINING qty,
 		# since the restored entry (like the reduced one) carries delivered_qty = 0.
