@@ -112,10 +112,13 @@ class ManufacturingWorkOrder(Document):
 				pluck="name",
 			)
 			if mop_list:
-				for mop in mop_list:
-					frappe.db.set_value(
-						"Manufacturing Operation", mop, "status", "Finished"
-					)
+				# One UPDATE for all of them instead of one per operation.
+				frappe.db.set_value(
+					"Manufacturing Operation",
+					{"name": ["in", mop_list]},
+					"status",
+					"Finished",
+				)
 
 		create_manufacturing_operation(self)
 		if self.split_from:
@@ -522,7 +525,10 @@ class ManufacturingWorkOrder(Document):
 		if not design_bom:
 			return
 		frappe.db.set_value(
-			"Parent Manufacturing Order", self.manufacturing_order, "master_bom", design_bom
+			"Parent Manufacturing Order",
+			self.manufacturing_order,
+			"master_bom",
+			design_bom,
 		)
 		self.db_set("master_bom", design_bom)
 
