@@ -90,12 +90,28 @@ def _is_customer_gold(mwo):
 	)
 
 
+def _is_repair_order(mwo):
+	"""True when ``mwo`` works a Repair order -- the same test Unpack Serial No applies
+	(``Parent Manufacturing Order.type == "Repair"``, manufacturing_work_order.py)."""
+	pmo = getattr(mwo, "manufacturing_order", None) or (
+		mwo.get("manufacturing_order") if hasattr(mwo, "get") else None
+	)
+	if not pmo:
+		return False
+	return frappe.db.get_value("Parent Manufacturing Order", pmo, "type") == "Repair"
+
+
 def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	"""Decide whether an original transfer gold row must be settled by SNC.
 
-	A batch received under a "Customer Repair" voucher is never settled by SNC,
-	regardless of order type or batch ownership (business rule): repair gold is
-	returned as-is, so no owner gold is owed against it.
+	A batch received under a "Customer Repair" voucher is not settled ON A REPAIR ORDER:
+	repair gold is returned there as-is, so no owner gold is owed against it. Anywhere
+	else it is ordinary material and goes through the rules below -- a repair batch that
+	left its repair order is borrowed like any other. The old blanket exemption let a
+	customer's repair gold (KG2F102-MGL229175Y0-48K6E) reach 21 Outright orders through
+	the Employee IR gain injection with every working MWO stamped "Not Need", so the
+	"Gold Settlement Pending" guard never fired. ``_is_repair_order`` is read only for a
+	repair row, so every other row costs nothing extra.
 
 	A Hybrid order's listed finding drawn from its own customer's batch (Customer Goods
 	received for the order's Ref Customer) is not borrowed either: ``hybrid_findings``
@@ -106,7 +122,7 @@ def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	customer's own gold (covers other-customer gold and regular/company gold).
 	Regular order: settle only when a customer's gold was borrowed.
 	"""
-	if row.get("batch_voucher_type") == "Customer Repair":
+	if row.get("batch_voucher_type") == "Customer Repair" and _is_repair_order(mwo):
 		return False
 	if is_own_hybrid_finding(hybrid, row):
 		return False
