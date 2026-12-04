@@ -92,6 +92,8 @@ frm.add_custom_button(__("Get Product Return Order Form"), function () {
                             }
 
 
+                            let bom_rows = [];
+
                             prf.items.forEach(function (row) {
 
                                 let d = frm.add_child("items");
@@ -115,40 +117,8 @@ frm.add_custom_button(__("Get Product Return Order Form"), function () {
                                 if (matched_pro && matched_pro.new_bom) {
 
                                     d.bom = matched_pro.new_bom;
-
-
-                                    // Fetch BOM Details
-                                    frappe.call({
-                                        method: "frappe.client.get",
-                                        args: {
-                                            doctype: "BOM",
-                                            name: matched_pro.new_bom
-                                        },
-                                        callback: function (bom_res) {
-
-                                            if (bom_res.message) {
-
-                                                let bom = bom_res.message;
-
-                                                console.log("BOM:", bom);
-
-
-                                                d.rate =
-                                                    flt(bom.total_bom_amount) +
-                                                    flt(bom.certification_amount) +
-                                                    
-                                                    flt(bom.hallmarking_amount)+
-													(frm.doc.sales_type === "Hybrid" ? 0 : flt(bom.making_charge));
-
-
-                                                d.amount = d.rate * Math.abs(d.qty);
-
-
-                                                frm.refresh_field("items");
-                                            }
-                                        }
-                                    });
-
+                                    // Priced after the loop: one request for every row's BOM.
+                                    bom_rows.push(d);
 
                                 } else {
 
@@ -162,6 +132,46 @@ frm.add_custom_button(__("Get Product Return Order Form"), function () {
 
 
                             frm.refresh_field("items");
+
+                            if (bom_rows.length) {
+                                let bom_names = [...new Set(bom_rows.map((d) => d.bom))];
+                                frappe.call({
+                                    method: "frappe.client.get_list",
+                                    args: {
+                                        doctype: "BOM",
+                                        filters: { name: ["in", bom_names] },
+                                        fields: [
+                                            "name",
+                                            "total_bom_amount",
+                                            "certification_amount",
+                                            "hallmarking_amount",
+                                            "making_charge"
+                                        ],
+                                        limit_page_length: 0
+                                    },
+                                    callback: function (bom_res) {
+                                        let boms = {};
+                                        (bom_res.message || []).forEach(function (bom) {
+                                            boms[bom.name] = bom;
+                                        });
+
+                                        bom_rows.forEach(function (d) {
+                                            let bom = boms[d.bom];
+                                            if (!bom) return;
+
+                                            d.rate =
+                                                flt(bom.total_bom_amount) +
+                                                flt(bom.certification_amount) +
+                                                flt(bom.hallmarking_amount) +
+                                                (frm.doc.sales_type === "Hybrid" ? 0 : flt(bom.making_charge));
+
+                                            d.amount = d.rate * Math.abs(d.qty);
+                                        });
+
+                                        frm.refresh_field("items");
+                                    }
+                                });
+                            }
 
                         }
                     });

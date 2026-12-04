@@ -9,9 +9,13 @@ def validate(self, method):
 
 
 def update_item_uom_conversion_from_diamond():
-	data = frappe.get_all("Diamond Weight")
-	for row in data:
-		diamond_weight_doc = frappe.get_doc("Diamond Weight", row.name)
+	# One query for every Diamond Weight row and the fields used below, not a full
+	# document load per row.
+	data = frappe.get_all(
+		"Diamond Weight",
+		fields=["name", "diamond_type", "stone_shape", "diamond_sieve_size", "weight"],
+	)
+	for diamond_weight_doc in data:
 		attribute_filters = {
 			"Diamond Type": diamond_weight_doc.diamond_type,
 			"Stone Shape": diamond_weight_doc.stone_shape,

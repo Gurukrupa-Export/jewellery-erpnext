@@ -36,6 +36,7 @@ from jewellery_erpnext.refining.constants import BATCH_TYPE_UNUSED
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	clamp_negative_balance,
+	get_doc_values,
 	set_values_in_bulk,
 	update_existing,
 )
@@ -923,8 +924,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 	if not pmo_det.qty:
 		frappe.throw(f"{pmo_det.name} : Have {pmo_det.qty} Cannot Create Stock Entry")
 
-	get_item_doc = frappe.get_doc("Item", pmo_det.item_code)
-	if get_item_doc.has_serial_no == 0:
+	# A missing Item reads as falsy, so it still fails here as it did under get_doc.
+	if not frappe.get_cached_value("Item", pmo_det.item_code, "has_serial_no"):
 		frappe.throw(
 			f"The Item {pmo_det.name} does not have Serial No plese check item master"
 		)
@@ -1983,6 +1984,7 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	if new_bom.customer and not gemstone_price_list_type:
 		frappe.throw(_("Gemstone Price list type not mentioned into customer"))
 
+	se_qty_pcs_totals = {}
 	for item in data:
 		item_row = frappe.get_doc("Item", item["item_code"])
 		# Robust category detection consistent with PMO and SNC
@@ -2031,15 +2033,20 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 					if attribute.attribute_value.startswith("+"):
 						row["weight_per_pcs"] = weight_per_pcs
 					elif "MM" in attribute.attribute_value:
-						stock_entry_details = frappe.db.sql(
-							"""
-							SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
-							FROM `tabStock Entry Detail`
-							WHERE parent = %s
-						""",
-							(item.get("parent")),
-							as_dict=True,
-						)
+						# Every diamond row of the same Stock Entry needs the same totals: sum
+						# them once per parent instead of once per row.
+						se_parent = item.get("parent")
+						if se_parent not in se_qty_pcs_totals:
+							se_qty_pcs_totals[se_parent] = frappe.db.sql(
+								"""
+								SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
+								FROM `tabStock Entry Detail`
+								WHERE parent = %s
+							""",
+								(se_parent),
+								as_dict=True,
+							)
+						stock_entry_details = se_qty_pcs_totals[se_parent]
 						# SQL SUM() returns NULL (-> None) when no detail rows match; flt() keeps
 						# the division operands numeric so None/None can't raise TypeError.
 						row["total_qty"] = (
@@ -3989,7 +3996,11 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	available_to_receive_qty = sre_remaining; ``create_mr_wo_stock_entry``
 	already silences the MOP cap when ``mop_data_present`` is False.
 	"""
-	mo = frappe.get_doc("Manufacturing Operation", manufacturing_operation)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		manufacturing_operation,
+		["department", "manufacturing_work_order"],
+	)
 
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
@@ -4639,7 +4650,17 @@ def create_mr_wo_stock_entry(
 	if not mo_name:
 		frappe.throw(_("Manufacturing Operation is required"))
 
-	mo = frappe.get_doc("Manufacturing Operation", mo_name)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		mo_name,
+		[
+			"name",
+			"status",
+			"department",
+			"manufacturing_order",
+			"manufacturing_work_order",
+		],
+	)
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
 	if mo.status == "Finished":
