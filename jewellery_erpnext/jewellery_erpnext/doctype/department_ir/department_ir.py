@@ -268,6 +268,7 @@ class DepartmentIR(Document):
 					"status": "Not Started",
 				}
 			)
+		pmos_to_roll_up = {}
 		for row in self.department_ir_operation:
 			if not cancel:
 				create_mop_log_for_department_ir(
@@ -317,12 +318,24 @@ class DepartmentIR(Document):
 						fg_doc.sync_mwo_weights()
 
 			doc = frappe.get_doc("Manufacturing Operation", row.manufacturing_operation)
-			doc.set("department_time_logs", [])
-			doc.save()
-
 			time_values = copy.deepcopy(values)
 			time_values["department_start_time"] = dt_string
-			add_time_log(doc, time_values)
+			# One save per operation: the department time log is reset and restarted
+			# before the save instead of being written again by add_time_log after it.
+			doc.set("department_time_logs", [])
+			doc.reset_timer_value(time_values)
+			doc.add_start_time_log(
+				frappe._dict({"department_from_time": get_datetime(dt_string)})
+			)
+			# The PMO weight roll-up reads only the PMO's work orders, which this loop
+			# does not change: run it once per PMO after the loop, not once per row.
+			doc.flags.skip_pmo_weight_details = True
+			doc.save()
+			if doc.manufacturing_order:
+				pmos_to_roll_up.setdefault(doc.manufacturing_order, doc)
+
+		for pmo_doc in pmos_to_roll_up.values():
+			pmo_doc.set_pmo_weight_details_in_bulk()
 
 		from jewellery_erpnext.jewellery_erpnext.doctype.department_ir.doc_events.pc_tagging_stock_sync import (
 			process_pc_tagging_stock_sync,
