@@ -83,8 +83,8 @@ class SerialNumberCreator(Document):
 			if mwo_name:
 				frappe.throw(
 					_(
-						f"Manufacturing Operation is required to render FG Details for MWO: {mwo_name}"
-					)
+						"Manufacturing Operation is required to render FG Details for MWO: {0}"
+					).format(mwo_name)
 				)
 			return
 
@@ -2131,14 +2131,17 @@ def _linked_remaining_pcs(rows, parts_by_row, by_name, mwo_names):
 				if part["sed"] in by_name:
 					seds[part["sed"]] = by_name[part["sed"]]
 					remaining += flt(part["qty"])
-		moved_in = sum(flt(sed.get("transfer_qty") or sed.get("qty")) for sed in seds.values())
+		moved_in = sum(
+			flt(sed.get("transfer_qty") or sed.get("qty")) for sed in seds.values()
+		)
 		taken_out = flt(moved_in - remaining, 3)
 
 		if taken_out <= _PCS_QTY_TOLERANCE:
 			for row in batch_rows:
 				key = _row_key(row)
 				out[key] = sum(
-					flt(sed.pcs) for sed in _distinct_linked_seds(parts_by_row[key], by_name)
+					flt(sed.pcs)
+					for sed in _distinct_linked_seds(parts_by_row[key], by_name)
 				)
 			continue
 
@@ -2182,7 +2185,9 @@ def _linked_remaining_pcs(rows, parts_by_row, by_name, mwo_names):
 def _consuming_rows(item_code, batch_no, mwo_names, seds):
 	"""Submitted Make Receive / Process Loss rows that took this batch out of the job, after the
 	earliest linked movement brought it in."""
-	since = min((sed.get("creation") for sed in seds if sed.get("creation")), default=None)
+	since = min(
+		(sed.get("creation") for sed in seds if sed.get("creation")), default=None
+	)
 	sed = frappe.qb.DocType("Stock Entry Detail")
 	se = frappe.qb.DocType("Stock Entry")
 	query = (
@@ -2199,8 +2204,10 @@ def _consuming_rows(item_code, batch_no, mwo_names, seds):
 			& (sed.s_warehouse != "")
 		)
 	)
-	query = query.where(sed.batch_no == batch_no) if batch_no else query.where(
-		sed.batch_no.isnull() | (sed.batch_no == "")
+	query = (
+		query.where(sed.batch_no == batch_no)
+		if batch_no
+		else query.where(sed.batch_no.isnull() | (sed.batch_no == ""))
 	)
 	if since:
 		query = query.where(sed.creation >= since)
