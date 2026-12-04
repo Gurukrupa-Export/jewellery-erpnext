@@ -172,7 +172,7 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 		None
 		if hybrid
 		else _order_batch_gate(
-			se.get("manufacturing_order"), _item_variant_of(item_code)
+			getattr(se, "manufacturing_order", None), _item_variant_of(item_code)
 		)
 	)
 
