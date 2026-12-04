@@ -8,174 +8,164 @@ frappe.ui.form.on("Sales Invoice", {
 		filter_customer(frm);
 	},
 	customer(frm) {
-		if(!frm.doc.custom_product_return_form_ref)
-		{
+		if (!frm.doc.custom_product_return_form_ref) {
 			get_sales_type(frm);
 		}
 	},
 	refresh(frm) {
 		if (frm.doc.docstatus === 1) edit_bom_after_submit(frm);
 
-		frm.fields_dict["invoice_item"].grid.update_docfield_property(
-			"item_code",
-			"label",
-			"E Invoice Item"
-		);
+		frm.fields_dict["invoice_item"].grid.update_docfield_property("item_code", "label", "E Invoice Item");
 
-frm.add_custom_button(__("Get Product Return Order Form"), function () {
+		frm.add_custom_button(__("Get Product Return Order Form"), function () {
+			frappe.prompt(
+				[
+					{
+						fieldname: "product_return_order_form",
+						fieldtype: "Link",
+						label: "Product Return Order Form",
+						options: "Product Return Order Form",
+						reqd: 1,
+						get_query: function () {
+							return {
+								query: "jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice.get_completed_product_return_orders",
+							};
+						},
+					},
+				],
+				function (values) {
+					// Get Product Return Order Form
+					frappe.call({
+						method: "frappe.client.get",
+						args: {
+							doctype: "Product Return Order Form",
+							name: values.product_return_order_form,
+						},
+						callback: function (r) {
+							if (!r.message) return;
 
-    frappe.prompt(
-        [
-            {
-                fieldname: "product_return_order_form",
-                fieldtype: "Link",
-                label: "Product Return Order Form",
-                options: "Product Return Order Form",
-                reqd: 1,
-                get_query: function () {
-                    return {
-                        query: "jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice.get_completed_product_return_orders"
-                    };
-                }
-            }
-        ],
-        function (values) {
+							let prf = r.message;
 
-            // Get Product Return Order Form
-            frappe.call({
-                method: "frappe.client.get",
-                args: {
-                    doctype: "Product Return Order Form",
-                    name: values.product_return_order_form
-                },
-                callback: function (r) {
+							frm.set_value("customer", prf.customer);
+							frm.set_value("company", prf.company);
+							frm.set_value("sales_type", prf.invoice_sales_type);
+							frm.set_value("gold_rate_with_gst", prf.gold_rate_with_gst);
+							frm.set_value("custom_product_return_form_ref", prf.name);
 
-                    if (!r.message) return;
+							frm.clear_table("items");
 
-                    let prf = r.message;
+							// Fetch Product Return Orders linked with this PRF
+							frappe.call({
+								method: "frappe.client.get_list",
+								args: {
+									doctype: "Product Return Order",
+									filters: {
+										product_return_order_form: prf.name,
+									},
+									fields: [
+										"name",
+										"item_code",
+										"item_name",
+										"serial_no",
+										"new_bom",
+										"rate",
+										"amount",
+									],
+									limit_page_length: 0,
+								},
+								callback: function (res) {
+									let pro_list = res.message || [];
 
-                    frm.set_value("customer", prf.customer);
-                    frm.set_value("company", prf.company);
-					frm.set_value("sales_type", prf.invoice_sales_type);
-                    frm.set_value("gold_rate_with_gst", prf.gold_rate_with_gst);
-                    frm.set_value("custom_product_return_form_ref", prf.name);
+									if (!pro_list.length) {
+										frappe.msgprint(__("No Product Return Order found for this form."));
+										return;
+									}
 
-                    frm.clear_table("items");
+									let bom_rows = [];
 
+									prf.items.forEach(function (row) {
+										let d = frm.add_child("items");
 
-                    // Fetch Product Return Orders linked with this PRF
-                    frappe.call({
-                        method: "frappe.client.get_list",
-                        args: {
-                            doctype: "Product Return Order",
-                            filters: {
-                                product_return_order_form: prf.name
-                            },
-                            fields: [
-                                "name",
-                                "item_code",
-                                "item_name",
-                                "serial_no",
-                                "new_bom",
-                                "rate",
-                                "amount"
-                            ],
-                            limit_page_length: 0
-                        },
-                        callback: function (res) {
+										// PRO name is always `<PRF name>-<PRF row idx>` — reliable
+										// even when item_code/serial_no are blank on the PRF row
+										let matched_pro = pro_list.find(function (pro) {
+											return pro.name === prf.name + "-" + row.idx;
+										});
 
-                            let pro_list = res.message || [];
+										d.item_code = (matched_pro && matched_pro.item_code) || row.item_code;
+										d.custom_serial_no =
+											(matched_pro && matched_pro.serial_no) || row.serial_no;
+										d.item_name = (matched_pro && matched_pro.item_name) || row.item_name;
+										d.serial_no = d.custom_serial_no;
+										d.qty = -Math.abs(row.qty);
+										d.income_account = "Sales - KGJPL";
+										d.sales_order = "";
+										d.uom = row.uom;
+										d.conversion_factor = 1;
 
-                            if (!pro_list.length) {
-                                frappe.msgprint(__("No Product Return Order found for this form."));
-                                return;
-                            }
+										if (matched_pro && matched_pro.new_bom) {
+											d.bom = matched_pro.new_bom;
+											// Priced after the loop: one request for every row's BOM.
+											bom_rows.push(d);
+										} else {
+											// Fallback from Product Return Order Form
+											d.rate = row.rate || 0;
+											d.amount = row.amount || 0;
+										}
+									});
 
+									frm.refresh_field("items");
 
-                            prf.items.forEach(function (row) {
+									if (bom_rows.length) {
+										let bom_names = [...new Set(bom_rows.map((d) => d.bom))];
+										frappe.call({
+											method: "frappe.client.get_list",
+											args: {
+												doctype: "BOM",
+												filters: { name: ["in", bom_names] },
+												fields: [
+													"name",
+													"total_bom_amount",
+													"certification_amount",
+													"hallmarking_amount",
+													"making_charge",
+												],
+												limit_page_length: 0,
+											},
+											callback: function (bom_res) {
+												let boms = {};
+												(bom_res.message || []).forEach(function (bom) {
+													boms[bom.name] = bom;
+												});
 
-                                let d = frm.add_child("items");
+												bom_rows.forEach(function (d) {
+													let bom = boms[d.bom];
+													if (!bom) return;
 
-                                // PRO name is always `<PRF name>-<PRF row idx>` — reliable
-                                // even when item_code/serial_no are blank on the PRF row
-                                let matched_pro = pro_list.find(function (pro) {
-                                    return pro.name === (prf.name + "-" + row.idx);
-                                });
+													d.rate =
+														flt(bom.total_bom_amount) +
+														flt(bom.certification_amount) +
+														flt(bom.hallmarking_amount) +
+														(frm.doc.sales_type === "Hybrid"
+															? 0
+															: flt(bom.making_charge));
 
-                                d.item_code = (matched_pro && matched_pro.item_code) || row.item_code;
-                                d.custom_serial_no = (matched_pro && matched_pro.serial_no) || row.serial_no;
-                                d.item_name = (matched_pro && matched_pro.item_name) || row.item_name;
-                                d.serial_no = d.custom_serial_no;
-                                d.qty = -Math.abs(row.qty);
-                                d.income_account = "Sales - KGJPL";
-                                d.sales_order = "";
-                                d.uom = row.uom;
-                                d.conversion_factor =1;
+													d.amount = d.rate * Math.abs(d.qty);
+												});
 
-                                if (matched_pro && matched_pro.new_bom) {
-
-                                    d.bom = matched_pro.new_bom;
-
-
-                                    // Fetch BOM Details
-                                    frappe.call({
-                                        method: "frappe.client.get",
-                                        args: {
-                                            doctype: "BOM",
-                                            name: matched_pro.new_bom
-                                        },
-                                        callback: function (bom_res) {
-
-                                            if (bom_res.message) {
-
-                                                let bom = bom_res.message;
-
-                                                console.log("BOM:", bom);
-
-
-                                                d.rate =
-                                                    flt(bom.total_bom_amount) +
-                                                    flt(bom.certification_amount) +
-                                                    
-                                                    flt(bom.hallmarking_amount)+
-													(frm.doc.sales_type === "Hybrid" ? 0 : flt(bom.making_charge));
-
-
-                                                d.amount = d.rate * Math.abs(d.qty);
-
-
-                                                frm.refresh_field("items");
-                                            }
-                                        }
-                                    });
-
-
-                                } else {
-
-                                    // Fallback from Product Return Order Form
-                                    d.rate = row.rate || 0;
-                                    d.amount = row.amount || 0;
-
-                                }
-
-                            });
-
-
-                            frm.refresh_field("items");
-
-                        }
-                    });
-
-                }
-            });
-
-        },
-        __("Select Product Return Order Form"),
-        __("Get")
-    );
-
-});
-	
+												frm.refresh_field("items");
+											},
+										});
+									}
+								},
+							});
+						},
+					});
+				},
+				__("Select Product Return Order Form"),
+				__("Get")
+			);
+		});
 	},
 	setup(frm) {
 		frm.set_query("custom_diamond_quality", function () {
@@ -215,24 +205,24 @@ frm.add_custom_button(__("Get Product Return Order Form"), function () {
 		}
 	},
 	// onload_post_render: function(frm) {
-    //     // or use refresh / after_save depending on your need
-    //     (frm.doc.items || []).forEach(row => {
-    //         if (row.so_detail && !row.custom_bom) {
-    //             frappe.call({
-    //                 method: "jewellery_erpnext.jewellery_erpnext.doctype.customer_approval.customer_approval.get_serial_no",
-    //                 args: {
-    //                     so_detail: row.so_detail
-    //                 },
-    //                 callback: function(r) {
-    //                     if (r.message) {
-    //                         frappe.model.set_value(row.doctype,row.name,"serial_no",r.message.serial_no);
+	//     // or use refresh / after_save depending on your need
+	//     (frm.doc.items || []).forEach(row => {
+	//         if (row.so_detail && !row.custom_bom) {
+	//             frappe.call({
+	//                 method: "jewellery_erpnext.jewellery_erpnext.doctype.customer_approval.customer_approval.get_serial_no",
+	//                 args: {
+	//                     so_detail: row.so_detail
+	//                 },
+	//                 callback: function(r) {
+	//                     if (r.message) {
+	//                         frappe.model.set_value(row.doctype,row.name,"serial_no",r.message.serial_no);
 	// 						// frappe.model.set_value(row.doctype,row.name,"weight_per_unit",r.message.gross_weight);
-    //                     }
-    //                 }
-    //             });
-    //         }
-    //     });
-    // }
+	//                     }
+	//                 }
+	//             });
+	//         }
+	//     });
+	// }
 });
 
 frappe.ui.form.on("Sales Invoice Item", {
@@ -244,21 +234,19 @@ frappe.ui.form.on("Sales Invoice Item", {
 					frappe.model.set_value(cdt, cdn, "item_code", r.message.item_code);
 				});
 			}
-			frappe.db
-				.get_value("BOM", { tag_no: child.serial_no, is_active: 1 }, "name")
-				.then((r) => {
-					if (r.message.name) {
-						// console.log("hiii",r.message.name);
-						frappe.model.set_value(cdt, cdn, "bom", r.message.name);
-						frappe.model.set_value(cdt, cdn, "bom_no", r.message.name);
-						if (!child.item_code) {
-							frappe.model.set_value(cdt, cdn, "item_code", r.message.item_code);
-						}
+			frappe.db.get_value("BOM", { tag_no: child.serial_no, is_active: 1 }, "name").then((r) => {
+				if (r.message.name) {
+					// console.log("hiii",r.message.name);
+					frappe.model.set_value(cdt, cdn, "bom", r.message.name);
+					frappe.model.set_value(cdt, cdn, "bom_no", r.message.name);
+					if (!child.item_code) {
+						frappe.model.set_value(cdt, cdn, "item_code", r.message.item_code);
 					}
-				});
+				}
+			});
 		}
 	},
-	
+
 	custom_edit_bom: function (frm, cdt, cdn) {
 		var row = locals[cdt][cdn];
 
@@ -1366,8 +1354,7 @@ frappe.ui.form.on("Sales Invoice Item", {
 					fieldname: "diamond_inclusive",
 					fieldtype: "Currency",
 					label: "Diamond Inclusive WT",
-					description:
-						"Diamond Inclusive = Gross Wt - Stone Wt(in gram) - Finding Wt - Other Wt",
+					description: "Diamond Inclusive = Gross Wt - Stone Wt(in gram) - Finding Wt - Other Wt",
 					precision: 3,
 				},
 				{
@@ -1512,15 +1499,7 @@ let edit_bom_documents = (
 			},
 		});
 	} else {
-		set_edit_bom_details(
-			doc,
-			dialog,
-			metal_data,
-			diamond_data,
-			gemstone_data,
-			finding_data,
-			other_data
-		);
+		set_edit_bom_details(doc, dialog, metal_data, diamond_data, gemstone_data, finding_data, other_data);
 	}
 };
 
@@ -1559,7 +1538,7 @@ let set_edit_bom_details = (
 	// clearing all field values
 	dialog.set_value("gross_weight", 0);
 	// dialog.set_value("certification_amount", 0)
-	dialog.set_value("hallmarking_amount", 0)
+	dialog.set_value("hallmarking_amount", 0);
 	// dialog.set_value("custom_duty_amount", 0)
 	// dialog.set_value("freight_amount", 0)
 	// dialog.set_value("sale_amount", 0)
@@ -1582,50 +1561,47 @@ let set_edit_bom_details = (
 	var gemstone_amount = 0;
 	var other_material_amount = 0;
 	var hall_amount = 0;
-	var customer_metal_purity =0;
+	var customer_metal_purity = 0;
 	// metal details table append
 	dialog.fields_dict.metal_detail.df.data = [];
 
-$.each(doc.metal_detail, function (index, d) {
-    frappe.call({
-        method: "jewellery_erpnext.query.get_customer_mtel_purity",
-        args: {
-            customer: cur_frm.doc.customer,
-            metal_type: d.metal_type,
-            metal_touch: d.metal_touch,
-        },
-        callback: function (response) {
-            let metal_purity_value = response.message || "N/A";
+	$.each(doc.metal_detail, function (index, d) {
+		frappe.call({
+			method: "jewellery_erpnext.query.get_customer_mtel_purity",
+			args: {
+				customer: cur_frm.doc.customer,
+				metal_type: d.metal_type,
+				metal_touch: d.metal_touch,
+			},
+			callback: function (response) {
+				let metal_purity_value = response.message || "N/A";
 
-            dialog.fields_dict.metal_detail.df.data.push({
-                docname: d.name,
-                metal_type: d.metal_type,
-                metal_touch: d.metal_touch,
-                metal_purity: d.metal_purity,
-                customer_metal_purity: metal_purity_value,
-                metal_colour: d.metal_colour,
-                amount: d.amount,
-                rate: d.rate,
-                actual_rate: d.rate,
-                quantity: d.quantity,
-                actual_quantity: d.actual_quantity,
-                difference_qty: d.difference_qty,
-                wastage_rate: d.wastage_rate,
-                wastage_amount: d.wastage_amount,
-                making_rate: d.making_rate,
-                making_amount: d.making_amount,
-                difference: d.difference,
-            });
+				dialog.fields_dict.metal_detail.df.data.push({
+					docname: d.name,
+					metal_type: d.metal_type,
+					metal_touch: d.metal_touch,
+					metal_purity: d.metal_purity,
+					customer_metal_purity: metal_purity_value,
+					metal_colour: d.metal_colour,
+					amount: d.amount,
+					rate: d.rate,
+					actual_rate: d.rate,
+					quantity: d.quantity,
+					actual_quantity: d.actual_quantity,
+					difference_qty: d.difference_qty,
+					wastage_rate: d.wastage_rate,
+					wastage_amount: d.wastage_amount,
+					making_rate: d.making_rate,
+					making_amount: d.making_amount,
+					difference: d.difference,
+				});
 
-            if (
-                dialog.fields_dict.metal_detail.df.data.length ===
-                doc.metal_detail.length
-            ) {
-                dialog.fields_dict.metal_detail.grid.refresh();
-            }
-        }
-    });
-});
+				if (dialog.fields_dict.metal_detail.df.data.length === doc.metal_detail.length) {
+					dialog.fields_dict.metal_detail.grid.refresh();
+				}
+			},
+		});
+	});
 	// diamond details table append
 	$.each(doc.diamond_detail, function (index, d) {
 		diamond_amount += d.diamond_rate_for_specified_quantity;
@@ -1680,53 +1656,50 @@ $.each(doc.metal_detail, function (index, d) {
 	// finding details table append
 	dialog.fields_dict.finding_detail.df.data = [];
 
-$.each(doc.finding_detail, function (index, d) {
-    finding_amount += d.amount;
-    making_amount += d.making_amount;
+	$.each(doc.finding_detail, function (index, d) {
+		finding_amount += d.amount;
+		making_amount += d.making_amount;
 
-    frappe.call({
-        method: "jewellery_erpnext.query.get_customer_mtel_purity",
-        args: {
-            customer: cur_frm.doc.customer,
-            metal_type: d.metal_type,
-            metal_touch: d.metal_touch,
-        },
-        callback: function (response) {
-            let metal_purity_value = response.message || "N/A";
+		frappe.call({
+			method: "jewellery_erpnext.query.get_customer_mtel_purity",
+			args: {
+				customer: cur_frm.doc.customer,
+				metal_type: d.metal_type,
+				metal_touch: d.metal_touch,
+			},
+			callback: function (response) {
+				let metal_purity_value = response.message || "N/A";
 
-            dialog.fields_dict.finding_detail.df.data.push({
-                docname: d.name,
-                metal_type: d.metal_type,
-                finding_category: d.finding_category,
-                finding_type: d.finding_type,
-                finding_size: d.finding_size,
-                metal_touch: d.metal_touch,
-                metal_purity: d.metal_purity,
-                customer_metal_purity: metal_purity_value,
-                amount: d.amount,
-                rate: d.rate,
-                actual_rate: d.rate,
-                metal_colour: d.metal_colour,
-                quantity: d.quantity,
-                actual_quantity: d.actual_quantity,
-                difference_qty: d.difference_qty,
-                wastage_rate: d.wastage_rate,
-                wastage_amount: d.wastage_amount,
-                making_rate: d.making_rate,
-                making_amount: d.making_amount,
-                difference: d.difference,
-            });
+				dialog.fields_dict.finding_detail.df.data.push({
+					docname: d.name,
+					metal_type: d.metal_type,
+					finding_category: d.finding_category,
+					finding_type: d.finding_type,
+					finding_size: d.finding_size,
+					metal_touch: d.metal_touch,
+					metal_purity: d.metal_purity,
+					customer_metal_purity: metal_purity_value,
+					amount: d.amount,
+					rate: d.rate,
+					actual_rate: d.rate,
+					metal_colour: d.metal_colour,
+					quantity: d.quantity,
+					actual_quantity: d.actual_quantity,
+					difference_qty: d.difference_qty,
+					wastage_rate: d.wastage_rate,
+					wastage_amount: d.wastage_amount,
+					making_rate: d.making_rate,
+					making_amount: d.making_amount,
+					difference: d.difference,
+				});
 
-            if (
-                dialog.fields_dict.finding_detail.df.data.length ===
-                doc.finding_detail.length
-            ) {
-                finding_data = dialog.fields_dict.finding_detail.df.data;
-                dialog.fields_dict.finding_detail.grid.refresh();
-            }
-        }
-    });
-});
+				if (dialog.fields_dict.finding_detail.df.data.length === doc.finding_detail.length) {
+					finding_data = dialog.fields_dict.finding_detail.df.data;
+					dialog.fields_dict.finding_detail.grid.refresh();
+				}
+			},
+		});
+	});
 	// other details table append
 	$.each(doc.other_detail, function (index, d) {
 		dialog.fields_dict.other_detail.df.data.push({
@@ -1743,11 +1716,11 @@ $.each(doc.finding_detail, function (index, d) {
 	// dialog fields value fetch from BOM
 	dialog.set_value("gross_weight", doc.gross_weight);
 	// dialog.set_value("certification_amount", doc.certification_amount)
-	dialog.set_value("hallmarking_amount", doc.hallmarking_amount)
+	dialog.set_value("hallmarking_amount", doc.hallmarking_amount);
 	// dialog.set_value("custom_duty_amount", doc.custom_duty_amount)
 	// dialog.set_value("freight_amount", doc.freight_amount)
 	// dialog.set_value("sale_amount", doc.sale_amount)
-	hall_amount =doc.hallmarking_amount;
+	hall_amount = doc.hallmarking_amount;
 	dialog.set_value("diamond_inclusive", doc.diamond_inclusive);
 	dialog.set_value("net_wt", doc.net_wt);
 	dialog.set_value("metal_amount", metal_amount);
@@ -1762,14 +1735,11 @@ $.each(doc.finding_detail, function (index, d) {
 	dialog.set_value("diamond_weight", doc.diamond_weight || 0);
 	dialog.set_value("gemstone_weight", doc.gemstone_weight || 0);
 	// dialog.set_value("gemstone_weight", doc.gemstone_weight || 0);
-	dialog.set_value("amount", ( making_amount + finding_amount + metal_amount +diamond_amount  + hall_amount ));
-	dialog.set_value("rate", ( making_amount + finding_amount + metal_amount +diamond_amount + hall_amount ));
+	dialog.set_value("amount", making_amount + finding_amount + metal_amount + diamond_amount + hall_amount);
+	dialog.set_value("rate", making_amount + finding_amount + metal_amount + diamond_amount + hall_amount);
 	// console.log("hii",amount);
 	if (dialog.get_value("sale_key"))
-		dialog.set_value(
-			"saleAmount",
-			dialog.get_value("sale_amount") / dialog.get_value("sale_key")
-		);
+		dialog.set_value("saleAmount", dialog.get_value("sale_amount") / dialog.get_value("sale_key"));
 };
 
 let filter_customer = (frm) => {
