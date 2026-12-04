@@ -9,7 +9,7 @@ from frappe.utils import cint, cstr, flt
 from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority import (
 	stamp_produce_rows_from_consumes,
 )
-from jewellery_erpnext.utils import get_item_from_attribute
+from jewellery_erpnext.utils import get_doc_values, get_item_from_attribute
 
 
 class MainSlip(Document):
@@ -567,7 +567,19 @@ def create_process_loss(
 	qty = flt(qty, 3)
 	metal_loss = flt(metal_loss, 3)
 
-	doc = frappe.get_doc("Main Slip", main_slip)
+	doc = get_doc_values(
+		"Main Slip",
+		main_slip,
+		[
+			"name",
+			"company",
+			"department",
+			"employee",
+			"manufacturer",
+			"raw_material_warehouse",
+			"subcontractor",
+		],
+	)
 
 	se_doc = frappe.new_doc("Stock Entry")
 	se_doc.stock_entry_type = "Process Loss"

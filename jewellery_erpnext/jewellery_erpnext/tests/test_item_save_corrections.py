@@ -186,7 +186,9 @@ class TestItemCadValidation(unittest.TestCase):
 		self.db = Mock()
 		self.db.get_value.return_value = 0.125
 		for patcher in [
-			patch.object(item_events.frappe, "get_doc", return_value=self.settings),
+			patch.object(
+				item_events.frappe, "get_cached_doc", return_value=self.settings
+			),
 			patch.object(item_events.frappe, "db", self.db),
 			patch.object(item_events.frappe, "throw", side_effect=throw),
 			patch.object(item_events, "_", lambda message: message),
