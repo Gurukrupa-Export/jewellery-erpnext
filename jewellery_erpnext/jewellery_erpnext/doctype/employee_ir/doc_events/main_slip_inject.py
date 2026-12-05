@@ -14,7 +14,9 @@ Mechanism per row (with ``eir.main_slip`` set)::
         walk Main Slip ``batch_details`` rows (variant_of = "M") in inventory_type
         priority order: Customer Goods / Customer Stock -> Regular Stock -> Pure Metal
         (``ownership_priority.CONSUME_PRIORITY`` -- a job draws down the customer's
-        own metal before the company's)
+        own metal before the company's), skipping every batch the row's order may
+        not use (``_order_batch_gate``: a company order never takes a customer's
+        goods, a customer order never another customer's)
 
         for each available batch segment:
             consume_qty = min(batch.available, remaining_required)
@@ -28,7 +30,9 @@ Mechanism per row (with ``eir.main_slip`` set)::
             the positive MOP Log row against the MOP
 
 Fallback (no ``eir.main_slip`` on record): resolve target alloy per MWO colour,
-read **Bin** stock in the employee/subcontractor **MSL (Raw Material) warehouse**.
+read the stock the order may use (``_eligible_batch_qty``; the plain **Bin** when
+there is no order) in the employee/subcontractor **MSL (Raw Material) warehouse**.
+The FIFO pick then draws only batches ``_order_batch_gate`` allows.
 If enough alloy exists → **Material Transfer (WORK ORDER)** only; otherwise
 **Repack** pure→alloy (purity conversion). Partial alloy coverage may emit both
 (one MT SE and one Repack SE). The MSL warehouse is the single source for all
@@ -74,7 +78,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority 
 	stamp_produce_rows_from_consumes,
 )
 from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership import (
+	CUSTOMER_INVENTORY_TYPES,
 	normalize_ownership,
+	pmo_expects_customer_goods,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
 	owner_of,
@@ -157,6 +163,19 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	)
 	batches = capped_auto_batch_nos(kwargs) or []
 
+	# A Hybrid order's listed finding draws only its customer's batch (hybrid_findings): the
+	# ownership ranking below prefers customer stock but never matches the customer.
+	hybrid = hybrid_requirement(se, row)
+	# Every other row draws only what its order may use (_order_batch_gate): a company order
+	# never takes a customer's goods. Hybrid keeps its own, stricter rule instead.
+	allowed = (
+		None
+		if hybrid
+		else _order_batch_gate(
+			getattr(se, "manufacturing_order", None), _item_variant_of(item_code)
+		)
+	)
+
 	# Transfer rows land in a MOP department warehouse where the EIR injection then
 	# creates a Stock Reservation Entry. ERPNext's SRE before_submit independently
 	# re-checks batch availability, so a plain FIFO pick can choose a batch that is
@@ -166,26 +185,39 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	t_wh = row.get("t_warehouse") if isinstance(row, dict) else row.t_warehouse
 	if t_wh:
 		reservable = _select_fifo_batches_reservable_at_dest(
-			se, item_code, s_wh, t_wh, need, mode=mode
+			se, item_code, s_wh, t_wh, need, mode=mode, allowed=allowed
 		)
 		if reservable is not None:
 			batches = reservable
 
 	pool = [b for b in batches if flt(b.qty) > 0]
-	# A Hybrid order's listed finding draws only its customer's batch (hybrid_findings): the
-	# ownership ranking below prefers customer stock but never matches the customer.
-	hybrid = hybrid_requirement(se, row)
 	if hybrid:
 		owners = get_batch_ownership_map([b.batch_no for b in pool])
 		pool = [b for b in pool if batch_is_eligible(owners.get(b.batch_no), hybrid)]
 		if not pool and round(need, 6) > 0:
 			throw_no_customer_batch(hybrid, item_code, s_wh, need)
+
+	ranks = None
+	excluded = 0.0
+	if allowed is not None and pool:
+		ranks = batch_priority_map([b.batch_no for b in pool])
+		kept = []
+		for b in pool:
+			if _batch_allowed(allowed, ranks.get(b.batch_no)):
+				kept.append(b)
+			else:
+				excluded += flt(b.qty)
+		pool = kept
+		if not pool and round(need, 6) > 0:
+			_throw_not_allowed_for_order(allowed, item_code, s_wh, need, 0.0, excluded)
+
 	if not pool:
 		if round(need, 6) > 0:
 			_throw_insufficient(item_code, need, s_wh, 0.0)
 		return []
 
-	ranks = batch_priority_map([b.batch_no for b in pool])
+	if ranks is None:
+		ranks = batch_priority_map([b.batch_no for b in pool])
 	pool.sort(
 		key=lambda b: batch_sort_key(
 			b.batch_no, ranks.get(b.batch_no), mode or "consume"
@@ -199,6 +231,10 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	if round(shortfall, 6) > 0:
 		if hybrid:
 			throw_no_customer_batch(hybrid, item_code, s_wh, need, available)
+		if round(excluded, 6) > 0:
+			_throw_not_allowed_for_order(
+				allowed, item_code, s_wh, need, available, excluded
+			)
 		_throw_insufficient(item_code, need, s_wh, available)
 	if not allocation:
 		return []
@@ -238,7 +274,110 @@ def _throw_insufficient(item_code, need, s_wh, got):
 	)
 
 
-def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mode=None):
+def _order_batch_gate(pmo_name, variant_of="M"):
+	"""Whose metal an injection booked to ``pmo_name`` may draw, as ``allowed(inventory_type, customer)``.
+
+	The gain injection mints metal into an operation out of the karigar's MSL warehouse, and that
+	warehouse holds whatever was issued to the karigar -- company stock and any customer's goods
+	alike. Ranking alone (``CONSUME_PRIORITY``, customer metal first) cannot tell whose job it is,
+	so an Outright order drew GJCU0009's repair gold (KG2F102-MGL229175Y0-48K6E, 21 injections in
+	Nov 2026). The order decides:
+
+	* a company order (the order's customer-material flag for this variant unticked) takes no
+	  customer-owned batch at all;
+	* a customer order takes only ITS customer's batches, plus company stock under the existing
+	  allowance -- never another customer's.
+
+	Company stock (Regular Stock, Pure Metal) is always allowed. A customer type with no customer
+	counts as company stock, as ``normalize_ownership`` books it. Returns None when there is no
+	order to judge against, which leaves the pick unrestricted as before.
+	"""
+	if not pmo_name:
+		return None
+	pmo = frappe.db.get_value(
+		"Parent Manufacturing Order",
+		pmo_name,
+		[
+			"name",
+			"is_customer_gold",
+			"is_customer_diamond",
+			"is_customer_gemstone",
+			"is_customer_material",
+			"customer",
+		],
+		as_dict=True,
+	)
+	if not pmo:
+		return None
+
+	customer_order = bool(pmo_expects_customer_goods(pmo, variant_of or "M"))
+	order_customer = pmo.get("customer")
+
+	def allowed(inventory_type, customer):
+		if not _is_customer_owned(inventory_type, customer):
+			return True
+		return customer_order and customer == order_customer
+
+	allowed.pmo = pmo.get("name") or pmo_name
+	allowed.customer_order = customer_order
+	return allowed
+
+
+def _is_customer_owned(inventory_type, customer):
+	return inventory_type in CUSTOMER_INVENTORY_TYPES and bool(customer)
+
+
+def _batch_allowed(allowed, meta):
+	"""``allowed`` applied to a ``batch_priority_map`` entry; an unknown batch is company stock."""
+	if allowed is None:
+		return True
+	meta = meta or {}
+	return allowed(meta.get("inventory_type"), meta.get("customer"))
+
+
+def _item_variant_of(item_code):
+	return frappe.get_cached_value("Item", item_code, "variant_of") or "M"
+
+
+def _order_of_work_order(mwo_name):
+	if not mwo_name:
+		return None
+	return frappe.get_cached_value(
+		"Manufacturing Work Order", mwo_name, "manufacturing_order"
+	)
+
+
+def _throw_not_allowed_for_order(allowed, item_code, s_wh, need, available, excluded):
+	"""The shortfall once customer-owned stock the order may not use has been left out."""
+	if allowed.customer_order:
+		rule = _(
+			"only the order customer's own goods or Regular Stock may be used, "
+			"never another customer's"
+		)
+	else:
+		rule = _(
+			"it is a company order, so only Regular Stock may be used, never a customer's goods"
+		)
+	frappe.throw(
+		_(
+			"EIR injection for Parent Manufacturing Order {0}: {1}. Need {2} g of {3} in {4}; "
+			"usable {5} g ({6} g there belongs to customers and was left out)."
+		).format(
+			frappe.bold(allowed.pmo),
+			rule,
+			flt(need, 3),
+			frappe.bold(item_code),
+			s_wh,
+			flt(available, 3),
+			flt(excluded, 3),
+		),
+		title=_("Inventory Ownership"),
+	)
+
+
+def _select_fifo_batches_reservable_at_dest(
+	se, item_code, s_wh, t_wh, need, mode=None, allowed=None
+):
 	"""Pick source batches that can also be *reserved* at the destination.
 
 	Walks the source warehouse batches in ownership-tier order (then FIFO within a
@@ -247,6 +386,10 @@ def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mod
 	across the rest. Returns a list of ``frappe._dict(batch_no, qty)`` that covers
 	``need``, or ``None`` when the reservable batches cannot cover it (caller falls
 	back to the plain pool, which is ranked the same way).
+
+	``allowed`` is the order's ``_order_batch_gate``: batches it refuses are never
+	candidates here, or the pick could cover ``need`` with a customer's goods and leave
+	the caller's own filter a false shortfall.
 	"""
 	all_batches = (
 		capped_auto_batch_nos(
@@ -270,6 +413,12 @@ def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mod
 	# round-trip now covers both the creation tie-break and the rank; this used to
 	# be a creation-only query here plus a second ownership query further down.
 	ranks = batch_priority_map([c.batch_no for c in candidates])
+	if allowed is not None:
+		candidates = [
+			c for c in candidates if _batch_allowed(allowed, ranks.get(c.batch_no))
+		]
+		if not candidates:
+			return None
 	candidates.sort(
 		key=lambda c: ((ranks.get(c.batch_no) or {}).get("creation") or "", c.batch_no)
 	)
@@ -451,6 +600,48 @@ def _get_bin_qty(item_code, warehouse):
 	)
 
 
+def _eligible_batch_qty(item_code, warehouse, allowed):
+	"""Stock of ``item_code`` in ``warehouse`` that an order gated by ``allowed`` may draw.
+
+	The Bin counts every owner. Deciding "transfer the alloy" on it would pick the transfer leg
+	for a company order whose MSL holds only a customer's alloy, and the FIFO pick would then
+	refuse every batch -- instead of falling through to the pure-metal repack that order can use.
+	With no gate the Bin is the answer, exactly as before.
+	"""
+	if allowed is None:
+		return _get_bin_qty(item_code, warehouse)
+	if not item_code or not warehouse:
+		return 0.0
+	batches = [
+		b
+		for b in (
+			capped_auto_batch_nos(
+				frappe._dict(
+					posting_date=today(),
+					posting_time=nowtime(),
+					item_code=item_code,
+					warehouse=warehouse,
+					for_stock_levels=False,
+					consider_negative_batches=False,
+				)
+			)
+			or []
+		)
+		if flt(b.get("qty")) > 0
+	]
+	if not batches:
+		return 0.0
+	ranks = batch_priority_map([b.batch_no for b in batches])
+	return flt(
+		sum(
+			flt(b.qty)
+			for b in batches
+			if _batch_allowed(allowed, ranks.get(b.batch_no))
+		),
+		6,
+	)
+
+
 def _merge_transfer_segments(raw_transfer):
 	"""Combine transfer lines for the same item into one row.
 
@@ -515,6 +706,8 @@ def _resolve_fallback_inject_segments(eir, mwo_name, total_extra, dept_wh):
 	raw_purity = []
 	pure_item = _pure_metal_item_for_mwo(mwo_name)
 	purity_cache = {}
+	# Only alloy this order may draw counts towards the transfer leg (see _eligible_batch_qty).
+	allowed = _order_batch_gate(_order_of_work_order(mwo_name), "M")
 
 	for colour in colours:
 		alloy_item = get_item_from_attribute(
@@ -535,7 +728,7 @@ def _resolve_fallback_inject_segments(eir, mwo_name, total_extra, dept_wh):
 		required = per_colour_qty
 
 		# --- Priority 1: alloy from MSL warehouse ---
-		msl_alloy = _get_bin_qty(alloy_item, msl_wh)
+		msl_alloy = _eligible_batch_qty(alloy_item, msl_wh, allowed)
 		if msl_alloy > 1e-6:
 			take = round(min(msl_alloy, required), 3)
 			raw_transfer.append(
@@ -836,17 +1029,32 @@ def _inject_via_main_slip_batches(eir, row, target_items, dept_wh):
 	batches = _main_slip_pool(eir)
 	se_names = []
 	purity_cache = {}
+	# The pool is shared by work orders of different orders, so it is judged per row here, never
+	# filtered where it is built: a batch this order may not use stays for the next row's order.
+	allowed = _order_batch_gate(
+		_order_of_work_order(_injection_work_order(eir, row)), "M"
+	)
 
 	for target in target_items:
 		remaining = flt(target["qty"])
 		target_item = target["item_code"]
 		produced = 0.0
+		skipped_for_order = 0.0
 		for batch in batches:
 			if remaining <= 0:
 				break
 			available = flt(batch.get("available_qty"))
 			if available <= 0:
 				continue
+			if allowed is not None:
+				owner = batch.get("_owner_meta") or (
+					batch.get("inventory_type"),
+					batch.get("customer"),
+				)
+				if not allowed(owner[0], owner[1]):
+					if batch.get("item_code") == target_item:
+						skipped_for_order += available
+					continue
 
 			# Resolved from the BATCH by _iter_main_slip_batches, not from the row.
 			# This decides Repack-vs-Material-Transfer, so it has to move together
@@ -925,19 +1133,23 @@ def _inject_via_main_slip_batches(eir, row, target_items, dept_wh):
 			produced += produce_this
 
 		if remaining > 0:
-			frappe.throw(
-				_(
-					"Main Slip injection: insufficient stock on Main Slip {0} "
-					"batch_details to repack {1} gram(s) of {2}. Produced {3}, "
-					"short by {4}."
-				).format(
-					eir.main_slip,
-					target["qty"],
-					target_item,
-					round(produced, 3),
-					round(remaining, 3),
-				)
+			message = _(
+				"Main Slip injection: insufficient stock on Main Slip {0} "
+				"batch_details to repack {1} gram(s) of {2}. Produced {3}, "
+				"short by {4}."
+			).format(
+				eir.main_slip,
+				target["qty"],
+				target_item,
+				round(produced, 3),
+				round(remaining, 3),
 			)
+			if round(skipped_for_order, 6) > 0:
+				message += " " + _(
+					"{0} g on the slip belongs to customers that Parent Manufacturing "
+					"Order {1} may not use and was left out."
+				).format(round(skipped_for_order, 3), frappe.bold(allowed.pmo))
+			frappe.throw(message)
 
 	# Only after every target for this work order is satisfied — a shortfall throws
 	# above and rolls the transaction back, so a partial draw is never persisted.
@@ -953,7 +1165,10 @@ def _iter_main_slip_batches(main_slip):
 	Stock, then Pure Metal -- a job draws down the customer's own metal before the
 	company's. This is the gain path (it mints metal because the receive came back
 	heavier than it went out), so consuming customer-owned batches here draws a
-	customer down without a backing issue. That is the accepted business rule.
+	customer down without a backing issue -- accepted only on that customer's own
+	order. The ranking does not know the order, so ``_inject_via_main_slip_batches``
+	skips, per row, every batch ``_order_batch_gate`` refuses: an Outright order drew
+	a customer's repair gold through this ranking before that gate existed.
 
 	**Ranked on the BATCH, not on the row.** ``Main Slip SE Details.inventory_type``
 	is ``fetch_from = se_item.inventory_type`` with ``fetch_if_empty: 1`` -- a

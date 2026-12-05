@@ -2926,6 +2926,15 @@ class TestMainSlipInjectStockCheck(IntegrationTestCase):
 
 
 class TestFallbackInjectSegments(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		# No order to judge against: these pin the Bin-driven transfer/purity split, which is
+		# what an un-gated injection still does. The order-aware (eligible stock) path is
+		# covered by tests/test_injection_order_ownership.py.
+		gate = patch(f"{_MSI_PATH}._order_batch_gate", return_value=None)
+		gate.start()
+		self.addCleanup(gate.stop)
+
 	@patch(f"{_MSI_PATH}._resolve_source_warehouse_raw_material", return_value="WH-Emp")
 	@patch(f"{_MSI_PATH}._get_bin_qty", return_value=100.0)
 	@patch(f"{_MSI_PATH}.get_item_from_attribute", return_value="M-G-18KT-Y")
