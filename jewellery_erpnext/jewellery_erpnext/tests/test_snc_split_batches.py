@@ -240,6 +240,10 @@ class TestSNCSplitBatches(IntegrationTestCase):
 		self.stack.enter_context(
 			patch.object(snc, "_get_item_purity", return_value=91.75)
 		)
+		# 24KT -> 22KT is one item group (Metal); the group check reads no DB here.
+		self.stack.enter_context(
+			patch.object(snc, "_item_group", return_value="Metal - V")
+		)
 		self.stack.enter_context(patch.object(snc, "_submit_consuming_stock_entry"))
 		self.stack.enter_context(
 			patch.object(snc, "snc_settlement_conversion", return_value=nullcontext())
