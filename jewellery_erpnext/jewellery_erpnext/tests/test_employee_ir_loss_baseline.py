@@ -2945,6 +2945,15 @@ class TestMainSlipInjectStockCheck(IntegrationTestCase):
 
 
 class TestFallbackInjectSegments(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		# No order to judge against: these pin the Bin-driven transfer/purity split, which is
+		# what an un-gated injection still does. The order-aware (eligible stock) path is
+		# covered by tests/test_injection_order_ownership.py.
+		gate = patch(f"{_MSI_PATH}._order_batch_gate", return_value=None)
+		gate.start()
+		self.addCleanup(gate.stop)
+
 	@patch(f"{_MSI_PATH}._resolve_source_warehouse_raw_material", return_value="WH-Emp")
 	@patch(f"{_MSI_PATH}._get_bin_qty", return_value=100.0)
 	@patch(f"{_MSI_PATH}.get_item_from_attribute", return_value="M-G-18KT-Y")
@@ -3340,6 +3349,15 @@ class TestMainSlipBatchIterator(IntegrationTestCase):
 
 
 class TestMainSlipInjectViaBatches(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		# No order to judge against: these pin the Main Slip transfer/repack mechanics,
+		# which an un-gated injection still runs. The order-aware batch pick is covered by
+		# tests/test_injection_order_ownership.py.
+		gate = patch(f"{_MSI_PATH}._order_batch_gate", return_value=None)
+		gate.start()
+		self.addCleanup(gate.stop)
+
 	def _setup_common_mocks(self, stack, target_item="M-G-18KT-Y"):
 		"""Patch the helpers used by _inject_via_main_slip_batches and return
 		a submit-recorder that logs each SE that was saved+submitted."""
@@ -3940,6 +3958,14 @@ class TestWLossStockEntryPrecision(IntegrationTestCase):
 	available qty to 0 and throws "Cannot reserve more than Allowed Qty 0.0". These tests fail
 	loudly if any of that provisioning ever regresses.
 	"""
+
+	def setUp(self):
+		super().setUp()
+		# No order to judge against: these pin the sub-precision quantities, not ownership.
+		# The order-aware batch pick is covered by tests/test_injection_order_ownership.py.
+		gate = patch(f"{_MSI_PATH}._order_batch_gate", return_value=None)
+		gate.start()
+		self.addCleanup(gate.stop)
 
 	def test_guard_provisions_transfer_qty_precision(self):
 		# Idempotent: safe to run even if already provisioned.
