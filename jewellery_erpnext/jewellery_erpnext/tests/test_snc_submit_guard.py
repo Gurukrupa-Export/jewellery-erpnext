@@ -249,12 +249,21 @@ class TestRowNeedsSettlement(IntegrationTestCase):
 		pass
 
 	def _mwo(self, customer="MHCU0012"):
-		return _Doc(name="MWO-WORK-1", customer=customer)
+		return _Doc(
+			name="MWO-WORK-1", customer=customer, manufacturing_order="PMO-0001"
+		)
 
-	def test_regular_order_customer_repair_row_skipped(self):
-		# Case 3: regular order borrowing a customer's "Customer Repair" gold must NOT
-		# be settled (regression: it needed settlement before the voucher-type gate).
-		row = _receive_row(
+	def _needs(self, row, pmo_is_customer_gold, repair_order):
+		with patch.object(
+			snc, "_is_repair_order", return_value=repair_order
+		) as is_repair:
+			needs = snc._row_needs_settlement(
+				self._mwo(), row, pmo_is_customer_gold=pmo_is_customer_gold
+			)
+		return needs, is_repair
+
+	def _repair_row(self):
+		return _receive_row(
 			"M-G-18KT-75.4-P",
 			1.0,
 			"Setting WO",
@@ -262,9 +271,40 @@ class TestRowNeedsSettlement(IntegrationTestCase):
 			"B-KACU",
 			voucher_type="Customer Repair",
 		)
-		self.assertFalse(
-			snc._row_needs_settlement(self._mwo(), row, pmo_is_customer_gold=0)
+
+	def test_regular_order_customer_repair_row_settled(self):
+		# Case 3: a regular (company) order holding a customer's "Customer Repair" gold has
+		# borrowed it -- settled like any customer gold. The old blanket exemption let
+		# GJCU0009's repair gold reach 21 Outright orders with every MWO "Not Need".
+		needs, _ = self._needs(self._repair_row(), 0, repair_order=False)
+		self.assertTrue(needs)
+
+	def test_repair_order_customer_repair_row_skipped(self):
+		# On the Repair order itself the repair gold is returned as-is: never settled.
+		needs, _ = self._needs(self._repair_row(), 0, repair_order=True)
+		self.assertFalse(needs)
+
+	def test_repair_order_lookup_only_for_repair_rows(self):
+		# _is_repair_order costs a query; an ordinary row must not pay it.
+		row = _receive_row("M-G-18KT-75.4-P", 1.0, "Setting WO", "KACU0043", "B-KACU")
+		_, is_repair = self._needs(row, 0, repair_order=False)
+		is_repair.assert_not_called()
+
+	def test_is_repair_order_reads_pmo_type(self):
+		with patch.object(
+			snc.frappe.db, "get_value", return_value="Repair"
+		) as get_value:
+			self.assertTrue(snc._is_repair_order(self._mwo()))
+		get_value.assert_called_once_with(
+			"Parent Manufacturing Order", "PMO-0001", "type"
 		)
+		with patch.object(snc.frappe.db, "get_value", return_value="Manufacturing"):
+			self.assertFalse(snc._is_repair_order(self._mwo()))
+		with patch.object(snc.frappe.db, "get_value") as get_value:
+			self.assertFalse(
+				snc._is_repair_order(_Doc(name="MWO-X", manufacturing_order=None))
+			)
+		get_value.assert_not_called()
 
 	def test_regular_order_customer_subcontracting_row_settled(self):
 		# Control for case 2: same borrow under "Customer Subcontracting" still settles.
@@ -280,20 +320,31 @@ class TestRowNeedsSettlement(IntegrationTestCase):
 			snc._row_needs_settlement(self._mwo(), row, pmo_is_customer_gold=0)
 		)
 
-	def test_subcon_different_customer_repair_row_skipped(self):
-		# Case 6 guard: even a DIFFERENT customer's gold is skipped when its voucher
-		# type is "Customer Repair" -- the global rule wins over order-type logic.
+	def test_subcon_different_customer_repair_row_settled(self):
+		# Case 6: a customer order holding a DIFFERENT customer's repair gold is settled --
+		# outside its repair order, repair gold follows the normal order-type rules.
+		needs, _ = self._needs(self._repair_row(), 1, repair_order=False)
+		self.assertTrue(needs)
+
+	def test_subcon_repair_order_different_customer_repair_row_skipped(self):
+		# ...and still skipped on a Repair order, whoever's repair gold it is.
+		needs, _ = self._needs(self._repair_row(), 1, repair_order=True)
+		self.assertFalse(needs)
+
+	def test_subcon_regular_repair_batch_on_repair_order_skipped(self):
+		# Since 2026-10-21 Repair Unpack mints Regular Stock batches (no customer) still
+		# marked "Customer Repair". On a customer-gold Repair order that company-looking
+		# batch is the repair's own material, not borrowed company gold.
 		row = _receive_row(
 			"M-G-18KT-75.4-P",
 			1.0,
-			"Setting WO",
-			"KACU0043",
-			"B-KACU",
+			"Repair WO",
+			None,
+			"B-REP",
 			voucher_type="Customer Repair",
 		)
-		self.assertFalse(
-			snc._row_needs_settlement(self._mwo(), row, pmo_is_customer_gold=1)
-		)
+		needs, _ = self._needs(row, 1, repair_order=True)
+		self.assertFalse(needs)
 
 
 class TestSncCreateSettlement(IntegrationTestCase):
@@ -301,9 +352,13 @@ class TestSncCreateSettlement(IntegrationTestCase):
 	def setUpClass(cls):
 		pass
 
-	def _run_create_snc(self, mwo, received, is_customer_gold, owner_batch):
+	def _run_create_snc(
+		self, mwo, received, is_customer_gold, owner_batch, repair_order=False
+	):
 		original_transfer = _Doc(company="GEPL", branch="BR", to_warehouse="Waxing WO")
-		with patch.object(snc, "_get_mwo", return_value=mwo), patch.object(
+		with patch.object(
+			snc, "_is_repair_order", return_value=repair_order
+		), patch.object(snc, "_get_mwo", return_value=mwo), patch.object(
 			snc, "validate_button_visibility", return_value=True
 		), patch.object(
 			snc, "_is_customer_gold", return_value=is_customer_gold
@@ -380,9 +435,7 @@ class TestSncCreateSettlement(IntegrationTestCase):
 		self.assertEqual([r["qty"] for r in rows], [1.0])  # only the customer-gold row
 		self.assertEqual(len(make_receive.call_args.kwargs["receive_items"]), 1)
 
-	def test_customer_repair_row_not_settled(self):
-		# Mixed borrow on a regular order: a "Customer Subcontracting" customer batch
-		# settles; a "Customer Repair" customer batch is left untouched.
+	def _mixed_repair_borrow(self):
 		mwo = _Doc(
 			name="MWO-WORK-3",
 			manufacturing_order="PMO-0003",
@@ -408,8 +461,18 @@ class TestSncCreateSettlement(IntegrationTestCase):
 				voucher_type="Customer Repair",
 			),
 		]
+		return mwo, received
+
+	def test_customer_repair_row_not_settled_on_repair_order(self):
+		# Mixed borrow on a Repair order: the "Customer Subcontracting" customer batch
+		# settles; the "Customer Repair" batch is the repair's own and is left untouched.
+		mwo, received = self._mixed_repair_borrow()
 		make_receive, make_transfer, _ = self._run_create_snc(
-			mwo, received, 0, {"batch_no": "REG-BATCH", "warehouse": "Regular RM"}
+			mwo,
+			received,
+			0,
+			{"batch_no": "REG-BATCH", "warehouse": "Regular RM"},
+			repair_order=True,
 		)
 
 		rows = make_transfer.call_args[0][2]
@@ -419,6 +482,22 @@ class TestSncCreateSettlement(IntegrationTestCase):
 		# Receive is driven by the settle rows, so the repair row is excluded there too
 		# (same as regular gold in test_regular_order_settles_only_customer_gold).
 		self.assertEqual(len(make_receive.call_args.kwargs["receive_items"]), 1)
+
+	def test_customer_repair_row_settled_off_its_repair_order(self):
+		# The same borrow on an ordinary company order: the customer's repair gold has
+		# left its repair order, so both customer rows are received back and replaced.
+		mwo, received = self._mixed_repair_borrow()
+		make_receive, make_transfer, _ = self._run_create_snc(
+			mwo,
+			received,
+			0,
+			{"batch_no": "REG-BATCH", "warehouse": "Regular RM"},
+			repair_order=False,
+		)
+
+		rows = make_transfer.call_args[0][2]
+		self.assertEqual(sorted(r["qty"] for r in rows), [1.0, 3.0])
+		self.assertEqual(len(make_receive.call_args.kwargs["receive_items"]), 2)
 
 
 class TestSncOwnerBatchAllocation(IntegrationTestCase):
