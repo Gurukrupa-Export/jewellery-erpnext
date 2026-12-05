@@ -254,30 +254,33 @@ def create_snc(mwo):
 			continue
 
 		if _item_template(row["item_code"]) == FINDING_TEMPLATE:
-			# A finding is made from the owner's metal (any purity), not from the same
-			# finding at another purity -- the Metal Conversions M -> F pattern.
-			source_batch = find_owner_metal_for_finding(
-				owner_customer,
-				row["item_code"],
-				row["custom_pure_qty"],
-				required_qty=row["qty"],
-				company=mwo.company,
-				warehouses=source_warehouses,
-				allocated=allocated,
+			# A finding is replaced only by the owner's SAME finding, moved by transfer.
+			# Create SNC never repacks across item groups (metal -> finding or back), so a
+			# missing finding stops here -- before anything is submitted -- until it is
+			# inwarded into a store Raw Material warehouse.
+			frappe.throw(
+				_no_owner_stock_message(owner_customer, row, source_warehouses),
+				title=_("Customer finding not available"),
 			)
-		else:
-			source_batch = find_owner_rm_warehouse(
-				owner_customer,
-				row["item_code"],
-				row["custom_pure_qty"],
-				search_different_purity=True,
-				company=mwo.company,
-				warehouses=source_warehouses,
-				allocated=allocated,
-				allow_split=True,
-			)
+		# Metal converts only from the owner's metal of another purity, same colour
+		# (_get_gold_items_for_purity offers M-G- items only).
+		source_batch = find_owner_rm_warehouse(
+			owner_customer,
+			row["item_code"],
+			row["custom_pure_qty"],
+			search_different_purity=True,
+			company=mwo.company,
+			warehouses=source_warehouses,
+			allocated=allocated,
+			allow_split=True,
+		)
 		if not source_batch:
-			frappe.throw(_no_owner_stock_message(owner_customer, row))
+			frappe.throw(
+				_no_owner_stock_message(owner_customer, row, source_warehouses),
+				title=_("Customer metal not available")
+				if owner_customer
+				else _("Regular metal not available"),
+			)
 		plan.append((row, source_batch, True))
 
 	# Pass 2 -- ONE Make Receive that lands each borrowed row in the warehouse its own
@@ -389,16 +392,62 @@ def _owner_label(owner_customer):
 	return "Customer {0}".format(owner_customer) if owner_customer else "Regular Stock"
 
 
-def _no_owner_stock_message(owner_customer, row):
-	message = _("No available stock for {0} to settle {1} g of {2}.").format(
-		_owner_label(owner_customer), fmt3(row["qty"]), frappe.bold(row["item_code"])
+def _owner_store_qty(owner_customer, item_code, warehouses):
+	"""What the owner holds of ``item_code`` in ``warehouses`` (consumable balance), for the
+	no-stock message. Reservations are not netted: it says what is there, not what is free."""
+	if not warehouses:
+		return 0.0
+	batches = _owner_batch_names(owner_customer, item_code)
+	if not batches:
+		return 0.0
+	return flt(
+		sum(_consumable_batch_qty_map(batches, item_code, warehouses).values()), 3
+	)
+
+
+def _no_owner_stock_message(owner_customer, row, warehouses=None):
+	"""Why Create SNC cannot settle ``row``: what it needs, what the owner holds in the store
+	Raw Material warehouses, and what to do. ``warehouses`` are SNC's source warehouses;
+	without them the available qty is left out."""
+	owner = _owner_label(owner_customer)
+	item = frappe.bold(row["item_code"])
+	available = (
+		_owner_store_qty(owner_customer, row["item_code"], warehouses)
+		if warehouses is not None
+		else None
 	)
 	if _item_template(row["item_code"]) == FINDING_TEMPLATE:
-		message += " " + _(
-			"A finding is settled from the same finding, or from the owner's metal of the "
-			"same metal type and colour held in one batch in a store Raw Material warehouse."
+		message = _(
+			"{0} has no {1} free in a store Raw Material warehouse to settle {2}"
+		).format(owner, item, fmt3(row["qty"]))
+		if available is not None:
+			message += " " + _("(available: {0})").format(fmt3(available))
+		return (
+			message
+			+ ". "
+			+ _(
+				"A finding is replaced only by the same finding of {0}; Create SNC does not "
+				"repack metal into a finding. Inward the finding into a store Raw Material "
+				"warehouse, then click Create SNC again."
+			).format(owner)
 		)
-	return message
+
+	message = _("No available stock for {0} to settle {1} g of {2}").format(
+		owner, fmt3(row["qty"]), item
+	)
+	if available is not None:
+		message += " " + _(
+			"(available in store Raw Material warehouses: {0} g)"
+		).format(fmt3(available))
+	return (
+		message
+		+ ". "
+		+ _(
+			"Metal is replaced by the metal of {0} of the same colour (another purity is "
+			"converted within metal); findings are never repacked into metal. Inward the "
+			"metal into a store Raw Material warehouse, then click Create SNC again."
+		).format(owner)
+	)
 
 
 def _split_pure_qty(sources, total_pure_qty):
@@ -510,47 +559,28 @@ def find_owner_rm_warehouse(
 	return None
 
 
-def find_owner_metal_for_finding(
-	owner_customer,
-	finding_item_code,
-	required_pure_qty,
-	required_qty=None,
-	company=None,
-	warehouses=None,
-	allocated=None,
-	reserve=True,
-):
-	"""Locate ``owner_customer``'s metal that can be converted into ``finding_item_code``.
+def _item_group(item_code):
+	return frappe.db.get_value("Item", item_code, "item_group", cache=True)
 
-	Candidates share the finding's metal type and colour; the finding's own touch is tried
-	first, then ``PURITY_PRIORITY``. The returned ``qty`` is the source metal quantity that
-	carries ``required_pure_qty`` of fine metal -- or exactly ``required_qty`` when the metal
-	has the finding's purity, so a same-purity conversion stays 1:1 by weight instead of
-	drifting through the 3-decimal pure qty. ``allocated`` / ``reserve`` behave as in
-	:func:`_find_available_owner_batch`.
-	"""
-	finding_purity = _get_item_purity(finding_item_code)
-	for candidate_item in _get_metal_items_for_finding(finding_item_code):
-		source_purity = _get_item_purity(candidate_item)
-		if not source_purity:
-			continue
-		if required_qty and source_purity == finding_purity:
-			source_qty = flt(required_qty, 3)
-		else:
-			source_qty = flt(flt(required_pure_qty) / (source_purity / 100), 3)
-		batch = _find_available_owner_batch(
-			owner_customer,
-			candidate_item,
-			source_qty,
-			company,
-			warehouses=warehouses,
-			allocated=allocated,
-			reserve=reserve,
+
+def _assert_same_item_group(source_item_code, target_item_code):
+	"""Create SNC repacks only within one item group (metal of one purity into another).
+	Metal is never repacked into a finding, nor a finding into metal."""
+	source_group = _item_group(source_item_code)
+	target_group = _item_group(target_item_code)
+	if source_group != target_group:
+		frappe.throw(
+			_(
+				"Create SNC repacks only within one item group: {0} ({1}) cannot be "
+				"repacked into {2} ({3})."
+			).format(
+				frappe.bold(source_item_code),
+				source_group or _("no item group"),
+				frappe.bold(target_item_code),
+				target_group or _("no item group"),
+			),
+			title=_("Repack across item groups not allowed"),
 		)
-		if batch:
-			batch["qty"] = source_qty
-			return batch
-	return None
 
 
 def create_repack_metal_conversion(
@@ -562,6 +592,7 @@ def create_repack_metal_conversion(
 	required_qty,
 	owner_customer=None,
 ):
+	_assert_same_item_group(source_batch["item_code"], required_item_code)
 	required_purity = _get_item_purity(required_item_code)
 	if not required_purity:
 		frappe.throw(
@@ -1158,36 +1189,6 @@ def _get_gold_items_for_purity(purity, required_item_code):
 		for item in items
 		if item.startswith("M-G-") and _get_purity_label(item) == purity
 	]
-
-
-def _get_metal_items_for_finding(finding_item_code):
-	"""Metal (``M``) items a finding can be converted from: same metal type and colour,
-	the finding's own touch first, then the rest of ``PURITY_PRIORITY``. Within a touch
-	the finding's exact purity comes first.
-
-	``F-G-22KT-91.75-Y-BA-1RNB-4.00 MM`` -> type ``G``, touch ``22KT``, colour ``Y``.
-	"""
-	parts = (finding_item_code or "").split("-")
-	if len(parts) < 5:
-		return []
-	metal_type, touch, colour = parts[1], parts[2], parts[4]
-	items = frappe.get_all(
-		"Item",
-		filters={
-			"variant_of": "M",
-			"disabled": 0,
-			"name": ["like", f"M-{metal_type}-%-{colour}"],
-		},
-		pluck="name",
-	)
-	finding_purity = _get_item_purity(finding_item_code)
-	touch_order = [touch] + [p for p in PURITY_PRIORITY if p != touch]
-	candidates = []
-	for label in touch_order:
-		same_touch = [item for item in items if _get_purity_label(item) == label]
-		same_touch.sort(key=lambda item: abs(_get_item_purity(item) - finding_purity))
-		candidates.extend(same_touch)
-	return candidates
 
 
 def _is_settleable_item(item_code):
