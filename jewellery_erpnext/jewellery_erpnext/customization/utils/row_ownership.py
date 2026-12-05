@@ -77,6 +77,14 @@ VARIANT_CUSTOMER_FLAG = {
 #: other material keep the manufacturer's allowance.
 STRICT_CUSTOMER_GOODS_VARIANTS = ("D", "G")
 
+#: Variant letters that an order which does NOT say the customer supplied them may draw only
+#: from company stock. Wider than :data:`STRICT_CUSTOMER_GOODS_VARIANTS` on purpose: the
+#: manufacturer's allowance lets company metal stand in for a customer's (a customer order short
+#: of the customer's gold), never a customer's metal stand in for the company's. GJCU0009's repair
+#: gold (KG2F102-MGL229175Y0-48K6E) went into 21 Stock Order jobs in Nov 2026 because metal and
+#: findings were left out here, and the finished pieces were then priced as customer gold.
+COMPANY_ONLY_VARIANTS = ("M", "F", "D", "G")
+
 
 def pmo_requires_customer_goods(pmo_data, variant_of):
 	"""True when a row of this variant letter may draw ONLY the order customer's own goods.
@@ -92,13 +100,13 @@ def pmo_requires_customer_goods(pmo_data, variant_of):
 def pmo_requires_company_stock(pmo_data, variant_of):
 	"""True when a row of this variant letter may draw ONLY company (Regular Stock) batches.
 
-	The other half of :func:`pmo_requires_customer_goods`: a diamond or gemstone row on an order
-	that does NOT say the customer supplied it. ``pmo_data`` must be a real order -- a row that
-	names none is not judged, so an ordinary transfer of a customer's stones still finds them.
+	The other half of :func:`pmo_requires_customer_goods`: a metal, finding, diamond or gemstone
+	row (:data:`COMPANY_ONLY_VARIANTS`) on an order that does NOT say the customer supplied it.
+	``pmo_data`` must be a real order -- a row that names none is not judged here.
 	"""
 	return (
 		bool(pmo_data)
-		and variant_of in STRICT_CUSTOMER_GOODS_VARIANTS
+		and variant_of in COMPANY_ONLY_VARIANTS
 		and not pmo_expects_customer_goods(pmo_data, variant_of)
 	)
 

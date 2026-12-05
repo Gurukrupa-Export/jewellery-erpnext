@@ -553,20 +553,39 @@ class TestSNCSeDetailMaps(IntegrationTestCase):
 
 	@patch(f"{_MOP_MODULE}.frappe.db.sql")
 	def test_customer_goods_and_rate_maps(self, mock_sql):
-		# One customer-goods diamond, one regular metal, one item whose consumed rows
-		# had no inventory_type (MAX(...) -> None). MySQL MAX(bool) yields 1/0/None.
+		# One row per (item, lane). MySQL IFNULL(inventory_type = 'Customer Goods', 0) yields 1/0.
 		mock_sql.return_value = [
-			frappe._dict(item_code="D-CG", rate=0.0, is_customer_goods=1),
-			frappe._dict(item_code="M-REG", rate=4500.0, is_customer_goods=0),
-			frappe._dict(item_code="D-NULL", rate=0.0, is_customer_goods=None),
+			frappe._dict(
+				item_code="D-CG", is_customer_goods=1, qty=1.0, pcs=4, amount=0.0
+			),
+			frappe._dict(
+				item_code="M-REG", is_customer_goods=0, qty=2.0, pcs=0, amount=9000.0
+			),
+			frappe._dict(
+				item_code="M-MIX", is_customer_goods=1, qty=0.12, pcs=0, amount=0.0
+			),
+			frappe._dict(
+				item_code="M-MIX",
+				is_customer_goods=0,
+				qty=7.862,
+				pcs=0,
+				amount=7.862 * 7000,
+			),
 		]
-		rate_map, inv_map = _snc_se_detail_maps("MAT-STE-TEST")
+		rate_map, inv_map, lane_map = _snc_se_detail_maps("MAT-STE-TEST")
 
-		self.assertEqual(rate_map, {"D-CG": 0.0, "M-REG": 4500.0, "D-NULL": 0.0})
-		# Any Customer-Goods batch -> "Customer Goods"; 0/None -> "Regular Stock".
+		self.assertEqual(rate_map["D-CG"], 0.0)
+		self.assertEqual(rate_map["M-REG"], 4500.0)
+		self.assertAlmostEqual(rate_map["M-MIX"], 7.862 * 7000 / 7.982)
+		# Any Customer-Goods batch -> "Customer Goods"; otherwise "Regular Stock".
 		self.assertEqual(inv_map["D-CG"], "Customer Goods")
 		self.assertEqual(inv_map["M-REG"], "Regular Stock")
-		self.assertEqual(inv_map["D-NULL"], "Regular Stock")
+		self.assertEqual(inv_map["M-MIX"], "Customer Goods")
+		# ...but the lanes stay apart, so the FG BOM can flag only the customer's share.
+		self.assertEqual(lane_map["M-MIX"]["Customer Goods"].qty, 0.12)
+		self.assertEqual(lane_map["M-MIX"]["Regular Stock"].qty, 7.862)
+		self.assertAlmostEqual(lane_map["M-MIX"]["Regular Stock"].rate, 7000.0)
+		self.assertEqual(lane_map["D-CG"]["Customer Goods"].pcs, 4)
 
 	@patch(f"{_MOP_MODULE}.frappe.db.sql")
 	def test_only_consumed_rows_are_read(self, mock_sql):
@@ -577,13 +596,15 @@ class TestSNCSeDetailMaps(IntegrationTestCase):
 		query = " ".join(mock_sql.call_args.args[0].split())
 		self.assertIn("IFNULL(s_warehouse, '') != ''", query)
 		self.assertIn("is_finished_item = 0", query)
+		self.assertIn("GROUP BY item_code, is_customer_goods", query)
 
 	@patch(f"{_MOP_MODULE}.frappe.db.sql")
 	def test_empty_se_returns_empty_maps(self, mock_sql):
 		mock_sql.return_value = []
-		rate_map, inv_map = _snc_se_detail_maps("MAT-STE-EMPTY")
+		rate_map, inv_map, lane_map = _snc_se_detail_maps("MAT-STE-EMPTY")
 		self.assertEqual(rate_map, {})
 		self.assertEqual(inv_map, {})
+		self.assertEqual(lane_map, {})
 
 
 class TestResolveTargetItemCode(IntegrationTestCase):
