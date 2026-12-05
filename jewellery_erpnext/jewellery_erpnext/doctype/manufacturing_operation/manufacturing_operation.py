@@ -1787,32 +1787,38 @@ def get_material_wt(doc):
 	return {}
 
 
+CUSTOMER_GOODS_LANE = "Customer Goods"
+REGULAR_STOCK_LANE = "Regular Stock"
+
+
 def _snc_se_detail_maps(se_name):
-	"""Per-item rate and inventory-type maps from a Manufacture Stock Entry.
+	"""Per-item rate, inventory type and per-lane consumption from a Manufacture Stock Entry.
 
-	Reads the consumed Stock Entry Detail rows of ``se_name`` grouped by item_code:
+	Reads the consumed Stock Entry Detail rows of ``se_name`` grouped by item_code AND lane
+	(Customer Goods vs everything else):
 
-	- ``rate_map``: qty-weighted Batch Rate — the maintained ``custom_metal_rate``
-	  (fetched onto the SE detail from the batch), falling back to ``basic_rate``
-	  when unset. Covers metal/findings (Batch Rate) and diamond/gemstone (basic_rate).
-	- ``inv_map``: inventory type. The aggregated SNC ``fg_details`` rows do NOT carry
-	  inventory_type, so the FG BOM's ``is_customer_item`` was always 0. Re-derive it
-	  here from the SE — the same batch-master-corrected value the user sees as
-	  "Customer Goods" on the Manufacture entry. The query groups by item_code, so an
-	  item split across Regular + Customer-Goods batches is collapsed: it is marked
-	  "Customer Goods" if ANY consumed batch is Customer Goods.
+	- ``rate_map``: qty-weighted Batch Rate across both lanes -- the maintained
+	  ``custom_metal_rate`` (fetched onto the SE detail from the batch), falling back to
+	  ``basic_rate`` when unset. Covers metal/findings (Batch Rate) and diamond/gemstone (basic_rate).
+	- ``inv_map``: "Customer Goods" if ANY consumed batch of the item is Customer Goods, else
+	  "Regular Stock". The aggregated SNC ``fg_details`` rows do not carry inventory_type.
+	- ``lane_map``: ``{item_code: {lane: _dict(qty, pcs, rate)}}``. An item consumed from both
+	  lanes must not be booked wholly as either: MAT-STE-98740 consumed 0.120 g of GJCU0009's gold
+	  and 7.862 g of company gold, and one 7.982 g "customer" row priced the whole piece's gold at
+	  0 on the Sales Order. ``_snc_fg_data_rows`` splits the FG BOM row on these figures.
 	"""
-	se_rates = frappe.db.sql(
+	se_rows = frappe.db.sql(
 		"""
 		SELECT item_code,
-			SUM(COALESCE(NULLIF(custom_metal_rate, 0), basic_rate) * qty)
-				/ NULLIF(SUM(qty), 0) AS rate,
-			MAX(inventory_type = 'Customer Goods') AS is_customer_goods
+			IFNULL(inventory_type = 'Customer Goods', 0) AS is_customer_goods,
+			SUM(qty) AS qty,
+			SUM(COALESCE(CAST(NULLIF(pcs, '') AS UNSIGNED), 0)) AS pcs,
+			SUM(COALESCE(NULLIF(custom_metal_rate, 0), basic_rate) * qty) AS amount
 		FROM `tabStock Entry Detail`
 		WHERE parent = %s
 			AND IFNULL(s_warehouse, '') != ''
 			AND is_finished_item = 0
-		GROUP BY item_code
+		GROUP BY item_code, is_customer_goods
 		""",
 		(se_name,),
 		as_dict=True,
@@ -1820,12 +1826,107 @@ def _snc_se_detail_maps(se_name):
 	# Consumed rows only (F27). A produced row -- the finished piece, or scrap booked back as
 	# the same metal item -- would otherwise be averaged into that item's consumed rate and
 	# could mark it Customer Goods on the strength of an output.
-	rate_map = {r.item_code: r.rate for r in se_rates}
-	inv_map = {
-		r.item_code: ("Customer Goods" if r.is_customer_goods else "Regular Stock")
-		for r in se_rates
+	lane_map, totals = {}, {}
+	for r in se_rows:
+		lane = CUSTOMER_GOODS_LANE if cint(r.is_customer_goods) else REGULAR_STOCK_LANE
+		qty, amount = flt(r.qty), flt(r.amount)
+		lane_map.setdefault(r.item_code, {})[lane] = frappe._dict(
+			qty=qty, pcs=cint(r.pcs), rate=(amount / qty) if qty else None
+		)
+		total = totals.setdefault(r.item_code, [0.0, 0.0])
+		total[0] += qty
+		total[1] += amount
+
+	rate_map = {
+		item_code: (amount / qty) if qty else None
+		for item_code, (qty, amount) in totals.items()
 	}
-	return rate_map, inv_map
+	inv_map = {
+		item_code: (
+			CUSTOMER_GOODS_LANE if CUSTOMER_GOODS_LANE in lanes else REGULAR_STOCK_LANE
+		)
+		for item_code, lanes in lane_map.items()
+	}
+	return rate_map, inv_map, lane_map
+
+
+def _snc_fg_data_rows(fg_row, lanes, rate_map, precision=3):
+	"""FG BOM data rows for one Serial Number Creator ``fg_details`` row.
+
+	One row, as before, unless the Manufacture entry consumed the item from BOTH lanes. Then the
+	row is split in the proportion the entry consumed -- customer share = customer qty / total
+	qty -- into a Regular Stock row and a Customer Goods row, each with its own lane's rate, so
+	only the customer's portion becomes ``is_customer_item`` downstream. Proportional, not
+	"customer qty capped at the row": with MWO qty above 1 there is one fg_details row per
+	manufacturing id, and each must carry only its share.
+
+	Pieces follow the entry's per-lane pieces where it has any (stones); otherwise (metal and
+	findings, whose pcs are not summed) they stay on the Regular Stock row. ``fg_details`` itself
+	is left as it is: its other readers expect one row per item.
+	"""
+	lanes = lanes or {}
+	item_code = fg_row.row_material
+	own_rate = getattr(fg_row, "rate", None)
+	base = {
+		"item_code": item_code,
+		"qty": fg_row.qty,
+		"pcs": fg_row.pcs,
+		"uom": fg_row.uom,
+		"rate": own_rate or rate_map.get(item_code, 0),
+		"custom_sub_setting_type": getattr(fg_row, "sub_setting_type", None),
+		"inventory_type": (
+			(
+				CUSTOMER_GOODS_LANE
+				if CUSTOMER_GOODS_LANE in lanes
+				else REGULAR_STOCK_LANE
+			)
+			if lanes
+			else None
+		),
+	}
+
+	customer = lanes.get(CUSTOMER_GOODS_LANE)
+	regular = lanes.get(REGULAR_STOCK_LANE)
+	customer_se_qty = flt(customer.qty) if customer else 0.0
+	regular_se_qty = flt(regular.qty) if regular else 0.0
+	if customer_se_qty <= 0 or regular_se_qty <= 0:
+		return [base]
+
+	qty = flt(fg_row.qty)
+	customer_qty = flt(
+		qty * customer_se_qty / (customer_se_qty + regular_se_qty), precision
+	)
+	regular_qty = flt(qty - customer_qty, precision)
+
+	def _lane_row(lane, lane_qty, lane_pcs, lane_data):
+		# A lane's own rate, even 0 -- customer gold carries none, and the company's blended
+		# rate must not cost it. Only a lane with no rate at all falls back to the blend.
+		lane_rate = lane_data.get("rate")
+		return dict(
+			base,
+			qty=lane_qty,
+			pcs=lane_pcs,
+			rate=own_rate
+			or (lane_rate if lane_rate is not None else rate_map.get(item_code, 0)),
+			inventory_type=lane,
+		)
+
+	if customer_qty <= 0:
+		return [_lane_row(REGULAR_STOCK_LANE, qty, fg_row.pcs, regular)]
+	if regular_qty <= 0:
+		return [_lane_row(CUSTOMER_GOODS_LANE, qty, fg_row.pcs, customer)]
+
+	pcs = cint(fg_row.pcs)
+	se_pcs = cint(customer.pcs) + cint(regular.pcs)
+	customer_pcs = 0
+	if cint(customer.pcs) > 0 and se_pcs > 0:
+		customer_pcs = min(pcs, max(0, int(pcs * cint(customer.pcs) / se_pcs + 0.5)))
+
+	# Regular Stock first: readers such as the BOM specification take metal_detail[0].
+	return [
+		_lane_row(REGULAR_STOCK_LANE, regular_qty, pcs - customer_pcs, regular),
+		_lane_row(CUSTOMER_GOODS_LANE, customer_qty, customer_pcs, customer),
+	]
 
 
 def _stone_se_rate(consumed_rate, item_valuation_rate):
@@ -1899,22 +2000,17 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	if getattr(self, "doctype", None) == "Serial Number Creator" and self.get(
 		"fg_details"
 	):
-		# se_rate_map: per-item Batch Rate, qty-weighted across the consumed batches.
-		# se_inv_map: per-item inventory type re-derived from the Manufacture SE (see
-		# _snc_se_detail_maps) — the fg_details rows don't carry it.
-		se_rate_map, se_inv_map = _snc_se_detail_maps(se_name)
+		# The fg_details rows don't carry inventory type or rate; both come from the Manufacture
+		# SE (see _snc_se_detail_maps). An item consumed from both Customer Goods and Regular
+		# Stock becomes two rows, so only the customer's share is is_customer_item.
+		se_rate_map, _se_inv_map, se_lane_map = _snc_se_detail_maps(se_name)
 
 		data = [
-			{
-				"item_code": d.row_material,
-				"qty": d.qty,
-				"pcs": d.pcs,
-				"uom": d.uom,
-				"rate": getattr(d, "rate", None) or se_rate_map.get(d.row_material, 0),
-				"custom_sub_setting_type": getattr(d, "sub_setting_type", None),
-				"inventory_type": se_inv_map.get(d.row_material),
-			}
+			row
 			for d in self.fg_details
+			for row in _snc_fg_data_rows(
+				d, se_lane_map.get(d.row_material), se_rate_map
+			)
 		]
 	else:
 		data = get_stock_entry_data(self)
