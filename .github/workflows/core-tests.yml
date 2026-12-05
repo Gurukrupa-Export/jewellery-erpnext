@@ -62,6 +62,8 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_keep_last_7_days_of_error_log
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_restore_missing_perf_indexes
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_employee_ir_loss_baseline
+          # The EIR gain injection's order gate (PR #1861): a company order never draws a customer's goods.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_injection_order_ownership
           # Added 2026-09-29 (EMP-IR-Labh-2026-14111): the receive's Process Loss child batch,
           # and the customer-loss timeline note after a successful submit (no dialog on save or submit).
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_employee_ir_customer_loss_child_batch
