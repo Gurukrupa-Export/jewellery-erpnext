@@ -1047,6 +1047,49 @@ class TestSncFindingSettlement(IntegrationTestCase):
 			places=6,
 		)
 
+	def test_conversion_from_two_stores_mirrors_back_into_each_store(self):
+		# The customer's 24KT for 1.0 g of 22KT sits as 0.6 g in Store A + 0.318 g in Store B.
+		# The owner leg consumes each part where it is; the mirror leg (regular 22KT -> 24KT)
+		# puts the 24KT back into each store in the qty taken there.
+		received = [_receive_row(M_ITEM, 1.0, "Central WO", None, "B-REG-M")]
+		source = {
+			"batch_no": "C24-A",
+			"item_code": "M-G-24KT-99.9-Y",
+			"warehouse": "Store A",
+			"qty": 0.918,
+			"sources": [
+				{"batch_no": "C24-A", "warehouse": "Store A", "qty": 0.6},
+				{"batch_no": "C24-B", "warehouse": "Store B", "qty": 0.318},
+			],
+		}
+		_, patches = self._run(self._mwo(), received, 1, find_owner_rm_warehouse=source)
+		receive_items = patches["trigger_make_receive"].call_args.kwargs[
+			"receive_items"
+		]
+		self.assertEqual([r["t_warehouse"] for r in receive_items], ["Store A"])
+		owner_leg, mirror_leg = patches["create_repack_metal_conversion"].call_args_list
+		self.assertIsNone(owner_leg.kwargs.get("target_parts"))
+		self.assertEqual(mirror_leg.kwargs["source_batch"]["warehouse"], "Store A")
+		self.assertEqual(
+			mirror_leg.kwargs["target_parts"], [("Store A", 0.6), ("Store B", 0.318)]
+		)
+
+	def test_conversion_from_one_store_keeps_a_single_mirror_output(self):
+		received = [_receive_row(M_ITEM, 1.0, "Central WO", None, "B-REG-M")]
+		source = {
+			"batch_no": "C24-A",
+			"item_code": "M-G-24KT-99.9-Y",
+			"warehouse": "Store A",
+			"qty": 0.918,
+			"sources": [
+				{"batch_no": "C24-A", "qty": 0.6},
+				{"batch_no": "C24-B", "qty": 0.318},
+			],
+		}
+		_, patches = self._run(self._mwo(), received, 1, find_owner_rm_warehouse=source)
+		mirror_leg = patches["create_repack_metal_conversion"].call_args_list[1]
+		self.assertIsNone(mirror_leg.kwargs["target_parts"])
+
 	def test_metal_and_finding_rows_settle_in_one_receive_and_one_transfer(self):
 		received = [
 			_receive_row(M_ITEM, 2.0, "Waxing WO", None, "B-REG-M"),
@@ -1445,18 +1488,14 @@ class TestSncHardening(IntegrationTestCase):
 		self.assertNotIn("one warehouse only", message)
 		self.assertNotIn("Stock Reservation Entry", message)
 
-	def test_no_owner_stock_message_says_a_conversion_needs_one_warehouse(self):
-		# 5.0 g of 24KT in each of two stores is worth 10.888 g of 22KT in all, 5.444 g in
-		# each: a conversion draws from one warehouse, so it cannot settle 10.048 g.
+	def test_no_owner_stock_message_counts_other_purity_spread_over_stores(self):
+		# 5.0 g of 24KT in each of two stores is worth 10.888 g of 22KT: a conversion draws
+		# from every warehouse, so enough is on hand and only a reservation can have blocked it.
 		message = self._metal_message(
 			{}, [("M-G-24KT-99.9-Y", 99.9, {"Store A": 5.0, "Store B": 5.0})]
 		)
-		self.assertIn(
-			"A conversion draws from one warehouse only: bring "
-			"<strong>M-G-24KT-99.9-Y</strong> together",
-			message,
-		)
-		self.assertNotIn("Stock Reservation Entry", message)
+		self.assertNotIn("one warehouse only", message)
+		self.assertIn("held by a Stock Reservation Entry", message)
 
 	def test_no_owner_stock_message_flags_reserved_stock(self):
 		# Enough 22KT is on hand (the same item is drawn from any number of warehouses), so
@@ -2098,7 +2137,9 @@ class TestSncLenderSwap(IntegrationTestCase):
 			"_get_snc_source_warehouses": lambda *a, **k: ["Central RM"],
 			"_deferred_receive_warehouse": lambda *a, **k: "Central RM",
 			"find_owner_rm_warehouse": lambda *a, **k: None,
-			"_claim_from_lenders": lambda *a, **k: lender_takes,
+			"_claim_from_lenders": lambda *a, **k: (lender_takes, [])
+			if lender_takes
+			else None,
 			"find_owner_batch": record("find_owner_batch", lambda *a, **k: next(finds)),
 			"trigger_make_receive": record("receive", {"docname": "MR-A"}),
 			"_swap_with_lender": record(
@@ -2286,27 +2327,53 @@ class TestSncLenderSwap(IntegrationTestCase):
 	# ---- _claim_from_lenders -----------------------------------------------------------
 
 	def _claim(
-		self, store, lenders, row_qty=10.0, owner="GJCU0009", lender_claims=None
+		self,
+		store,
+		lenders,
+		row_qty=10.0,
+		owner="GJCU0009",
+		lender_claims=None,
+		allocated=None,
+		reserved=0.0,
 	):
+		"""``_claim_from_lenders`` over one store batch C-STORE in Central RM holding ``store``
+		g (``reserved`` of it under a Stock Reservation Entry). Returns
+		``(result, lender_claims, allocated)``."""
+		key = ("C-STORE", "Central RM")
 		self.enter(patch.object(snc, "_owner_batch_names", return_value=["C-STORE"]))
 		self.enter(
 			patch.object(
 				snc,
 				"_consumable_batch_qty_map",
-				return_value={("C-STORE", "Central RM"): store} if store else {},
+				return_value={key: store} if store else {},
+			)
+		)
+		self.enter(
+			patch.object(
+				snc,
+				"get_batch_qty",
+				side_effect=lambda batch_no, warehouse, item_code: (store or 0)
+				- reserved,
 			)
 		)
 		self.enter(patch.object(snc, "_owner_lenders", return_value=lenders))
 		claims = {} if lender_claims is None else lender_claims
-		takes = snc._claim_from_lenders(
+		allocated = {} if allocated is None else allocated
+		result = snc._claim_from_lenders(
 			_Doc(name=OUTWORK),
 			owner,
 			_receive_row(M_ITEM, row_qty, "Central WO", None, "REG-1"),
 			["Central RM"],
-			{},
+			allocated,
 			claims,
 		)
-		return takes, claims
+		return result, claims, allocated
+
+	def _fresh_stack(self):
+		self.stack.close()
+		self.stack = ExitStack()
+		self.addCleanup(self.stack.close)
+		self.enter = self.stack.enter_context
 
 	def test_claim_counts_the_store_first_then_oldest_lender(self):
 		b = _Doc(name="MWO-B")
@@ -2315,39 +2382,102 @@ class TestSncLenderSwap(IntegrationTestCase):
 			{"mwo": b, "rows": [_lent_row(5.0, "C-1", "SBE-1")]},
 			{"mwo": d, "rows": [_lent_row(4.0, "C-2", "SBE-2")]},
 		]
-		takes, claims = self._claim(3.0, lenders)
+		(takes, holds), claims, allocated = self._claim(3.0, lenders)
 		self.assertEqual(
 			[(t[0].name, t[2]) for t in takes], [("MWO-B", 5.0), ("MWO-D", 2.0)]
 		)
 		self.assertEqual(
 			claims, {("MWO-B", "SBE-1", "C-1"): 5.0, ("MWO-D", "SBE-2", "C-2"): 2.0}
 		)
+		# The 3 g store share is held for this row.
+		self.assertEqual(holds, [(("C-STORE", "Central RM"), 3.0)])
+		self.assertEqual(allocated, {("C-STORE", "Central RM"): 3.0})
+
+	def test_claim_holds_the_store_share_so_a_later_row_cannot_take_it(self):
+		# Review witness: store 2 g; row A 5 g = 2 g store + 3 g lent; row B 1 g must NOT
+		# count A's 2 g -- it is covered by the lender's remaining 1 g instead.
+		lenders = [{"mwo": _Doc(name="MWO-B"), "rows": [_lent_row(4.0)]}]
+		claims, allocated = {}, {}
+		(takes_a, holds_a), _, _ = self._claim(
+			2.0, lenders, row_qty=5.0, lender_claims=claims, allocated=allocated
+		)
+		self.assertEqual([t[2] for t in takes_a], [3.0])
+		self.assertEqual(holds_a, [(("C-STORE", "Central RM"), 2.0)])
+		self._fresh_stack()
+		(takes_b, holds_b), _, _ = self._claim(
+			2.0, lenders, row_qty=1.0, lender_claims=claims, allocated=allocated
+		)
+		self.assertEqual([t[2] for t in takes_b], [1.0])
+		self.assertEqual(holds_b, [])
+		self.assertEqual(claims, {("MWO-B", "SBE-1", "C-BATCH"): 4.0})
+
+	def test_claim_counts_reserved_store_stock_as_taken(self):
+		# 3 g on hand, 2 g of it reserved: only 1 g is the store share, 9 g must be lent.
+		lenders = [{"mwo": _Doc(name="MWO-B"), "rows": [_lent_row(10.0)]}]
+		(takes, holds), _, _ = self._claim(3.0, lenders, reserved=2.0)
+		self.assertEqual([t[2] for t in takes], [9.0])
+		self.assertEqual(holds, [(("C-STORE", "Central RM"), 1.0)])
 
 	def test_claim_returns_none_and_claims_nothing_when_short(self):
 		lenders = [{"mwo": _Doc(name="MWO-B"), "rows": [_lent_row(5.0)]}]
-		takes, claims = self._claim(3.0, lenders)
-		self.assertIsNone(takes)
+		result, claims, allocated = self._claim(3.0, lenders)
+		self.assertIsNone(result)
 		self.assertEqual(claims, {})
+		self.assertEqual(allocated, {})  # nothing held either
 
 	def test_claim_skips_what_an_earlier_row_took(self):
 		lenders = [{"mwo": _Doc(name="MWO-B"), "rows": [_lent_row(10.0)]}]
-		takes, _ = self._claim(
+		result, _, _ = self._claim(
 			None,
 			lenders,
 			row_qty=4.0,
 			lender_claims={("MWO-B", "SBE-1", "C-BATCH"): 8.0},
 		)
-		self.assertIsNone(takes)  # only 2 g of the 10 g is left
+		self.assertIsNone(result)  # only 2 g of the 10 g is left
 
 	def test_claim_never_for_regular_gold_or_when_the_store_holds_enough(self):
 		lenders = [{"mwo": _Doc(name="MWO-B"), "rows": [_lent_row(10.0)]}]
 		self.assertIsNone(self._claim(None, lenders, owner=None)[0])
-		self.stack.close()
-		self.stack = ExitStack()
-		self.addCleanup(self.stack.close)
-		self.enter = self.stack.enter_context
-		# 12 g on hand, yet the finders refused it (reserved): a lender is not the answer.
+		self._fresh_stack()
+		# 12 g free in the store, yet the finders refused it: a lender is not the answer.
 		self.assertIsNone(self._claim(12.0, lenders)[0])
+
+	# ---- _settle_deferred_rows -----------------------------------------------------------
+
+	def test_settle_releases_each_rows_store_share_just_before_its_own_lookup(self):
+		key = ("C-STORE", "Central RM")
+		allocated = {key: 3.0}  # row A holds 2 g, row B holds 1 g
+		row_a = _receive_row(M_ITEM, 5.0, "Central WO", None, "REG-A")
+		row_b = _receive_row(M_ITEM, 1.0, "Central WO", None, "REG-B")
+		take = (self._lender(), _lent_row(3.0), 3.0, (LENDER, "SBE-1", "C-BATCH"))
+		deferred = [(row_a, [take], [(key, 2.0)]), (row_b, [], [(key, 1.0)])]
+		seen = []
+
+		def find(owner, item_code, qty, **kwargs):
+			seen.append((qty, dict(kwargs["allocated"])))
+			return {"batch_no": "C-STORE", "warehouse": "Central RM"}
+
+		self.enter(
+			patch.object(snc, "_swap_with_lender", return_value={"lender": LENDER})
+		)
+		self.enter(patch.object(snc, "find_owner_batch", side_effect=find))
+		plan = []
+		swaps = snc._settle_deferred_rows(
+			_Doc(name=OUTWORK, company="GEPL"),
+			"GJCU0009",
+			deferred,
+			"Central RM",
+			["Central RM"],
+			allocated,
+			plan,
+		)
+		# Row A looks with only row B's share still held; row B with nothing held.
+		self.assertEqual(seen, [(5.0, {key: 1.0}), (1.0, {key: 0.0})])
+		self.assertEqual(
+			[(r["batch_no"], convert) for r, _s, convert in plan],
+			[("REG-A", False), ("REG-B", False)],
+		)
+		self.assertEqual(swaps, [{"lender": LENDER}])
 
 	# ---- _owner_lenders ----------------------------------------------------------------
 
@@ -2366,6 +2496,10 @@ class TestSncLenderSwap(IntegrationTestCase):
 			"MWO-OWN": _Doc(
 				name="MWO-OWN", customer="GJCU0009", manufacturing_operation="MOP-O"
 			),
+			# Ran on the customer's gold too, but its operation is Finished: no Make Receive.
+			"MWO-DONE": _Doc(
+				name="MWO-DONE", customer="GJCU0123", manufacturing_operation="MOP-DONE"
+			),
 		}
 		rows = {
 			"MWO-B": [
@@ -2378,6 +2512,7 @@ class TestSncLenderSwap(IntegrationTestCase):
 			],
 			# The customer's own order uses its gold: in use, not borrowed.
 			"MWO-OWN": [_lent_row(47.0, "C-2", "SBE-7")],
+			"MWO-DONE": [_lent_row(5.0, "C-1", "SBE-8")],
 		}
 		real_get_all = frappe.get_all
 		seen = {}
@@ -2385,7 +2520,7 @@ class TestSncLenderSwap(IntegrationTestCase):
 		def get_all(doctype, *args, **kwargs):
 			if doctype == "Manufacturing Work Order":
 				seen["filters"] = kwargs["filters"]
-				return ["MWO-B", "MWO-OWN"]
+				return ["MWO-B", "MWO-OWN", "MWO-DONE"]
 			return real_get_all(doctype, *args, **kwargs)
 
 		self.enter(
@@ -2405,6 +2540,14 @@ class TestSncLenderSwap(IntegrationTestCase):
 			)
 		)
 		self.enter(patch.object(snc, "_hybrid_finding_context", return_value=None))
+		real_get_value = frappe.db.get_value
+
+		def get_value(*args, **kwargs):
+			if args and args[0] == "Manufacturing Operation":
+				return "Finished" if args[1] == "MOP-DONE" else "In Progress"
+			return real_get_value(*args, **kwargs)
+
+		self.enter(patch.object(snc.frappe.db, "get_value", side_effect=get_value))
 
 		lenders = snc._owner_lenders(_Doc(name=OUTWORK), "GJCU0009", M_ITEM)
 		self.assertEqual(
