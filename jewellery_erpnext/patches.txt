@@ -138,3 +138,5 @@ jewellery_erpnext.patches.metal_conversion_system_manager_cancel
 jewellery_erpnext.patches.enable_serial_and_batch_no_for_item
 jewellery_erpnext.patches.backfill_customer_gold_gl_narration #2026-11-17 Customer Gold GL narration for receipts, returns and settlement JEs
 jewellery_erpnext.patches.set_customer_gold_rate_precision_3 #2026-11-25 Customer Gold rate fields at 3 decimals
+jewellery_erpnext.patches.add_ref_customer_fields
+jewellery_erpnext.patches.restore_missing_perf_indexes
