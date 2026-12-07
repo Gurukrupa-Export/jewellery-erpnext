@@ -59,7 +59,13 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bom
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_clear_kggk_source
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bom_do_not_explode
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_restore_missing_perf_indexes
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_employee_ir_loss_baseline
+          # The three Employee IR loss gates. The blanket per-material gate had no CI
+          # entry at all until now, so the gate the customer-finding gate mirrors was
+          # unguarded.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_loss_gate
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_customer_finding_loss_gate
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_warehouse_stock_entry
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_ownership_priority
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_bom_field_configuration

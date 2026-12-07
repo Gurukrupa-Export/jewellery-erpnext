@@ -294,6 +294,7 @@ def create_snc(self):
 			eir_issue.department = "Waxing - T"
 			eir_issue.operation = "Wax Pull Out"
 			eir_issue.employee = "HR-EMP-00002"
+			eir_issue.manufacturer = "Shubh"
 			eir_issue.scan_mwo = mo_wax.manufacturing_work_order
 			scan_mwo_eir(eir_issue)
 			eir_issue.save()
@@ -305,6 +306,7 @@ def create_snc(self):
 			eir_receive.type = "Receive"
 			eir_receive.operation = "Wax Pull out"
 			eir_receive.employee = "HR-EMP-00002"
+			eir_receive.manufacturer = "Shubh"
 			eir_receive.scan_mwo = mo_wax.manufacturing_work_order
 			scan_mwo_eir(eir_receive)
 			eir_receive.save()
@@ -2160,7 +2162,9 @@ class TestMixedProvenanceAndRemainingStones(IntegrationTestCase):
 	def test_a_partly_consumed_batch_split_over_warehouses_is_refused(self):
 		rows = [
 			self._row([{"sre": "s1", "sed": "sedA", "qty": 0.5}], warehouse=_WAXING),
-			self._row([{"sre": "s2", "sed": "sedA", "qty": 0.5}], warehouse=_MODEL_MAKING),
+			self._row(
+				[{"sre": "s2", "sed": "sedA", "qty": 0.5}], warehouse=_MODEL_MAKING
+			),
 		]
 		with self.assertRaises(frappe.ValidationError):
 			self._attrs(rows, linked=[self._sed("sedA", 4, 2.0)])

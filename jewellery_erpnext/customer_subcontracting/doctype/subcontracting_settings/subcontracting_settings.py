@@ -33,6 +33,13 @@ RECEIPT_PURPOSE = "Material Receipt"
 class SubcontractingSettings(Document):
 	def validate(self):
 		validate_customer_gold_settings(self)
+		# Not gated on the Customer Gold flow: the Hybrid rule applies with the flow off too.
+		# Imported here because hybrid_findings imports this module.
+		from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
+			validate_hybrid_finding_categories,
+		)
+
+		validate_hybrid_finding_categories(self)
 
 
 def validate_customer_gold_settings(doc):
@@ -244,6 +251,24 @@ def _validate_account(account, company, idx, label, expected_root_type=None):
 				frappe.bold(expected_root_type),
 			)
 		)
+
+
+def has_settings_capability(fieldname):
+	"""True when ``Subcontracting Settings`` exists AND actually carries ``fieldname``.
+
+	Asked before reading the field rather than caught after: frappe raises a missing Single
+	field as a plain ``ValidationError`` (its ``InvalidColumnName`` class is passed to
+	``str.format`` and dropped), so an ``except InvalidColumnName`` can never catch it.
+	``Meta.has_field`` sees Custom Fields too, and ``get_meta`` is cache-first.
+	"""
+	if not frappe.db.exists("DocType", SETTINGS_DOCTYPE):
+		return False
+
+	try:
+		return bool(frappe.get_meta(SETTINGS_DOCTYPE).has_field(fieldname))
+	except frappe.DoesNotExistError:
+		# Only for the race where the DocType row vanishes between the two calls.
+		return False
 
 
 def is_customer_gold_enabled():
