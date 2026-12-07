@@ -4024,8 +4024,6 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				self.assertEqual(final.call_count, expected)
 
 	def test_submit_ends_with_the_terminal_draft_check(self):
-		"""kggk_uat: a Receive also posts its customer-loss note (an Info comment + an
-		after-commit realtime message, both discarded by a rollback) before the check."""
 		for kind, subcontracting, expected in (
 			("Issue", "No", ["qc warning", "issue", "final draft check"]),
 			(
@@ -4033,11 +4031,7 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				"Yes",
 				["qc warning", "issue", "subcontracting order", "final draft check"],
 			),
-			(
-				"Receive",
-				"No",
-				["receive", "customer loss note", "final draft check"],
-			),
+			("Receive", "No", ["receive", "final draft check"]),
 		):
 			with self.subTest(kind=kind, subcontracting=subcontracting):
 				calls = []
@@ -4046,7 +4040,6 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				doc.on_submit_issue_new = _rec(calls, "issue")
 				doc.create_subcontracting_order = _rec(calls, "subcontracting order")
 				doc.on_submit_receive = _rec(calls, "receive")
-				doc._announce_customer_loss_posted = _rec(calls, "customer loss note")
 				with (
 					patch(f"{_EIR_MODULE}.validate_loss_gates_left_nothing_to_book"),
 					patch(f"{_EIR_MODULE}.validate_loss_tables_required"),
@@ -5776,8 +5769,8 @@ class TestEmployeeIRWorkOrderOperationLink(IntegrationTestCase):
 		)
 
 	def test_receive_cancel_points_the_owner_back_at_the_received_operation(self):
-		"""kggk_uat keeps the successor as Revert history instead of deleting it; the pointer goes
-		back to the received operation, on that operation's owner. ``cancel_loss_stock_entries`` is
+		"""gurukrupa-uat deletes the successor; the pointer goes back to the received operation, on
+		that operation's owner. ``cancel_loss_stock_entries`` is
 		stubbed: this receive booked no loss, and its SRE restore reads a column a site may lack (see
 		the Employee Receive cancels in tests/test_current_operation_guard.py)."""
 		doc = _receive(self.chain, self.chain.mwo)
@@ -5800,14 +5793,7 @@ class TestEmployeeIRWorkOrderOperationLink(IntegrationTestCase):
 		self.assertEqual(
 			pointer_write.call_args.kwargs.get("expected_mwo"), self.chain.mwo
 		)
-		self.assertEqual(
-			frappe.db.get_value(
-				"Manufacturing Operation",
-				successor,
-				["department_ir_status", "status"],
-			),
-			("Revert", "Not Started"),
-		)
+		self.assertFalse(frappe.db.exists("Manufacturing Operation", successor))
 
 	def test_warn_mode_receive_still_points_the_owner_not_the_rows_work_order(self):
 		"""The production defect end to end: a Receive whose row carries a sibling's work order. The

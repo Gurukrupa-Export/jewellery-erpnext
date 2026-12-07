@@ -134,6 +134,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.mop_eod_sync impor
 	_get_t_warehouse_from_logs,
 	_resolve_department_warehouse,
 )
+from jewellery_erpnext.jewellery_erpnext.lock_order import update_by_primary_key
 from jewellery_erpnext.utils import (
 	get_item_from_attribute_full,  # noqa: F401 – patched by tests
 )
@@ -802,7 +803,10 @@ class EmployeeIR(Document):
 					doc=self,
 				)
 				if next_op_name:
-					frappe.db.set_value(
+					# Cancelled Department IR rows still naming the operation about to be deleted
+					# (delete_doc's link check counts them). By primary key: the filter has no
+					# index, and a filtered UPDATE would lock the whole table (lock_order RULE E).
+					update_by_primary_key(
 						"Department IR Operation",
 						{
 							"docstatus": 2,

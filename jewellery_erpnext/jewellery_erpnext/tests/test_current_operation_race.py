@@ -2826,12 +2826,11 @@ class TestFormerDefects(_RaceCase):
 		self.summary(new_transfer="accepted", lock_wait=evidence)
 
 	def test_a_transfer_cancel_in_flight_leaves_no_phantom_later_operation(self):
-		"""BEFORE: a Department Issue cancel retires the operation the Issue minted (kggk_uat:
-		marks it Revert, status Not Started) and moves the work order back to the source. An
-		Employee Issue of the source that waited for that cancel still saw that operation live (In
-		Transit) in its snapshot -- a "later operation" -- and was refused AmbiguousOperationError
-		("ask a System Manager to run the audit"). NOW: the successor is confirmed by a current
-		read -- Revert history, never a later operation -- and the Issue is accepted.
+		"""BEFORE: a Department Issue cancel deletes the operation the Issue minted and moves the
+		work order back to the source. An Employee Issue of the source that waited for that cancel
+		still saw the deleted operation in its snapshot -- a "later operation" -- and was refused
+		AmbiguousOperationError ("ask a System Manager to run the audit"). NOW: the successor is
+		confirmed by a current read -- gone -- and the Issue is accepted.
 
 		(A new Department Issue of the source would still be refused here by the legacy
 		``department_ir_utils.validate_duplicate``, a plain-read UX check that sees the cancelled
@@ -2881,19 +2880,14 @@ class TestFormerDefects(_RaceCase):
 		)
 		race.set("C_release")
 		reports = race.finish()
-		# kggk_uat keeps the minted operation (no frappe.delete_doc, so no dynamic-link job).
-		self.assert_code_under_test(reports)
+		self.assert_code_under_test(
+			reports,
+			expected_enqueues={"C": ["frappe.model.delete_doc.delete_dynamic_links"]},
+		)
 		self.fresh()
 
 		self.assert_ok(self.attempt(reports, "C"))
-		self.assertEqual(
-			frappe.db.get_value(
-				"Manufacturing Operation",
-				minted,
-				["department_ir_status", "status"],
-			),
-			("Revert", "Not Started"),
-		)
+		self.assertFalse(frappe.db.exists("Manufacturing Operation", minted))
 		self.assertEqual(fx.pointer(mwo), source)
 		self.assert_ok(self.attempt(reports, "T"))
 		self.assertEqual(self.issue_drafts(mwo), [self.doc_name("EIR-T")])

@@ -33,6 +33,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	create_mop_log_for_department_ir,
 	get_last_mop_index,
 )
+from jewellery_erpnext.jewellery_erpnext.lock_order import update_by_primary_key
 from jewellery_erpnext.utils import is_mwo_refined, set_values_in_bulk
 
 
@@ -524,24 +525,19 @@ class DepartmentIR(Document):
 					doc=self,
 				)
 				if new_operation.name:
-					frappe.db.set_value(
-						"Department IR Operation",
-						{
-							"docstatus": 2,
-							"manufacturing_operation": new_operation.name,
-						},
-						"manufacturing_operation",
-						None,
-					)
-					frappe.db.set_value(
-						"Stock Entry Detail",
-						{
-							"docstatus": 2,
-							"manufacturing_operation": new_operation.name,
-						},
-						"manufacturing_operation",
-						None,
-					)
+					# Cancelled rows still naming the operation about to be deleted (delete_doc's
+					# link check counts them). By primary key: neither filter is indexed, and a
+					# filtered UPDATE would lock the whole table (lock_order RULE E).
+					for doctype in ("Department IR Operation", "Stock Entry Detail"):
+						update_by_primary_key(
+							doctype,
+							{
+								"docstatus": 2,
+								"manufacturing_operation": new_operation.name,
+							},
+							"manufacturing_operation",
+							None,
+						)
 					frappe.delete_doc(
 						"Manufacturing Operation",
 						new_operation.name,

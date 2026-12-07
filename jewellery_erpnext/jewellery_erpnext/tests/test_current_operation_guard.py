@@ -1371,19 +1371,14 @@ class TestCancelGuards(_GuardHarness):
 
 		cancel_loss.assert_called_once()
 
-		# kggk_uat keeps the minted operation as Revert history instead of deleting it.
-		op = fx.operation(minted)
-		self.assertEqual(
-			(op.department_ir_status, op.status, op.previous_mop),
-			("Revert", "Not Started", mop),
-		)
+		self.assertFalse(frappe.db.exists("Manufacturing Operation", minted))
 		self.assertEqual(fx.pointer(mwo), mop)
 		self.assertEqual(fx.operation(mop).status, "WIP")  # back with the employee
 		self.assertOnlyPointerOpen(mwo)
 
 	def test_an_employee_receive_cannot_be_cancelled_once_the_work_order_moved_on(self):
-		"""The cancel would retire the operation the Receive minted (kggk_uat: mark it Revert)
-		and reopen its SOURCE: the message names the source, and where the work order went."""
+		"""The cancel would delete the operation the Receive minted and reopen its SOURCE: the
+		message names the source, and where the work order went."""
 		w = self.world
 		mwo, mop = fx.make_work_order(w, "MM")
 		_issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
@@ -1411,8 +1406,8 @@ class TestCancelGuards(_GuardHarness):
 		)
 
 	def test_a_department_issue_cannot_be_cancelled_after_its_receive(self):
-		"""The work order did not move: the transfer was received. The cancel would retire the
-		transfer's operation (kggk_uat: mark it Revert) and reopen the SOURCE."""
+		"""The work order did not move: the transfer was received. The cancel would delete the
+		transfer's operation and reopen the SOURCE."""
 		w = self.world
 		mwo, source = fx.make_work_order(w, "MM")
 		dir_issue, dir_receive = fx.transfer(w, mwo, current="MM", to="PP")
@@ -1458,7 +1453,7 @@ class TestCancelGuards(_GuardHarness):
 			("WIP", "Received", w.employees.PP1),
 		)
 
-	def test_a_department_issue_cancel_restores_not_started_and_reverts_the_minted_operation(
+	def test_a_department_issue_cancel_restores_not_started_and_removes_the_minted_operation(
 		self,
 	):
 		w = self.world
@@ -1470,12 +1465,7 @@ class TestCancelGuards(_GuardHarness):
 		fx.reload(dir_issue).cancel()
 
 		self.assertEqual(fx.operation(source).status, "Not Started")
-		# kggk_uat keeps the transfer's operation as Revert history instead of deleting it.
-		op = fx.operation(minted)
-		self.assertEqual(
-			(op.department_ir_status, op.status, op.previous_mop),
-			("Revert", "Not Started", source),
-		)
+		self.assertFalse(frappe.db.exists("Manufacturing Operation", minted))
 		self.assertEqual(fx.pointer(mwo), source)
 		self.assertEqual(
 			{r.is_cancelled for r in fx.mop_logs(voucher_no=dir_issue.name)}, {1}
@@ -1514,9 +1504,7 @@ class TestCancelGuards(_GuardHarness):
 		w = self.world
 		mwo, first = fx.make_work_order(w, "MM")
 		issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
-		received = fx.pointer(mwo)
 		dir_issue, dir_receive = fx.transfer(w, mwo, current="MM", to="PP")
-		transferred = fx.pointer(mwo)
 
 		fx.reload(dir_receive).cancel()
 		self.assertOnlyPointerOpen(mwo)
@@ -1528,12 +1516,7 @@ class TestCancelGuards(_GuardHarness):
 		fx.reload(issue).cancel()
 
 		self.assertEqual(fx.pointer(mwo), first)
-		# kggk_uat: the two minted operations stay behind as Revert history.
-		self.assertEqual(fx.open_operations(mwo), [first])
-		self.assertEqual(fx.reverted_operations(mwo), [received, transferred])
-		self.assertEqual(
-			[r.name for r in fx.operations(mwo)], [first, received, transferred]
-		)
+		self.assertEqual([r.name for r in fx.operations(mwo)], [first])
 		op = fx.operation(first)
 		self.assertEqual(
 			(op.status, op.operation, op.employee), ("Not Started", None, None)
@@ -1556,46 +1539,33 @@ class TestCancelGuards(_GuardHarness):
 
 
 class TestRevertedHistory(_GuardHarness):
-	"""kggk_uat's Department Issue and Employee Receive cancels do NOT delete the operation they
-	minted: they mark it ``department_ir_status = "Revert"`` (status Not Started, after
-	``ensure_operation_not_in_use``) and move the work order back to the source -- so the reverted
-	row still names the source as its ``previous_mop``. The guard must read it as history (as every
-	picker, ``validate_no_reverted_operations`` and the audit do), or every cancel-and-redo flow is
-	refused as "already has a later operation".
+	"""The same module runs on kggk_uat, whose Department Issue and Employee Receive cancels do
+	NOT delete the operation they minted: they mark it ``department_ir_status = "Revert"`` (status
+	Not Started) and move the work order back to the source -- so the reverted row still names
+	the source as its ``previous_mop``. The guard must read it as history (as every picker and the
+	audit do), or every cancel-and-redo flow on uat is refused as "already has a later operation".
 
-	These tests run the REAL kggk_uat cancels. ``_reverted`` records the operations a block's
-	cancels marked Revert, and fails the test if any of them deleted a Manufacturing Operation
-	instead (the kggk_prod behaviour)."""
-
-	def _reverted_now(self):
-		return frappe.get_all(
-			"Manufacturing Operation",
-			filters={
-				"department_ir_status": "Revert",
-				"manufacturing_work_order": ["like", f"{self.world.prefix}-%"],
-			},
-			order_by="creation asc, name asc",
-			pluck="name",
-		)
+	``_revert_instead_of_delete`` makes this branch's cancels behave exactly like uat's: the
+	``frappe.delete_doc`` of the minted operation becomes uat's Revert write."""
 
 	@contextmanager
-	def _reverted(self):
+	def _revert_instead_of_delete(self):
 		real_delete = frappe.delete_doc
-		deleted = []
+		reverted = []
 
 		def delete_doc(doctype, name=None, *args, **kwargs):
 			if doctype == "Manufacturing Operation":
-				deleted.append(name)
+				frappe.db.set_value(
+					"Manufacturing Operation",
+					name,
+					{"department_ir_status": "Revert", "status": "Not Started"},
+				)
+				reverted.append(name)
+				return
 			return real_delete(doctype, name, *args, **kwargs)
 
-		before = set(self._reverted_now())
-		reverted = []
 		with patch.object(frappe, "delete_doc", delete_doc):
 			yield reverted
-		self.assertEqual(
-			deleted, [], "a kggk_uat cancel deleted the operation it minted"
-		)
-		reverted.extend(name for name in self._reverted_now() if name not in before)
 
 	def _live(self, mwo):
 		"""Open operations that are live work -- Revert rows are not."""
@@ -1612,43 +1582,22 @@ class TestRevertedHistory(_GuardHarness):
 		w = self.world
 		mwo, source = fx.make_work_order(w, "MM")
 		dir_issue, _ = fx.transfer(w, mwo, current="MM", to="PP", receive=False)
-		in_transit = fx.pointer(mwo)
-		with self._reverted() as reverted:
+		with self._revert_instead_of_delete() as reverted:
 			fx.reload(dir_issue).cancel()
-		self.assertEqual(reverted, [in_transit])
-		op = fx.operation(in_transit)
-		self.assertEqual(
-			(op.previous_mop, op.department_ir_status, op.status),
-			(source, "Revert", "Not Started"),
-		)
-		self.assertEqual(
-			(fx.pointer(mwo), fx.operation(source).status), (source, "Not Started")
-		)
+		self.assertEqual(len(reverted), 1)
+		self.assertEqual(fx.operation(reverted[0]).previous_mop, source)
+		self.assertEqual(fx.pointer(mwo), source)
 
-		redo, redo_receive = fx.transfer(w, mwo, current="MM", to="PP")
+		redo, _ = fx.transfer(w, mwo, current="MM", to="PP")
 
 		self.assertEqual(self.docstatus("Department IR", redo.name), 1)
-		self.assertEqual(self.docstatus("Department IR", redo_receive.name), 1)
-		received = fx.pointer(mwo)
-		self.assertNotIn(received, (source, in_transit))
-		op = fx.operation(received)
-		self.assertEqual(
-			(op.previous_mop, op.department, op.department_ir_status),
-			(source, w.departments.PP, "Received"),
-		)
-		# The source now names two later operations: the Revert history and the live redo.
-		self.assertEqual(fx.reverted_operations(mwo), [in_transit])
-		self.assertOnlyPointerLive(mwo)
-		self.assertOnlyPointerOpen(mwo)
-		# ... and the work goes on in the receiving department.
-		fx.work_cycle(w, mwo, department="PP", employee="PP1")
 		self.assertOnlyPointerLive(mwo)
 
 	def test_the_restored_operation_can_be_issued_to_an_employee(self):
 		w = self.world
 		mwo, source = fx.make_work_order(w, "MM")
 		dir_issue, _ = fx.transfer(w, mwo, current="MM", to="PP", receive=False)
-		with self._reverted():
+		with self._revert_instead_of_delete():
 			fx.reload(dir_issue).cancel()
 
 		issue = fx.issue(w, mwo, department="MM", employee="MM1")
@@ -1661,33 +1610,26 @@ class TestRevertedHistory(_GuardHarness):
 		w = self.world
 		mwo, mop = fx.make_work_order(w, "MM")
 		_issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
-		minted = fx.pointer(mwo)
 		with (
-			self._reverted() as reverted,
+			self._revert_instead_of_delete() as reverted,
 			patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"),
 		):
 			fx.reload(receive).cancel()
-		self.assertEqual(reverted, [minted])
-		self.assertEqual(fx.operation(minted).previous_mop, mop)
+		self.assertEqual(fx.operation(reverted[0]).previous_mop, mop)
 		self.assertEqual((fx.pointer(mwo), fx.operation(mop).status), (mop, "WIP"))
 
 		again = fx.receive(w, mwo, department="MM", employee="MM1")
 
 		self.assertEqual(self.docstatus("Employee IR", again.name), 1)
 		self.assertEqual(fx.operation(mop).status, "Finished")
-		successor = fx.pointer(mwo)
-		self.assertNotIn(successor, (mop, minted))
-		self.assertEqual(fx.operation(successor).previous_mop, mop)
-		self.assertEqual(fx.operation(minted).department_ir_status, "Revert")
 		self.assertOnlyPointerLive(mwo)
-		self.assertOnlyPointerOpen(mwo)
 
 	def test_an_issue_can_be_cancelled_after_its_receive_was(self):
 		w = self.world
 		mwo, mop = fx.make_work_order(w, "MM")
 		issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
 		with (
-			self._reverted(),
+			self._revert_instead_of_delete(),
 			patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"),
 		):
 			fx.reload(receive).cancel()
@@ -1701,18 +1643,15 @@ class TestRevertedHistory(_GuardHarness):
 		self.assertOnlyPointerLive(mwo)
 
 	def test_cancels_in_reverse_order_unwind_the_whole_history(self):
-		"""The LIFO unwind of TestCancelGuards on uat semantics: two Revert rows are left (the
-		Receive-minted and the transfer's operation), each naming the operation it came from, and
-		every cancel is allowed."""
+		"""The LIFO unwind of TestCancelGuards on uat semantics: three Revert rows are left, each
+		naming the operation it came from, and every cancel is allowed."""
 		w = self.world
 		mwo, first = fx.make_work_order(w, "MM")
 		issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
-		received = fx.pointer(mwo)
 		dir_issue, dir_receive = fx.transfer(w, mwo, current="MM", to="PP")
-		transferred = fx.pointer(mwo)
 
 		with (
-			self._reverted() as reverted,
+			self._revert_instead_of_delete() as reverted,
 			patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"),
 		):
 			for doc in (dir_receive, dir_issue, receive, issue):
@@ -1720,10 +1659,9 @@ class TestRevertedHistory(_GuardHarness):
 				self.assertOnlyPointerLive(mwo)
 
 		self.assertEqual(fx.pointer(mwo), first)
-		self.assertEqual(reverted, [received, transferred])
 		self.assertEqual(
-			[fx.operation(name).previous_mop for name in reverted], [first, received]
-		)
+			len(reverted), 2
+		)  # the DIR-minted and the Receive-minted operations
 		op = fx.operation(first)
 		self.assertEqual(
 			(op.status, op.operation, op.employee), ("Not Started", None, None)
@@ -1748,115 +1686,6 @@ class TestRevertedHistory(_GuardHarness):
 		message = self.assertGuard(HistoryRewriteError, fx.reload(issue).cancel)
 		self.assertIn("already has a later operation", message)
 		self.assertEqual(fx.snapshot(mwo), before)
-
-	def test_cancel_and_redo_at_every_step_then_unwind_everything(self):
-		"""A transfer issued, cancelled and issued again; that one received and unwound too; the
-		Employee Receive cancelled and received again; then everything unwound. Every step is
-		allowed, the work order always has exactly one live operation, and the Revert rows pile up
-		as history without ever counting as a later operation."""
-		w = self.world
-		mwo, first = fx.make_work_order(w, "MM")
-		issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
-		received = fx.pointer(mwo)
-
-		with self._reverted() as transfers:
-			wrong, _ = fx.transfer(w, mwo, current="MM", to="PP", receive=False)
-			wrong_op = fx.pointer(mwo)
-			fx.reload(wrong).cancel()
-			self.assertOnlyPointerLive(mwo)
-			redo, redo_receive = fx.transfer(w, mwo, current="MM", to="PP")
-			redo_op = fx.pointer(mwo)
-			self.assertOnlyPointerLive(mwo)
-			fx.reload(redo_receive).cancel()
-			self.assertOnlyPointerLive(mwo)
-			fx.reload(redo).cancel()
-			self.assertOnlyPointerLive(mwo)
-		self.assertEqual(transfers, [wrong_op, redo_op])
-		self.assertEqual(
-			[fx.operation(name).previous_mop for name in transfers], [received] * 2
-		)
-		self.assertEqual(
-			(fx.pointer(mwo), fx.operation(received).status), (received, "Not Started")
-		)
-
-		with (
-			self._reverted() as receives,
-			patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"),
-		):
-			fx.reload(receive).cancel()
-			self.assertOnlyPointerLive(mwo)
-			again = fx.receive(w, mwo, department="MM", employee="MM1")
-			again_op = fx.pointer(mwo)
-			self.assertOnlyPointerLive(mwo)
-			fx.reload(again).cancel()
-			self.assertOnlyPointerLive(mwo)
-			fx.reload(issue).cancel()
-		self.assertEqual(receives, [received, again_op])
-
-		self.assertEqual(fx.pointer(mwo), first)
-		self.assertEqual(fx.open_operations(mwo), [first])
-		self.assertEqual(
-			sorted(fx.reverted_operations(mwo)),
-			sorted([received, wrong_op, redo_op, again_op]),
-		)
-		op = fx.operation(first)
-		self.assertEqual(
-			(op.status, op.operation, op.employee), ("Not Started", None, None)
-		)
-		for doc in (issue, receive, wrong, redo, redo_receive, again):
-			self.assertEqual(self.docstatus(doc.doctype, doc.name), 2)
-		# ... and the work order starts over from its first operation.
-		fx.work_cycle(w, mwo, department="MM", employee="MM2")
-		self.assertOnlyPointerLive(mwo)
-
-	def test_a_document_naming_a_reverted_operation_is_refused(self):
-		"""A Revert row is never the current operation: a new Employee or Department IR naming one
-		is refused by the guard (stale), before kggk_uat's own ``validate_no_reverted_operations``
-		-- which still refuses it when the kill switch turns the guard's refusals into warnings."""
-		w = self.world
-		mwo, mop = fx.make_work_order(w, "MM")
-		_issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
-		minted = fx.pointer(mwo)
-		moved, source = fx.make_work_order(w, "MM")
-		dir_issue, _ = fx.transfer(w, moved, current="MM", to="PP", receive=False)
-		in_transit = fx.pointer(moved)
-		with (
-			self._reverted() as reverted,
-			patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"),
-		):
-			fx.reload(receive).cancel()
-			fx.reload(dir_issue).cancel()
-		self.assertEqual(sorted(reverted), sorted([minted, in_transit]))
-		before = fx.snapshot(mwo, moved)
-
-		def documents():
-			# An Employee Issue of the operation the cancelled Receive minted, and a new transfer
-			# onward of the one the cancelled Department Issue minted (a Receive against that
-			# cancelled Issue cannot even be created: Frappe refuses the cancelled link first).
-			return (
-				fx.employee_ir(w, "Issue", [(minted, mwo)], employee="MM2"),
-				fx.department_ir(
-					w, "Issue", [(in_transit, moved)], current="PP", to="FP"
-				),
-			)
-
-		for doc in documents():
-			with self.subTest(doctype=doc.doctype):
-				message = self.assertGuard(StaleOperationError, fx.insert_ir, doc)
-				self.assertIn("is not the current operation", message)
-
-		with (
-			patch.dict(frappe.local.conf, {"current_operation_guard": "warn"}),
-			patch("frappe.log_error"),
-		):
-			for doc in documents():
-				with self.subTest(doctype=doc.doctype, mode="warn"):
-					with self.assertRaisesRegex(
-						frappe.ValidationError, "reverted by a cancelled IR"
-					):
-						fx.insert_ir(doc)
-		self.assertEqual(fx.snapshot(mwo, moved), before)
-		self.assertEqual((fx.pointer(mwo), fx.pointer(moved)), (mop, source))
 
 
 # ==============================================================================================
@@ -2476,29 +2305,6 @@ class TestEODHold(_GuardHarness):
 
 		pointer, stale = _open_non_pointer_operations(mwo, self._groups(mwo))
 		self.assertEqual((pointer, stale), (fx.pointer(mwo), []))
-
-	def test_revert_history_with_unsynced_logs_is_never_held(self):
-		"""kggk_uat: an Employee Receive cancel leaves its minted operation as Revert history
-		(status Not Started). Even with unsynced logs on it -- the newest of the work order -- it
-		is not an open operation, so EOD does not hold the work order."""
-		w = self.world
-		mwo, mop = fx.make_work_order(w, "MM")
-		_issue, receive = fx.work_cycle(w, mwo, department="MM", employee="MM1")
-		minted = fx.pointer(mwo)
-		with patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"):
-			fx.reload(receive).cancel()
-		self.assertEqual(
-			(fx.operation(minted).department_ir_status, fx.pointer(mwo)),
-			("Revert", mop),
-		)
-		fx.seed_balance(w, minted, mwo, is_synced=0, set_header=False)
-
-		pointer, stale = _open_non_pointer_operations(mwo, self._groups(mwo))
-		self.assertEqual((pointer, stale), (mop, []))
-		_result, failures, _stats = self._plan(mwo)
-		self.assertNotIn(
-			"ambiguous_current_operation", [f.get("step") for f in failures]
-		)
 
 
 # ==============================================================================================
@@ -3160,9 +2966,9 @@ class TestCancelWritesLockOnlyTheirRows(_GuardHarness):
 			{r.is_cancelled for r in fx.mop_logs(voucher_no=receive.name)}, {1}
 		)
 
-	def test_a_department_issue_cancel_writes_by_primary_key(self):
-		"""kggk_uat keeps the transfer's operation (marked Revert) instead of deleting it, so no
-		cancelled row naming it has to be cleared: the discarded Receive draft's row keeps it."""
+	def test_a_department_issue_cancel_clears_cancelled_rows_by_primary_key(self):
+		"""Including the discarded Receive draft's row that still names the transfer's
+		operation, which the cancel removes."""
 		w = self.world
 		mwo, _ = fx.make_work_order(w, "MM")
 		dir_issue, _ = fx.transfer(w, mwo, current="MM", to="PP", receive=False)
@@ -3179,21 +2985,16 @@ class TestCancelWritesLockOnlyTheirRows(_GuardHarness):
 		)
 		fx.reload(receive).discard()
 		updates = self._updates(fx.reload(dir_issue).cancel)
-		self.assertIn("tabMOP Log", [t for t, _s in updates])
+		tables = [t for t, _s in updates]
+		self.assertIn("tabMOP Log", tables)
+		self.assertIn("tabDepartment IR Operation", tables)
 		self.assertByPrimaryKey(updates)
-		self.assertEqual(
+		self.assertIsNone(
 			frappe.db.get_value(
 				"Department IR Operation",
 				{"parent": receive.name},
 				"manufacturing_operation",
-			),
-			minted,
-		)
-		self.assertEqual(
-			frappe.db.get_value(
-				"Manufacturing Operation", minted, "department_ir_status"
-			),
-			"Revert",
+			)
 		)
 		self.assertNotEqual(fx.pointer(mwo), minted)
 

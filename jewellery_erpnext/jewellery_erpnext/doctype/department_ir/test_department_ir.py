@@ -2049,14 +2049,16 @@ class TestDepartmentIRCurrentOperationWiring(IntegrationTestCase):
 
 	def test_issue_cancel_restores_the_source_operation_to_not_started(self):
 		"""A Department Issue only takes a Not Started operation; its cancel used to leave WIP,
-		which no picker accepts and which reads as employee custody. kggk_uat keeps the
-		transfer's operation as Revert history (once nothing submitted uses it) instead of
-		deleting it."""
+		which no picker accepts and which reads as employee custody. gurukrupa-uat deletes the
+		transfer's operation, after clearing the cancelled rows that still name it by primary key."""
 		set_values = []
 
 		def get_value(doctype, filters=None, *args, **kwargs):
 			if doctype == "Manufacturing Operation" and isinstance(filters, dict):
 				return "MOP-NEW"
+			if doctype == "Manufacturing Operation" and filters == "MOP-NEW":
+				# get_doc_values reads the minted operation's name.
+				return FrappeDict(name="MOP-NEW")
 			if doctype == "Manufacturing Operation" and filters == "MOP-1":
 				# set_current_operation asks the row operation for its owner.
 				return "MWO-1"
@@ -2076,7 +2078,7 @@ class TestDepartmentIRCurrentOperationWiring(IntegrationTestCase):
 				side_effect=lambda doctype, name=None, *a, **k: FrappeDict(name=name),
 			),
 			patch.object(frappe, "delete_doc") as delete_doc,
-			patch(f"{_DIR_MODULE}.ensure_operation_not_in_use") as not_in_use,
+			patch(f"{_DIR_MODULE}.update_by_primary_key") as by_primary_key,
 			patch(_PC_TAGGING_SYNC),
 		):
 			DepartmentIR.on_submit_issue_new(
@@ -2092,16 +2094,28 @@ class TestDepartmentIRCurrentOperationWiring(IntegrationTestCase):
 			("Manufacturing Work Order", "MWO-1", "manufacturing_operation", "MOP-1"),
 			set_values,
 		)
-		not_in_use.assert_called_once_with("MOP-NEW", "Department IR", "DIR-I-0001")
-		self.assertIn(
-			(
-				"Manufacturing Operation",
-				"MOP-NEW",
-				{"department_ir_status": "Revert", "status": "Not Started"},
-			),
-			set_values,
+		self.assertEqual(
+			[c.args for c in by_primary_key.call_args_list],
+			[
+				(
+					doctype,
+					{"docstatus": 2, "manufacturing_operation": "MOP-NEW"},
+					"manufacturing_operation",
+					None,
+				)
+				for doctype in ("Department IR Operation", "Stock Entry Detail")
+			],
 		)
-		delete_doc.assert_not_called()
+		self.assertFalse(
+			[
+				w
+				for w in set_values
+				if w[0] in ("Department IR Operation", "Stock Entry Detail")
+			]
+		)
+		delete_doc.assert_called_once_with(
+			"Manufacturing Operation", "MOP-NEW", ignore_permissions=1
+		)
 
 	def _receive_writes(self, doc, cancel):
 		set_values = []
@@ -2191,6 +2205,9 @@ class TestDepartmentIRCurrentOperationWiring(IntegrationTestCase):
 			if doctype == "Manufacturing Operation" and isinstance(filters, dict):
 				lookups.append(filters)
 				return "MOP-NEW"
+			if doctype == "Manufacturing Operation" and filters == "MOP-NEW":
+				# get_doc_values reads the minted operation's name.
+				return FrappeDict(name="MOP-NEW")
 			if doctype == "Manufacturing Operation" and filters == "MOP-1":
 				return "MWO-OWNER"
 			return None
@@ -2212,7 +2229,8 @@ class TestDepartmentIRCurrentOperationWiring(IntegrationTestCase):
 			),
 			patch.object(frappe, "log_error") as log_error,
 			patch.object(frappe, "msgprint"),
-			patch(f"{_DIR_MODULE}.ensure_operation_not_in_use"),
+			patch.object(frappe, "delete_doc") as delete_doc,
+			patch(f"{_DIR_MODULE}.update_by_primary_key"),
 			patch(_PC_TAGGING_SYNC),
 		):
 			DepartmentIR.on_submit_issue_new(
@@ -2244,6 +2262,9 @@ class TestDepartmentIRCurrentOperationWiring(IntegrationTestCase):
 		)
 		self.assertFalse(
 			[w for w in set_values if w[:2] == ("Manufacturing Work Order", "MWO-ROW")]
+		)
+		delete_doc.assert_called_once_with(
+			"Manufacturing Operation", "MOP-NEW", ignore_permissions=1
 		)
 		log_error.assert_called_once()
 		self.assertIn(
@@ -2451,9 +2472,9 @@ class TestDepartmentIRWorkOrderOperationLink(IntegrationTestCase):
 			"Waxing - T",
 		)
 
-	def test_issue_cancel_points_the_owner_back_and_keeps_its_operation_as_revert(self):
-		"""kggk_uat keeps the operation a cancelled Issue minted, marked Revert, and moves the
-		pointer back to the row's operation -- on that operation's owner."""
+	def test_issue_cancel_points_the_owner_back_and_deletes_its_operation(self):
+		"""gurukrupa-uat deletes the operation a cancelled Issue minted, and moves the pointer back
+		to the row's operation -- on that operation's owner."""
 		dir_issue = dir_for_issue(
 			"Manufacturing Plan & Management - T", "Waxing - T", self.mo
 		)
@@ -2476,9 +2497,5 @@ class TestDepartmentIRWorkOrderOperationLink(IntegrationTestCase):
 		pointer_write.assert_called_once()
 		self.assertEqual(pointer_write.call_args.args[0], self.mop)
 		self.assertEqual(pointer_write.call_args.kwargs.get("expected_mwo"), self.mwo)
-		self.assertEqual(
-			frappe.db.get_value(
-				"Manufacturing Operation", minted, ["department_ir_status", "status"]
-			),
-			("Revert", "Not Started"),
-		)
+		self.assertTrue(minted)
+		self.assertFalse(frappe.db.exists("Manufacturing Operation", minted))

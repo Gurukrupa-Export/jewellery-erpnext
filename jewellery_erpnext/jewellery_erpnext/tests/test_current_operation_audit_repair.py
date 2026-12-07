@@ -31,7 +31,6 @@ The EOD lock is patched open in the write tests: other suites on this disposable
 it (``test_mop_settings``), and its refusal has its own test.
 """
 
-import json
 import math
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -61,9 +60,6 @@ GUARD_ENTRY_POINTS = (
 	"guard_cancel",
 )
 READ_QUERY_TYPES = frozenset(("select", "set", "start", "rollback", "desc", "show"))
-EMPLOYEE_IR_MODULE = (
-	"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir"
-)
 
 
 class _RecordingQueue:
@@ -758,68 +754,6 @@ class TestAuditClassification(_RolledBack):
 		)
 		self.assertEqual(report["pointer_anomalies"]["counts"]["normal"], 2)
 		self.assertEqual(report["summary"]["open_non_pointer_by_family"], {"C": 2})
-
-
-class TestAuditIgnoresRevertedHistory(_RolledBack):
-	"""kggk_uat: a cancelled Department Issue / Employee Receive keeps the operation it minted,
-	marked ``department_ir_status = "Revert"`` (status Not Started). That row is history -- never
-	an open operation, never a successor -- so after real cancel-and-redo flows the audit has
-	nothing to report for those work orders, and no Revert row appears anywhere in the report.
-	``cancel_loss_stock_entries`` is stubbed for the Employee Receive cancels, as in the guard
-	suite (outside the audit; see ``TestCancelGuards`` there)."""
-
-	def test_cancel_and_redo_flows_leave_nothing_to_report(self):
-		w = self.world
-		# a transfer cancelled and redone, then received
-		redo_mwo, _ = fx.make_work_order(w, "MM")
-		wrong, _ = fx.transfer(w, redo_mwo, current="MM", to="PP", receive=False)
-		fx.reload(wrong).cancel()
-		fx.transfer(w, redo_mwo, current="MM", to="PP")
-		# an Employee Receive cancelled, then received again
-		again_mwo, _ = fx.make_work_order(w, "MM")
-		_issue, receive = fx.work_cycle(w, again_mwo, department="MM", employee="MM1")
-		with patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"):
-			fx.reload(receive).cancel()
-		fx.receive(w, again_mwo, department="MM", employee="MM1")
-		# the whole history unwound, last in first out
-		lifo_mwo, first = fx.make_work_order(w, "MM")
-		issue, receive = fx.work_cycle(w, lifo_mwo, department="MM", employee="MM1")
-		dir_issue, dir_receive = fx.transfer(w, lifo_mwo, current="MM", to="PP")
-		with patch(f"{EMPLOYEE_IR_MODULE}.cancel_loss_stock_entries"):
-			for doc in (dir_receive, dir_issue, receive, issue):
-				fx.reload(doc).cancel()
-		self.assertEqual(fx.pointer(lifo_mwo), first)
-		mwos = [redo_mwo, again_mwo, lifo_mwo]
-		reverted = {mwo: fx.reverted_operations(mwo) for mwo in mwos}
-		self.assertEqual(
-			{mwo: len(ops) for mwo, ops in reverted.items()},
-			{
-				redo_mwo: 1,
-				again_mwo: 1,
-				lifo_mwo: 2,
-			},
-		)
-		for mwo in mwos:
-			self.assertEqual(fx.open_operations(mwo), [fx.pointer(mwo)])
-		writes_before = frappe.db.transaction_writes
-
-		report = audit.audit_current_operation_conflicts(mwos=mwos)
-
-		self.assertEqual(frappe.db.transaction_writes, writes_before)
-		self.assertEqual(report["read_only"]["write_statements"], 0)
-		self.assertEqual(report["open_non_pointer"]["rows"], [])
-		self.assertEqual(report["open_non_pointer"]["by_family"], {})
-		self.assertEqual(report["pointer_anomalies"]["rows"], [])
-		self.assertEqual(report["pointer_anomalies"]["counts"]["normal"], len(mwos))
-		self.assertEqual(report["stale_issue_cases"]["rows"], [])
-		self.assertEqual(report["duplicate_submitted_issues"]["rows"], [])
-		self.assertEqual(report["eod_ambiguity"]["work_orders"], [])
-		self.assertEqual(report["dir_duplicate_rows"]["rows"], [])
-		text = json.dumps(report, default=str)
-		for mwo, names in reverted.items():
-			for name in names:
-				with self.subTest(work_order=mwo, reverted=name):
-					self.assertNotIn(name, text)
 
 
 # ==============================================================================================
