@@ -51,6 +51,7 @@ jobs:
           echo "Running Refining & Advanced Tests..."
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Refining Entry"
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Refinery Price List"
+          bench --site test_site run-tests --module jewellery_erpnext.refining.test_kggk_po
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Manufacturing Setting"
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Product Certification"
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Tree Number"
