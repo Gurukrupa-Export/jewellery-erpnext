@@ -332,21 +332,21 @@ def create_snc(mwo):
 			created["conversions"].append(usage_conversion["stock_entry"])
 			batch_no = conversion["target_batch"]
 		# Bring the owner's own metal back to the warehouse this row was received from. A
-		# same-item source split over several batches moves one row per batch; a conversion
-		# always yields one target batch.
+		# same-item source split over several batches moves one row per batch, each from
+		# its own warehouse; a conversion always yields one target batch.
 		parts = (
 			_split_pure_qty(source["sources"], row["custom_pure_qty"])
 			if not convert and source.get("sources")
-			else [(batch_no, row["qty"], row["custom_pure_qty"])]
+			else [(batch_no, row["qty"], row["custom_pure_qty"], None)]
 		)
-		for part_batch, part_qty, part_pure_qty in parts:
+		for part_batch, part_qty, part_pure_qty, part_warehouse in parts:
 			transfer_rows.append(
 				{
 					"item_code": row["item_code"],
 					"qty": part_qty,
 					"custom_pure_qty": part_pure_qty,
 					"batch_no": part_batch,
-					"s_warehouse": source["warehouse"],
+					"s_warehouse": part_warehouse or source["warehouse"],
 					"t_warehouse": row["s_warehouse"],
 				}
 			)
@@ -392,66 +392,157 @@ def _owner_label(owner_customer):
 	return "Customer {0}".format(owner_customer) if owner_customer else "Regular Stock"
 
 
-def _owner_store_qty(owner_customer, item_code, warehouses):
-	"""What the owner holds of ``item_code`` in ``warehouses`` (consumable balance), for the
-	no-stock message. Reservations are not netted: it says what is there, not what is free."""
+def _owner_store_holdings(owner_customer, item_code, warehouses):
+	"""``{warehouse: qty}`` the owner holds of ``item_code`` in ``warehouses`` (consumable
+	balance; warehouses holding nothing left out; largest first), for the no-stock message.
+	Reservations are not netted: it says what is there, not what is free."""
 	if not warehouses:
-		return 0.0
+		return {}
 	batches = _owner_batch_names(owner_customer, item_code)
 	if not batches:
-		return 0.0
-	return flt(
-		sum(_consumable_batch_qty_map(batches, item_code, warehouses).values()), 3
+		return {}
+	totals = {}
+	for (_batch_no, warehouse), qty in _consumable_batch_qty_map(
+		batches, item_code, warehouses
+	).items():
+		totals[warehouse] = flt(totals.get(warehouse, 0) + flt(qty), 3)
+	held = [(warehouse, qty) for warehouse, qty in totals.items() if qty > 0]
+	held.sort(key=lambda holding: -holding[1])
+	return dict(held)
+
+
+def _other_purity_store_holdings(owner_customer, item_code, warehouses):
+	"""``[(item, purity, {warehouse: qty})]`` -- the owner's metal of the same colour and
+	another purity in ``warehouses``: what a conversion could draw from."""
+	required_label = _get_purity_label(item_code)
+	found = []
+	for purity_label in PURITY_PRIORITY:
+		if purity_label == required_label:
+			continue
+		for candidate in _get_gold_items_for_purity(purity_label, item_code):
+			holdings = _owner_store_holdings(owner_customer, candidate, warehouses)
+			if holdings:
+				found.append((candidate, _get_item_purity(candidate), holdings))
+	return found
+
+
+def _format_holdings(holdings, unit=""):
+	return ", ".join(
+		"{0}: {1}{2}".format(warehouse, fmt3(qty), unit)
+		for warehouse, qty in holdings.items()
 	)
+
+
+def _other_purity_notes(owner_customer, row, warehouses):
+	"""Message sentences on the owner's other-purity metal: each holding with what it is worth
+	in the required item, and whether a conversion could not use it because it is spread over
+	several warehouses (a conversion draws from one). Returns ``(notes, covered)``, ``covered``
+	when one warehouse alone holds enough -- then something else (a reservation) blocked it."""
+	required_purity = _get_item_purity(row["item_code"])
+	if not required_purity:
+		return [], False
+	need = flt(row["qty"], 3)
+	lines, scattered, covered = [], [], False
+	for candidate, purity, holdings in _other_purity_store_holdings(
+		owner_customer, row["item_code"], warehouses
+	):
+		if not purity:
+			continue
+		ratio = flt(purity) / flt(required_purity)
+		for warehouse, qty in holdings.items():
+			lines.append(
+				_("{0} g of {1} in {2} (= {3} g of {4})").format(
+					fmt3(qty),
+					frappe.bold(candidate),
+					warehouse,
+					fmt3(flt(qty * ratio, 3)),
+					row["item_code"],
+				)
+			)
+		if flt(max(holdings.values()) * ratio, 3) >= need:
+			covered = True
+		elif flt(sum(holdings.values()) * ratio, 3) >= need:
+			scattered.append(frappe.bold(candidate))
+
+	notes = []
+	if lines:
+		notes.append(
+			_("Other purities of {0} in store Raw Material warehouses: {1}.").format(
+				_owner_label(owner_customer), "; ".join(lines)
+			)
+		)
+	if scattered:
+		notes.append(
+			_(
+				"A conversion draws from one warehouse only: bring {0} together in one store "
+				"Raw Material warehouse."
+			).format(", ".join(scattered))
+		)
+	return notes, covered
 
 
 def _no_owner_stock_message(owner_customer, row, warehouses=None):
-	"""Why Create SNC cannot settle ``row``: what it needs, what the owner holds in the store
-	Raw Material warehouses, and what to do. ``warehouses`` are SNC's source warehouses;
-	without them the available qty is left out."""
+	"""Why Create SNC cannot settle ``row``: what it needs, what the owner holds in each store
+	Raw Material warehouse (and, for metal, of other purities), and what to do. ``warehouses``
+	are SNC's source warehouses; without them no stock is looked up."""
 	owner = _owner_label(owner_customer)
 	item = frappe.bold(row["item_code"])
-	available = (
-		_owner_store_qty(owner_customer, row["item_code"], warehouses)
-		if warehouses is not None
-		else None
-	)
-	if _item_template(row["item_code"]) == FINDING_TEMPLATE:
-		message = _(
-			"{0} has no {1} free in a store Raw Material warehouse to settle {2}"
-		).format(owner, item, fmt3(row["qty"]))
-		if available is not None:
-			message += " " + _("(available: {0})").format(fmt3(available))
-		return (
-			message
-			+ ". "
-			+ _(
-				"A finding is replaced only by the same finding of {0}; Create SNC does not "
-				"repack metal into a finding. Inward the finding into a store Raw Material "
-				"warehouse, then click Create SNC again."
-			).format(owner)
+	need = flt(row["qty"], 3)
+	is_finding = _item_template(row["item_code"]) == FINDING_TEMPLATE
+	unit = "" if is_finding else " g"
+
+	available, notes, reserved = "", [], False
+	if warehouses is not None:
+		holdings = _owner_store_holdings(owner_customer, row["item_code"], warehouses)
+		total = flt(sum(holdings.values()), 3)
+		label = (
+			_("available")
+			if is_finding
+			else _("available in store Raw Material warehouses")
+		)
+		available = " ({0}: {1}{2}".format(label, fmt3(total), unit)
+		if holdings:
+			available += "; " + _format_holdings(holdings, unit)
+		available += ")"
+		# The same item is drawn from as many warehouses as it takes, so enough of it on
+		# hand that still did not settle is reserved, or claimed by another row of this run.
+		reserved = total >= need
+		if not is_finding:
+			purity_notes, covered = _other_purity_notes(owner_customer, row, warehouses)
+			notes.extend(purity_notes)
+			reserved = reserved or covered
+	if reserved:
+		notes.append(
+			_(
+				"Part of it is held by a Stock Reservation Entry or by another row of this "
+				"settlement."
+			)
 		)
 
-	message = _("No available stock for {0} to settle {1} g of {2}").format(
-		owner, fmt3(row["qty"]), item
-	)
-	if available is not None:
-		message += " " + _(
-			"(available in store Raw Material warehouses: {0} g)"
-		).format(fmt3(available))
-	return (
-		message
-		+ ". "
-		+ _(
+	if is_finding:
+		message = _(
+			"{0} has no {1} free in a store Raw Material warehouse to settle {2}"
+		).format(owner, item, fmt3(need))
+		rule = _(
+			"A finding is replaced only by the same finding of {0}; Create SNC does not "
+			"repack metal into a finding. Inward the finding into a store Raw Material "
+			"warehouse, then click Create SNC again."
+		).format(owner)
+	else:
+		message = _("No available stock for {0} to settle {1} g of {2}").format(
+			owner, fmt3(need), item
+		)
+		rule = _(
 			"Metal is replaced by the metal of {0} of the same colour (another purity is "
 			"converted within metal); findings are never repacked into metal. Inward the "
 			"metal into a store Raw Material warehouse, then click Create SNC again."
 		).format(owner)
-	)
+	return " ".join([message + available + "."] + notes + [rule])
 
 
 def _split_pure_qty(sources, total_pure_qty):
-	"""``[(batch_no, qty, pure_qty)]`` for a split source, pure qty shared pro rata by weight.
+	"""``[(batch_no, qty, pure_qty, warehouse)]`` for a split source, pure qty shared pro
+	rata by weight. ``warehouse`` is the part's own (a split across warehouses), else None.
 
 	The last part takes the remainder so the parts add up to ``total_pure_qty`` exactly.
 	"""
@@ -465,7 +556,7 @@ def _split_pure_qty(sources, total_pure_qty):
 		else:
 			pure = flt(flt(total_pure_qty) * qty / total_qty, 3) if total_qty else 0.0
 			pure_left = flt(pure_left - pure, 3)
-		parts.append((part["batch_no"], qty, pure))
+		parts.append((part["batch_no"], qty, pure, part.get("warehouse")))
 	return parts
 
 
@@ -517,10 +608,17 @@ def find_owner_rm_warehouse(
 	default keeps the one-batch contract, where ``batch_no`` alone supplies the full ``qty``.
 	Every single-batch candidate is tried before any split, so a lookup that succeeds today
 	returns exactly what it did.
+
+	For the SAME item (``search_different_purity`` False) a split may finally span several
+	warehouses (:func:`_find_owner_batches_across_warehouses`; each source names its own
+	``warehouse``): that stock only moves, by transfer. A conversion keeps the one-warehouse
+	rule -- its mirror leg consumes the received batch in the source warehouse.
 	"""
 	finders = [_find_available_owner_batch]
 	if allow_split:
 		finders.append(_find_owner_batches_in_one_warehouse)
+		if not search_different_purity:
+			finders.append(_find_owner_batches_across_warehouses)
 
 	if not search_different_purity:
 		candidates = [(item_code, flt(required_qty_or_pure_qty, 3))]
@@ -1085,6 +1183,110 @@ def _find_owner_batches_in_one_warehouse(
 			"sources": sources,
 		}
 	return None
+
+
+def _find_owner_batches_across_warehouses(
+	owner_customer,
+	item_code,
+	required_qty,
+	company=None,
+	warehouses=None,
+	allocated=None,
+	reserve=True,
+	batch_nos=None,
+):
+	"""Cover ``required_qty`` of the SAME item from the owner's batches in SEVERAL warehouses.
+
+	The last fallback for a same-item row, after one batch and one warehouse have failed:
+	GJCU0009 held 10.048 g of 22KT as 8.399 g in Model Making RM + 1.649 g in Pre Polish RM
+	(MWO-KGJPL-EA05130-001-1-91.75-Y-01), and Create SNC threw although the store held it all.
+	The parts only move -- one transfer row each, from its own warehouse -- so they need not
+	sit together. Never used for a conversion (see :func:`find_owner_rm_warehouse`).
+
+	Warehouses are drawn largest free holding first (ties keep ``warehouses`` order), and
+	within one warehouse the batches oldest first, each up to its free qty as in
+	:func:`_find_owner_batches_in_one_warehouse`. Returns that shape -- ``warehouse`` and
+	``batch_no`` are the first source's -- with every ``sources`` part also naming its
+	``warehouse``; or ``None``.
+	"""
+	required = flt(required_qty, 3)
+	if required <= 0:
+		return None
+	batches = _owner_batch_names(owner_customer, item_code, batch_nos)
+	if warehouses is None:
+		warehouses = _get_raw_material_warehouses(company)
+	if not batches or not warehouses:
+		return None
+
+	consumable = _consumable_batch_qty_map(batches, item_code, warehouses)
+
+	def claimed(batch_no, warehouse):
+		return flt(allocated.get((batch_no, warehouse), 0), 3) if allocated else 0.0
+
+	free_by_warehouse = {
+		warehouse: flt(
+			sum(
+				max(
+					flt(consumable.get((batch_no, warehouse), 0), 3)
+					- claimed(batch_no, warehouse),
+					0,
+				)
+				for batch_no in batches
+			),
+			3,
+		)
+		for warehouse in warehouses
+	}
+	# Cheap screen on the consumable balance before any per-batch get_batch_qty call.
+	if flt(sum(free_by_warehouse.values()), 3) < required:
+		return None
+	ordered = sorted(
+		(warehouse for warehouse in warehouses if free_by_warehouse[warehouse] > 0),
+		key=lambda warehouse: -free_by_warehouse[warehouse],
+	)
+
+	sources = []
+	remaining = required
+	for warehouse in ordered:
+		for batch_no in batches:
+			taken = claimed(batch_no, warehouse)
+			free = flt(consumable.get((batch_no, warehouse), 0), 3) - taken
+			if free <= 0:
+				continue
+			reservable = (
+				flt(
+					get_batch_qty(
+						batch_no=batch_no, warehouse=warehouse, item_code=item_code
+					),
+					3,
+				)
+				- taken
+			)
+			free = flt(min(free, reservable), 3)
+			if free <= 0:
+				continue
+			take = flt(min(free, remaining), 3)
+			sources.append({"batch_no": batch_no, "warehouse": warehouse, "qty": take})
+			remaining = flt(remaining - take, 3)
+			if remaining <= 0:
+				break
+		if remaining <= 0:
+			break
+	if remaining > 0:
+		return None
+
+	if allocated is not None and reserve:
+		for part in sources:
+			key = (part["batch_no"], part["warehouse"])
+			allocated[key] = flt(claimed(*key) + part["qty"], 3)
+	return {
+		"batch_no": sources[0]["batch_no"],
+		"item_code": item_code,
+		"warehouse": sources[0]["warehouse"],
+		"available_qty": flt(sum(part["qty"] for part in sources), 3),
+		"qty": required,
+		"sources": sources,
+	}
 
 
 def _consumable_batch_qty(batch_no, item_code, warehouse):

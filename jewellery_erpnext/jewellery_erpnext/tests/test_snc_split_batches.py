@@ -21,6 +21,8 @@ GOLD_24 = "M-G-24KT-99.9-Y"
 GOLD_22 = "M-G-22KT-91.75-Y"
 RM = "Central RM - T"
 RM_2 = "Tagging RM - T"
+MODEL_RM = "Model Making RM - T"
+POLISH_RM = "Pre Polish RM - T"
 # 15 g of 22KT carries 13.763 g fine; 13.763 / 0.999 = 13.777 g of 24KT.
 NEED_24 = 13.777
 
@@ -223,6 +225,141 @@ class TestSNCSplitBatches(IntegrationTestCase):
 		)
 		self.assertEqual([p[:2] for p in parts], [("B1", 5.39), ("B2", 9.61)])
 		self.assertAlmostEqual(sum(p[2] for p in parts), 13.763, places=6)
+		self.assertEqual([p[3] for p in parts], [None, None])  # one-warehouse split
+
+	def test_split_pure_qty_carries_each_parts_warehouse(self):
+		parts = snc._split_pure_qty(
+			[
+				{"batch_no": "B15A", "warehouse": MODEL_RM, "qty": 8.399},
+				{"batch_no": "B14A", "warehouse": POLISH_RM, "qty": 1.649},
+			],
+			9.219,
+		)
+		self.assertEqual(
+			[(p[0], p[3]) for p in parts], [("B15A", MODEL_RM), ("B14A", POLISH_RM)]
+		)
+		self.assertAlmostEqual(sum(p[2] for p in parts), 9.219, places=6)
+
+	# ---- the same item across several warehouses (MWO-KGJPL-EA05130-001-1-91.75-Y-01) ----
+
+	def _two_store_22kt(self, reserved=None, extra=None):
+		"""GJCU0009's 10.048 g of 22KT as it sat 5-7 Dec: 8.399 g in Model Making RM and
+		1.649 g in Pre Polish RM -- no single warehouse held the need."""
+		consumable = {("B15A", MODEL_RM): 8.399, ("B14A", POLISH_RM): 1.649}
+		consumable.update(extra or {})
+		self._stock(
+			list(dict.fromkeys(b for b, _w in consumable)), consumable, reserved
+		)
+
+	def test_same_item_split_spans_warehouses_when_none_holds_the_need(self):
+		self._two_store_22kt()
+		allocated = {}
+		found = snc.find_owner_rm_warehouse(
+			OWNER,
+			GOLD_22,
+			10.048,
+			warehouses=[RM, POLISH_RM, MODEL_RM],
+			allocated=allocated,
+			allow_split=True,
+		)
+		# Largest holding first; every part names its own warehouse.
+		self.assertEqual(
+			found["sources"],
+			[
+				{"batch_no": "B15A", "warehouse": MODEL_RM, "qty": 8.399},
+				{"batch_no": "B14A", "warehouse": POLISH_RM, "qty": 1.649},
+			],
+		)
+		self.assertEqual(
+			(found["warehouse"], found["batch_no"], found["qty"]),
+			(MODEL_RM, "B15A", 10.048),
+		)
+		self.assertEqual(
+			allocated, {("B15A", MODEL_RM): 8.399, ("B14A", POLISH_RM): 1.649}
+		)
+
+	def test_cross_warehouse_split_only_when_the_caller_opts_in(self):
+		self._two_store_22kt()
+		# Settle (cg_settle) keeps the one-batch contract.
+		self.assertIsNone(
+			snc.find_owner_rm_warehouse(
+				OWNER, GOLD_22, 10.048, warehouses=[MODEL_RM, POLISH_RM], allocated={}
+			)
+		)
+
+	def test_cross_warehouse_split_never_feeds_a_conversion(self):
+		# 16 g of 24KT over two stores would cover 13.777 g, but a conversion's mirror leg
+		# runs in its source warehouse, so the parts of a conversion must sit together.
+		self._stock(["B1", "B2"], {("B1", RM): 8.0, ("B2", RM_2): 8.0})
+		self.stack.enter_context(
+			patch.object(
+				snc,
+				"_get_gold_items_for_purity",
+				side_effect=lambda purity, item: [GOLD_24] if purity == "24KT" else [],
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				snc,
+				"_get_item_purity",
+				side_effect=lambda item: {GOLD_24: 99.9, GOLD_22: 91.75}[item],
+			)
+		)
+		self.assertIsNone(
+			snc.find_owner_rm_warehouse(
+				OWNER,
+				GOLD_22,
+				13.763,
+				search_different_purity=True,
+				warehouses=[RM, RM_2],
+				allocated={},
+				allow_split=True,
+			)
+		)
+		# The stock itself is there: only the conversion rule turned it down.
+		self.assertIsNotNone(
+			snc._find_owner_batches_across_warehouses(
+				OWNER, GOLD_24, NEED_24, warehouses=[RM, RM_2]
+			)
+		)
+
+	def test_cross_warehouse_split_nets_claims_and_reservations(self):
+		self._two_store_22kt(
+			reserved={("B14A", POLISH_RM): 1.0}, extra={("B9", POLISH_RM): 2.0}
+		)
+		allocated = {("B15A", MODEL_RM): 1.0}
+		found = snc._find_owner_batches_across_warehouses(
+			OWNER,
+			GOLD_22,
+			10.048,
+			warehouses=[MODEL_RM, POLISH_RM],
+			allocated=allocated,
+		)
+		self.assertEqual(
+			found["sources"],
+			[
+				{"batch_no": "B15A", "warehouse": MODEL_RM, "qty": 7.399},
+				{"batch_no": "B14A", "warehouse": POLISH_RM, "qty": 0.649},
+				{"batch_no": "B9", "warehouse": POLISH_RM, "qty": 2.0},
+			],
+		)
+		self.assertEqual(
+			allocated,
+			{
+				("B15A", MODEL_RM): 8.399,
+				("B14A", POLISH_RM): 0.649,
+				("B9", POLISH_RM): 2.0,
+			},
+		)
+
+	def test_cross_warehouse_split_returns_none_when_all_stores_fall_short(self):
+		self._two_store_22kt(reserved={("B15A", MODEL_RM): 0.5})
+		# 8.399 + 1.649 = 10.048 on hand, but 0.5 g of it is reserved.
+		self.assertIsNone(
+			snc._find_owner_batches_across_warehouses(
+				OWNER, GOLD_22, 10.048, warehouses=[MODEL_RM, POLISH_RM], allocated={}
+			)
+		)
 
 	def test_conversion_consumes_one_row_per_source_batch(self):
 		entry = _FakeStockEntry()
