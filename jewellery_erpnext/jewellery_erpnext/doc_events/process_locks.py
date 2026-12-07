@@ -16,10 +16,10 @@ has):
 * :func:`outstanding_issue_drafts` / :func:`_confirm_drafts`: open Employee IR Issue drafts on
   work orders, from a plain read or (``locking=True``) a current read.
 
-Difference to kggk_uat: Employee IR and Department IR on this branch do not take the lock block
-themselves. A Process Transfer still never overwrites their work: their row updates wait for its
-locks (and it refuses a job they have already changed), but they do not refuse up front while a
-transfer holds the job.
+This branch now has kggk_uat's full guard too (port of #1406), so Employee IR and Department IR
+take the guard's own MOP-then-MWO block. Process control still uses the copies here; both take the
+same rows in the same order (``lock_order`` RULE E), so the two never wait on each other in a cycle.
+Switching ``process_control`` to the guard's names, as on kggk_uat, is a separate change.
 """
 
 import math
