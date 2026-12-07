@@ -2402,7 +2402,7 @@ let add_row = (serial_no, frm, row) => {
 					});
 
 					refresh_field("items");
-					frm.trigger("item_code", new_row.doctype, new_row.name);
+					// frm.trigger() is script_manager.trigger(), so one call is enough.
 					frm.script_manager.trigger("item_code", new_row.doctype, new_row.name);
 					row = new_row;
 					resolve(new_row);
