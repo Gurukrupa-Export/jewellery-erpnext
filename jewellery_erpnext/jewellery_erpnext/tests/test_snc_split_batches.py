@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
+from frappe.utils import flt
 
 from jewellery_erpnext.customer_subcontracting.sub_utils import snc
 
@@ -287,9 +288,9 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			)
 		)
 
-	def test_cross_warehouse_split_never_feeds_a_conversion(self):
-		# 16 g of 24KT over two stores would cover 13.777 g, but a conversion's mirror leg
-		# runs in its source warehouse, so the parts of a conversion must sit together.
+	def test_conversion_draws_from_every_batch_across_stores(self):
+		# 16 g of 24KT over two stores covers 13.777 g: no single store holds it, so the
+		# conversion takes 8 g from one and 5.777 g from the other (each part names its store).
 		self._stock(["B1", "B2"], {("B1", RM): 8.0, ("B2", RM_2): 8.0})
 		self.stack.enter_context(
 			patch.object(
@@ -305,23 +306,25 @@ class TestSNCSplitBatches(IntegrationTestCase):
 				side_effect=lambda item: {GOLD_24: 99.9, GOLD_22: 91.75}[item],
 			)
 		)
-		self.assertIsNone(
-			snc.find_owner_rm_warehouse(
-				OWNER,
-				GOLD_22,
-				13.763,
-				search_different_purity=True,
-				warehouses=[RM, RM_2],
-				allocated={},
-				allow_split=True,
-			)
+		allocated = {}
+		found = snc.find_owner_rm_warehouse(
+			OWNER,
+			GOLD_22,
+			13.763,
+			search_different_purity=True,
+			warehouses=[RM, RM_2],
+			allocated=allocated,
+			allow_split=True,
 		)
-		# The stock itself is there: only the conversion rule turned it down.
-		self.assertIsNotNone(
-			snc._find_owner_batches_across_warehouses(
-				OWNER, GOLD_24, NEED_24, warehouses=[RM, RM_2]
-			)
+		self.assertEqual((found["item_code"], found["qty"]), (GOLD_24, NEED_24))
+		self.assertEqual(
+			found["sources"],
+			[
+				{"batch_no": "B1", "warehouse": RM, "qty": 8.0},
+				{"batch_no": "B2", "warehouse": RM_2, "qty": 5.777},
+			],
 		)
+		self.assertEqual(allocated, {("B1", RM): 8.0, ("B2", RM_2): 5.777})
 
 	def test_cross_warehouse_split_nets_claims_and_reservations(self):
 		self._two_store_22kt(
@@ -422,3 +425,243 @@ class TestSNCSplitBatches(IntegrationTestCase):
 		self.assertEqual(len(lanes), 1)
 		self.assertIsNotNone(lanes.pop())
 		self.assertEqual(result["target_batch"], "TARGET-22")
+
+	# ---- purity: the master's purity_percentage, 24KT "99.9" = 100 (MAT-STE-74394) ----
+
+	def _purity_lookup(self, percentage, attribute_text):
+		"""Stub get_purity_percentage and the attribute-text read behind _get_item_purity."""
+		self.stack.enter_context(
+			patch.object(snc, "get_purity_percentage", return_value=percentage)
+		)
+		real_get_value = frappe.db.get_value
+
+		def get_value(*args, **kwargs):
+			if args and args[0] == "Item Variant Attribute":
+				return attribute_text
+			return real_get_value(*args, **kwargs)
+
+		self.stack.enter_context(
+			patch.object(frappe.db, "get_value", side_effect=get_value)
+		)
+
+	def test_purity_is_the_masters_purity_percentage(self):
+		# Attribute Value "99.9" carries purity_percentage 100: the Stock Entry hook stamps a
+		# 24KT row's pure qty = qty, and Metal Conversions converts 24KT as fine gold.
+		self._purity_lookup(100.0, "99.9")
+		self.assertEqual(snc._get_item_purity(GOLD_24), 100.0)
+
+	def test_purity_falls_back_to_the_attribute_text(self):
+		self._purity_lookup(None, "91.75")
+		self.assertEqual(snc._get_item_purity(GOLD_22), 91.75)
+
+	def test_purity_falls_back_to_the_item_code_last(self):
+		self._purity_lookup(None, None)
+		self.assertEqual(snc._get_item_purity("M-G-18KT-75.4-P"), 75.4)
+
+	def test_22kt_from_24kt_takes_the_fine_weight(self):
+		# MWO-KGJPL-EA01661-001-3-91.75-Y-01: 2.5 g of 22KT is 2.294 g pure, so it takes
+		# 2.294 g of the customer's 24KT -- not 2.294 / 0.999 = 2.296 g.
+		self._stock(["B16"], {("B16", RM): 15.0})
+		self.stack.enter_context(
+			patch.object(
+				snc,
+				"_get_gold_items_for_purity",
+				side_effect=lambda purity, item: [GOLD_24] if purity == "24KT" else [],
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				snc,
+				"get_purity_percentage",
+				side_effect=lambda item: {GOLD_24: 100.0, GOLD_22: 91.75}[item],
+			)
+		)
+		pure = flt(2.5 * snc._get_item_purity(GOLD_22) / 100, 3)
+		self.assertEqual(pure, 2.294)
+		found = snc.find_owner_rm_warehouse(
+			OWNER,
+			GOLD_22,
+			pure,
+			search_different_purity=True,
+			warehouses=[RM],
+			allocated={},
+			allow_split=True,
+		)
+		self.assertEqual((found["item_code"], found["qty"]), (GOLD_24, 2.294))
+
+	# ---- conversion across stores: the Repack itself ---------------------------------
+
+	def _build_conversion(self, source_batch, required_item, required_qty, **kwargs):
+		entry = _FakeStockEntry()
+		real_get_value = frappe.db.get_value
+
+		def get_value(*args, **kw):
+			if args and args[0] == "Stock Entry Detail":
+				return "TARGET"
+			return real_get_value(*args, **kw)
+
+		self.stack.enter_context(patch.object(frappe, "new_doc", return_value=entry))
+		self.stack.enter_context(
+			patch.object(frappe.db, "get_value", side_effect=get_value)
+		)
+		self.stack.enter_context(
+			patch.object(snc, "_get_item_purity", return_value=91.75)
+		)
+		self.stack.enter_context(
+			patch.object(snc, "_item_group", return_value="Metal - V")
+		)
+		self.stack.enter_context(patch.object(snc, "_submit_consuming_stock_entry"))
+		self.stack.enter_context(
+			patch.object(snc, "snc_settlement_conversion", return_value=nullcontext())
+		)
+		snc.create_repack_metal_conversion(
+			mwo=frappe._dict(
+				name="MWO-1",
+				manufacturing_order="PMO-1",
+				manufacturing_operation="MOP-1",
+			),
+			original_transfer=frappe._dict(company="Co", branch=None),
+			source_batch=source_batch,
+			required_item_code=required_item,
+			required_pure_qty=0.0,
+			required_qty=required_qty,
+			**kwargs,
+		)
+		return entry
+
+	def test_owner_leg_consumes_each_part_in_its_own_store(self):
+		entry = self._build_conversion(
+			{
+				"item_code": GOLD_24,
+				"batch_no": "B1",
+				"warehouse": RM,
+				"qty": NEED_24,
+				"sources": [
+					{"batch_no": "B1", "warehouse": RM, "qty": 8.0},
+					{"batch_no": "B2", "warehouse": RM_2, "qty": 5.777},
+				],
+			},
+			GOLD_22,
+			15.0,
+			owner_customer=OWNER,
+		)
+		self.assertEqual(
+			[
+				(r.batch_no, r.qty, r.s_warehouse)
+				for r in entry.items
+				if r.get("s_warehouse")
+			],
+			[("B1", 8.0, RM), ("B2", 5.777, RM_2)],
+		)
+		produced = [r for r in entry.items if r.get("t_warehouse")]
+		self.assertEqual([(r.qty, r.t_warehouse) for r in produced], [(15.0, RM)])
+
+	def test_mirror_leg_puts_the_owner_item_back_into_each_store(self):
+		# Regular 22KT received into Store RM is converted back into 24KT: 8 g into RM and
+		# 5.777 g into RM_2 -- exactly what the owner leg took from each.
+		entry = self._build_conversion(
+			{"item_code": GOLD_22, "batch_no": "REG-22", "warehouse": RM, "qty": 15.0},
+			GOLD_24,
+			NEED_24,
+			target_parts=[(RM, 8.0), (RM_2, 5.777)],
+		)
+		consumed = [r for r in entry.items if r.get("s_warehouse")]
+		self.assertEqual(
+			[(r.batch_no, r.qty, r.s_warehouse) for r in consumed],
+			[("REG-22", 15.0, RM)],
+		)
+		produced = [r for r in entry.items if r.get("t_warehouse")]
+		self.assertEqual(
+			[(r.item_code, r.qty, r.t_warehouse) for r in produced],
+			[(GOLD_24, 8.0, RM), (GOLD_24, 5.777, RM_2)],
+		)
+		self.assertAlmostEqual(sum(r.qty for r in produced), NEED_24, places=6)
+
+	# ---- review witness: two rows of one item, the store short, a lender --------------
+
+	def _settle_with_lender(self, lent_qty):
+		"""create_snc for an Outwork order (OWNER) whose two rows of GOLD_22 -- A 5 g first,
+		then B 1 g -- must be settled while the store holds only 2 g of OWNER's GOLD_22.
+		Another work order holds ``lent_qty`` g of it as borrowed gold. The real finders run
+		over the stubbed store; the swap is simulated by putting the lent gold into it."""
+		consumable = {("S-2G", RM): 2.0}
+		self._stock(["S-2G", "LENT"], consumable)
+		rows = [
+			{
+				"item_code": GOLD_22,
+				"batch_no": batch,
+				"qty": qty,
+				"custom_pure_qty": flt(qty * 0.9175, 3),
+				"batch_customer": None,
+				"s_warehouse": "Central WO",
+				"stock_reservation_entry_detail": f"SBE-{batch}",
+			}
+			for batch, qty in (("REG-A", 5.0), ("REG-B", 1.0))
+		]
+		lender = frappe._dict(name="MWO-OUTRIGHT")
+		lender_row = {
+			"item_code": GOLD_22,
+			"batch_no": "LENT",
+			"qty": lent_qty,
+			"batch_customer": OWNER,
+			"stock_reservation_entry_detail": "SBE-LENT",
+		}
+
+		def swap(lender_doc, takes, warehouse, *args):
+			consumable[("LENT", warehouse)] = flt(
+				sum(take for _r, take, _k, _row in takes), 3
+			)
+			return {"lender": lender_doc.name}
+
+		calls = {}
+		for name, kwargs in {
+			"_get_mwo": {
+				"return_value": frappe._dict(
+					name="MWO-OUTWORK",
+					customer=OWNER,
+					company="Co",
+					manufacturing_order="PMO-1",
+					manufacturing_operation="MOP-1",
+				)
+			},
+			"validate_button_visibility": {"return_value": True},
+			"_is_customer_gold": {"return_value": 1},
+			"_get_original_material_transfer": {
+				"return_value": frappe._dict(company="Co", branch=None)
+			},
+			"_get_receivable_gold_rows": {"return_value": rows},
+			"_item_template": {"return_value": "M"},
+			"_get_snc_source_warehouses": {"return_value": [RM]},
+			"_get_gold_items_for_purity": {"return_value": []},
+			"_owner_lenders": {"return_value": [{"mwo": lender, "rows": [lender_row]}]},
+			"_deferred_receive_warehouse": {"return_value": RM},
+			"trigger_make_receive": {"return_value": {"docname": "MR-1"}},
+			"_swap_with_lender": {"side_effect": swap},
+			"create_material_transfer_work_order": {"return_value": "MT-1"},
+			# The no-stock message reads the DB; its text is tested elsewhere.
+			"_no_owner_stock_message": {"return_value": "not available"},
+		}.items():
+			calls[name] = self.stack.enter_context(patch.object(snc, name, **kwargs))
+		self.stack.enter_context(patch.object(frappe.db, "set_value"))
+		snc.create_snc("MWO-OUTWORK")
+		return calls
+
+	def test_store_share_of_a_deferred_row_is_held_for_it(self):
+		calls = self._settle_with_lender(4.0)
+		transfer = calls["create_material_transfer_work_order"].call_args[0][2]
+		# Row A: its 2 g store share + 3 g lent; row B: the remaining 1 g lent.
+		self.assertEqual(
+			sorted((r["t_warehouse"], r["batch_no"], r["qty"]) for r in transfer),
+			[
+				("Central WO", "LENT", 1.0),
+				("Central WO", "LENT", 3.0),
+				("Central WO", "S-2G", 2.0),
+			],
+		)
+		self.assertAlmostEqual(sum(r["qty"] for r in transfer), 6.0, places=6)
+
+	def test_store_and_lender_short_throws_before_anything_is_booked(self):
+		with self.assertRaises(frappe.ValidationError):
+			# 2 g in store + 3 g lent cannot cover 5 g + 1 g.
+			self._settle_with_lender(3.0)
+		self.assertFalse(snc.trigger_make_receive.called)
