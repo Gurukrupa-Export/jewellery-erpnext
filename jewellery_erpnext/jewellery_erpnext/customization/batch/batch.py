@@ -128,13 +128,39 @@ def autoname(self, method=None):
 			)
 		batch_abbr_code_list = []
 
-		for i in frappe.get_doc("Item", self.item).attributes:
+		# Every attribute's abbreviation in one query instead of one per attribute.
+		attributes = frappe.get_cached_doc("Item", self.item).attributes
+		attribute_values = [
+			i.attribute_value
+			for i in attributes
+			if i.attribute != "Finding Category" and i.attribute_value
+		]
+		abbreviations = (
+			dict(
+				frappe.get_all(
+					"Attribute Value",
+					filters={"name": ["in", attribute_values]},
+					fields=["name", "custom_batch_abbreviation"],
+					as_list=True,
+				)
+			)
+			if attribute_values
+			else {}
+		)
+		for i in attributes:
 			if i.attribute == "Finding Category":
 				continue
-			batch_abbreviation = frappe.db.get_value(
-				"Attribute Value", i.attribute_value, "custom_batch_abbreviation"
-			)
 			if i.attribute_value:
+				if i.attribute_value in abbreviations:
+					batch_abbreviation = abbreviations[i.attribute_value]
+				else:
+					# Not returned by the bulk query (matched only by the database's
+					# case-insensitive collation, or missing): look it up as before.
+					batch_abbreviation = frappe.db.get_value(
+						"Attribute Value",
+						i.attribute_value,
+						"custom_batch_abbreviation",
+					)
 				if batch_abbreviation:
 					batch_abbr_code_list.append(batch_abbreviation)
 				else:

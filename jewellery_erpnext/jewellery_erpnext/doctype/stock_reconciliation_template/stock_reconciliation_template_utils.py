@@ -145,7 +145,13 @@ def stock_reconciliation():
 
 
 def create_stock_reconciliation(stock):
-	items = frappe.get_doc("Stock Reconciliation template Item", {"parent": stock.name})
+	from jewellery_erpnext.utils import get_doc_values
+
+	items = get_doc_values(
+		"Stock Reconciliation template Item",
+		{"parent": stock.name},
+		["warehouse", "purpose"],
+	)
 	stock_reconciliation_doc = frappe.get_doc(
 		{
 			"doctype": "Stock Reconciliation",
@@ -161,7 +167,7 @@ def create_stock_reconciliation(stock):
 
 def set_next_execution_date(stock, interval):
 	next_execution_date = stock.date + interval
-	stock_reconciliation_doc = frappe.get_doc(
-		"Stock Reconciliation template", stock.name
+	# The same write db_set made, without loading the template first.
+	frappe.db.set_value(
+		"Stock Reconciliation template", stock.name, "date", next_execution_date
 	)
-	stock_reconciliation_doc.db_set("date", next_execution_date)

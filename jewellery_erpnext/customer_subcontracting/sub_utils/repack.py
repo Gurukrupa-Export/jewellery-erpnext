@@ -288,9 +288,15 @@ def process_repack_settlement(
 def create_gold_repack_entry(
 	source_batch, target_batch, qty, source_customer, reference_log, source_warehouse
 ):
-	source_batch_doc = frappe.get_doc("Batch", source_batch)
+	from jewellery_erpnext.utils import get_doc_values
 
-	target_batch_doc = frappe.get_doc("Batch", target_batch)
+	source_batch_doc = get_doc_values(
+		"Batch", source_batch, ["item", "custom_inventory_type"]
+	)
+
+	target_batch_doc = get_doc_values(
+		"Batch", target_batch, ["item", "custom_customer", "custom_inventory_type"]
+	)
 	target_qty = qty
 
 	se = frappe.new_doc("Stock Entry")
@@ -431,7 +437,13 @@ def validate_pending_repack_before_submit(doc):
 
 
 def process_pending_repack_for_mwo(doc_name):
-	doc = frappe.get_doc("Manufacturing Work Order", doc_name)
+	from jewellery_erpnext.utils import get_doc_values
+
+	doc = get_doc_values(
+		"Manufacturing Work Order",
+		doc_name,
+		["customer", "department", "manufacturing_order"],
+	)
 
 	customer = doc.customer
 
@@ -693,6 +705,7 @@ def get_customer_available_gold(customer):
 		fields=["name", "item"],
 	)
 
+	warehouse_types = {}
 	for batch in customer_batches:
 		if not is_gold_item(batch.item):
 			continue
@@ -712,11 +725,14 @@ def get_customer_available_gold(customer):
 			if not warehouse:
 				continue
 
-			warehouse_type = frappe.db.get_value(
-				"Warehouse",
-				warehouse,
-				"warehouse_type",
-			)
+			# A handful of warehouses recur across every batch: read each type once.
+			if warehouse not in warehouse_types:
+				warehouse_types[warehouse] = frappe.db.get_value(
+					"Warehouse",
+					warehouse,
+					"warehouse_type",
+				)
+			warehouse_type = warehouse_types[warehouse]
 
 			# Only Raw Material warehouse can be used for repack
 			if warehouse_type != "Raw Material":

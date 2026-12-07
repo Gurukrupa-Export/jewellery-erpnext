@@ -629,9 +629,25 @@ def get_sales_invoice_items(sales_invoices):
 	return {"items": items, "gold_rates": gold_rate_map}
 
 
+def get_doc_values(doctype, name, fields):
+	"""Read a few header fields of one document without loading the whole document
+	(``frappe.get_doc`` also loads every child table).
+
+	Keeps ``frappe.get_doc``'s not-found behaviour: raises ``frappe.DoesNotExistError``
+	with the same message, so callers that relied on it are unchanged.
+	"""
+	values = frappe.db.get_value(doctype, name, fields, as_dict=True)
+	if not values:
+		frappe.throw(
+			_("{0} {1} not found").format(_(doctype), name),
+			frappe.DoesNotExistError(doctype=doctype),
+		)
+	return values
+
+
 @frappe.whitelist()
 def get_sales_order_items(customer_approval_name):
-	doc = frappe.get_doc("Customer Approval", customer_approval_name)
+	doc = get_doc_values("Customer Approval", customer_approval_name, ["docstatus"])
 
 	if doc.docstatus != 1:
 		frappe.throw(_("This Customer Approval is not submitted."))

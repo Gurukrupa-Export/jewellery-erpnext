@@ -323,7 +323,8 @@ def calculate_item_wt_details(doc, bom=None, item=None):
 		doc = json.loads(doc)
 	if "cad_weight" not in doc:
 		frappe.throw(_("CAD Weight is required to calculate estimated weights."))
-	settings = frappe.get_doc("Jewellery Settings")
+	# Read-only: the cached Single, not a fresh load on every call.
+	settings = frappe.get_cached_doc("Jewellery Settings")
 	if not flt(settings.cad_to_rpt):
 		frappe.throw(_("Cad to RPT Ratio must be non-zero in Jewellery Settings."))
 	if not flt(settings.rpt_to_wax):
@@ -418,13 +419,39 @@ def before_insert(self, method):
 				year_code=year_code, month_code=month_code, week_code=week_code
 			)
 		batch_abbr_code_list = []
-		for i in self.attributes:
+		# Every attribute's abbreviation in one query instead of one per attribute.
+		attributes = self.attributes
+		attribute_values = [
+			i.attribute_value
+			for i in attributes
+			if i.attribute != "Finding Category" and i.attribute_value
+		]
+		abbreviations = (
+			dict(
+				frappe.get_all(
+					"Attribute Value",
+					filters={"name": ["in", attribute_values]},
+					fields=["name", "custom_batch_abbreviation"],
+					as_list=True,
+				)
+			)
+			if attribute_values
+			else {}
+		)
+		for i in attributes:
 			if i.attribute == "Finding Category":
 				continue
-			batch_abbreviation = frappe.db.get_value(
-				"Attribute Value", i.attribute_value, "custom_batch_abbreviation"
-			)
 			if i.attribute_value:
+				if i.attribute_value in abbreviations:
+					batch_abbreviation = abbreviations[i.attribute_value]
+				else:
+					# Not returned by the bulk query (matched only by the database's
+					# case-insensitive collation, or missing): look it up as before.
+					batch_abbreviation = frappe.db.get_value(
+						"Attribute Value",
+						i.attribute_value,
+						"custom_batch_abbreviation",
+					)
 				if batch_abbreviation:
 					batch_abbr_code_list.append(batch_abbreviation)
 				else:

@@ -566,32 +566,30 @@ def get_in_weights_from_prev_combined_jc(self, internal_in_weight_data):
 	for i in internal_in_weight_data:
 		cj_doc = frappe.get_doc("Combine Job Card", i.get("from_combine_job_card"))
 		for jc in cj_doc.details:
-			if (
-				frappe.db.get_value("Job Card", jc.get("job_card"), "work_order")
-				== self.work_order
-			):
-				balance_gross = frappe.db.get_value(
-					"Job Card", jc.get("job_card"), "balance_gross"
+			# One read per Job Card instead of five.
+			jc_values = (
+				frappe.db.get_value(
+					"Job Card",
+					jc.get("job_card"),
+					[
+						"work_order",
+						"balance_gross",
+						"out_finding_weight",
+						"out_gold_weight",
+						"out_gross_weight",
+					],
+					as_dict=True,
 				)
-				finding_weight = frappe.db.get_value(
-					"Job Card", jc.get("job_card"), "out_finding_weight"
-				)
-				net_wt = (
-					frappe.db.get_value(
-						"Job Card", jc.get("job_card"), "out_gold_weight"
-					)
-					+ finding_weight
-					- balance_gross
-				)
+				or frappe._dict()
+			)
+			if jc_values.work_order == self.work_order:
+				balance_gross = jc_values.balance_gross
+				finding_weight = jc_values.out_finding_weight
+				net_wt = jc_values.out_gold_weight + finding_weight - balance_gross
 				data_dict = {
 					"item_code": jc.get("production_item"),
 					"from_job_card": jc.get("job_card"),
-					"gross_wt": round(
-						frappe.db.get_value(
-							"Job Card", jc.get("job_card"), "out_gross_weight"
-						),
-						3,
-					),
+					"gross_wt": round(jc_values.out_gross_weight, 3),
 					"purity": i.get("purity"),
 					"net_wt": round(net_wt, 3) if net_wt > 0 else 0,
 					"balance_gross": round(balance_gross, 3),
