@@ -31,6 +31,7 @@ from jewellery_erpnext.refining.doctype.refinery_price_list.refinery_price_list 
 	resolve_from_index,
 )
 from jewellery_erpnext.refining import kggk_po
+from jewellery_erpnext.refining.stock_entry_naming import apply_refining_naming_series
 from jewellery_erpnext.utils import (
 	get_item_from_attribute,
 	get_variant_of_item,
@@ -48,6 +49,31 @@ EXTERNAL_PRICING_CATEGORY = {
 	REFINING_TYPE_UNUSED: "REF-RMS-001",
 	REFINING_TYPE_SCRAP: "REF-MD-001",
 }
+
+#: The GST tax template India Compliance sets on the external refinery's service Purchase
+#: Order. ERPNext requires Select on it for the user who submits the Refining Entry.
+PO_TAX_TEMPLATE_DOCTYPE = "Purchase Taxes and Charges Template"
+
+
+def _denied_po_tax_template(exc):
+	"""Name of the Purchase Taxes and Charges Template whose Select check raised ``exc``.
+
+	The check is ERPNext's ``require_permission(doctype, name, ptype)`` (reached through
+	``get_taxes_and_charges``); its frame in the traceback names the template. None when
+	the PermissionError came from any other check, so that one is never reported as a
+	missing template permission.
+	"""
+	template = None
+	tb = exc.__traceback__
+	while tb is not None:
+		frame = tb.tb_frame
+		if frame.f_code.co_name == "require_permission":
+			f_locals = frame.f_locals
+			name = f_locals.get("name")
+			if name and f_locals.get("doctype") == PO_TAX_TEMPLATE_DOCTYPE:
+				template = name
+		tb = tb.tb_next
+	return template
 
 
 def secondary_item_row(value="Scrap"):
@@ -73,6 +99,23 @@ def secondary_item_row(value="Scrap"):
 		else "type"
 	)
 	return {fieldname: value}
+
+
+def _refining_series_stubs(company, *stock_entry_types):
+	"""Naming stubs for the Stock Entries a refining transaction will mint, to pass to
+	``lock_order.preallocate_series_for_docs`` before the transaction's first Bin.
+
+	A stub must resolve to the counter row its real Stock Entry takes at insert, or the
+	pre-lock pins the wrong row. Refining Stock Entries take the refining naming series
+	when site_config ``refining_se_naming_series`` is set (and the default otherwise), so
+	each stub goes through the same ``apply_refining_naming_series`` as the real entries.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.lock_order import series_stubs
+
+	stubs = series_stubs(company, *stock_entry_types)
+	for stub in stubs:
+		apply_refining_naming_series(stub)
+	return stubs
 
 
 def returned_stone_row(rate):
@@ -265,6 +308,65 @@ def _customer_for_company(company):
 		"Customer", filters={"customer_name": company, "disabled": 0}, pluck="name"
 	)
 	return matches[0] if len(matches) == 1 else None
+
+
+def restricted_variants_for(company, refining_type, manufacturer=None):
+	"""Blocked template item codes for one (company, refining type, manufacturer).
+
+	The single implementation behind ``RefiningEntry._restricted_variants`` (the server-side
+	guards) and ``get_blocked_variants_for`` (the desk link filter). Plain reads of the
+	Manufacturing Setting rows only: no document load, no locking read.
+
+	FAILS OPEN: a site that has not migrated yet (no child table), no resolvable Manufacturing
+	Setting, or no rows all give the empty set. A blank ``refining_type`` on a row blocks its
+	variant for every type.
+	"""
+	key = refining_type or ""
+	# A site that has not migrated yet has no child table, and refining must keep
+	# working rather than throw "1146 Table doesn't exist" on every save. Same
+	# defensive shape the Batch.custom_batch_type reads use.
+	setting = (
+		resolve_manufacturing_setting(company, manufacturer)
+		if frappe.db.table_exists("Refining Variant Restriction")
+		else None
+	)
+	if not setting:
+		return frozenset()
+
+	rows = frappe.db.get_all(
+		"Refining Variant Restriction",
+		filters={
+			"parent": setting,
+			"parenttype": "Manufacturing Setting",
+			"parentfield": "refining_variant_restrictions",
+		},
+		fields=["variant", "refining_type"],
+	)
+	return frozenset(
+		row.variant
+		for row in rows
+		if row.variant and (not row.refining_type or row.refining_type == key)
+	)
+
+
+@frappe.whitelist()
+def get_blocked_variants_for(
+	company: str | None = None,
+	refining_type: str | None = None,
+	manufacturer: str | None = None,
+):
+	"""Restricted templates for the Material Items link filter, fetched BY ARGUMENTS.
+
+	Deliberately not a document method. ``frm.call()`` on a saved entry goes through
+	``run_doc_method`` -> ``check_if_latest()``, i.e. ``SELECT ... FOR UPDATE`` on the
+	Refining Entry row and all its child tables, so merely opening an entry whose
+	submission was running waited on that submission's row lock (1205 after 50 s). This
+	needs no saved document and takes no locks. The form passes its own (possibly unsaved)
+	company / refining type / manufacturer, the same values ``run_doc_method`` would have
+	seen.
+	"""
+	frappe.has_permission("Refining Entry", "read", throw=True)
+	return sorted(restricted_variants_for(company, refining_type, manufacturer))
 
 
 class RefiningEntry(Document):
@@ -650,6 +752,11 @@ class RefiningEntry(Document):
 		if not self.supplier:
 			frappe.throw(_("Refinery Supplier is mandatory for external refining."))
 
+		# Refuse BEFORE on_submit_external moves any stock (its transfer Stock Entry takes
+		# the shared MAT-STE- counter and can post thousands of lines) when this user could
+		# not create the service Purchase Order that ends the submit.
+		self._preflight_external_po_permissions()
+
 		# Pricing category (the Refinery Price List this consignment bills under),
 		# resolved from the refining type unless the operator picked one (Dust has
 		# several possible categories — the Dust Item is only the default).
@@ -716,6 +823,79 @@ class RefiningEntry(Document):
 					)
 				)
 			frappe.throw(_("No gold weight to send for external refining."))
+
+	def _preflight_external_po_permissions(self):
+		"""Dry run of the part of create_external_refining_po that depends on the user.
+
+		po.insert(ignore_permissions=True) skips the Purchase Order's own permission checks,
+		but BuyingController.set_missing_values still calls
+		erpnext.accounts.party._get_party_details. Its India Compliance hook
+		(update_party_details -> get_gst_details) picks the GST template and calls ERPNext's
+		get_taxes_and_charges -> require_permission(PO_TAX_TEMPLATE_DOCTYPE, <template>,
+		"select") as the SUBMITTING user. Calling the same function with the arguments
+		set_missing_values passes for that order picks the same template and runs the same
+		check, so this cannot refuse a submit that po.insert would accept.
+
+		Reads only and no raised permissions; po.insert stays the authoritative check. Any
+		other error propagates unchanged (po.insert would hit it too, only later).
+		"""
+		from erpnext.accounts.party import _get_party_details
+
+		saved_message_log = frappe.get_message_log()
+		saved_disable_traceback = frappe.flags.disable_traceback
+		try:
+			_get_party_details(
+				self.supplier,
+				party_type="Supplier",
+				doctype="Purchase Order",
+				company=self.company,
+				# What create_external_refining_po's order carries when set_missing_values
+				# runs: no supplier/shipping/dispatch/billing address, no
+				# ignore_default_payment_terms_template, and flags.ignore_permissions=True
+				# from po.insert(ignore_permissions=True).
+				fetch_payment_terms_template=True,
+				ignore_permissions=True,
+			)
+		except frappe.PermissionError as e:
+			template = _denied_po_tax_template(e)
+			if not template:
+				raise
+			# erpnext._refuse() queued a bare "Not permitted" and disabled the traceback.
+			frappe.local.message_log = saved_message_log
+			frappe.flags.disable_traceback = saved_disable_traceback
+			self._throw_missing_po_tax_template_permission(template)
+		else:
+			# po.insert repeats the call and shows whatever it prints; the dry run shows nothing.
+			frappe.local.message_log = saved_message_log
+
+	def _throw_missing_po_tax_template_permission(self, template):
+		reason = (
+			_("none of their roles grants it")
+			if not frappe.has_permission(PO_TAX_TEMPLATE_DOCTYPE, "select")
+			else _(
+				"their roles grant it, but not for this template (check User Permissions "
+				"on {0})"
+			).format(_(PO_TAX_TEMPLATE_DOCTYPE))
+		)
+		frappe.throw(
+			_(
+				"Cannot submit {0}. Submitting an external refining entry creates a draft "
+				"service Purchase Order for supplier {1}, and India Compliance sets its GST "
+				"tax template {2}. That needs {3} (or Read) permission on {4}, and user {5} "
+				"does not have it: {6}. No stock has been moved. Ask a System Manager to "
+				"grant {3} on {4} to one of this user's roles, then submit again."
+			).format(
+				frappe.bold(self.name),
+				frappe.bold(self.supplier),
+				frappe.bold(template),
+				frappe.bold(_("Select")),
+				frappe.bold(_(PO_TAX_TEMPLATE_DOCTYPE)),
+				frappe.bold(frappe.session.user),
+				reason,
+			),
+			frappe.PermissionError,
+			title=_("Missing permission: {0}").format(_(PO_TAX_TEMPLATE_DOCTYPE)),
+		)
 
 	def on_submit_external(self):
 		self.create_material_transfer_se(target_warehouse=self.supplier_warehouse)
@@ -1095,6 +1275,7 @@ class RefiningEntry(Document):
 		# auto-cost multiple finished goods; a work-order-less Manufacture keeps our
 		# is_finished_item flags and auto-costs the single FG from the consumed inputs.
 		se = frappe.new_doc("Stock Entry")
+		apply_refining_naming_series(se)
 		se.stock_entry_type = "Manufacture"
 		se.purpose = "Manufacture"
 		se.company = self.company
@@ -1320,6 +1501,18 @@ class RefiningEntry(Document):
 		# Refining items default their expense account to the Refining Scrap warehouse's own
 		# Stock account, which ERPNext rejects as a Difference Account.
 		self.set_dust_receipt_difference_account(se)
+
+		# Take every naming counter this receipt mints before the Manufacture's Bins: the
+		# Manufacture and, for Scrap / Unused/Loose Material, the draft hand-back Material
+		# Transfer that _create_central_transit_draft inserts after it below.
+		from jewellery_erpnext.jewellery_erpnext.lock_order import (
+			preallocate_series_for_docs,
+		)
+
+		minted = ["Manufacture"]
+		if self.refining_type in CONSOLIDATED_REFINING_TYPES:
+			minted.append("Material Transfer")
+		preallocate_series_for_docs(*_refining_series_stubs(self.company, *minted))
 
 		se.insert(ignore_permissions=True)
 		se.submit()
@@ -3219,6 +3412,7 @@ class RefiningEntry(Document):
 			frappe.throw(_("No recovered material to transfer."))
 
 		se = frappe.new_doc("Stock Entry")
+		apply_refining_naming_series(se)
 		se.stock_entry_type = "Material Transfer"
 		se.purpose = "Material Transfer"
 		se.company = self.company
@@ -3350,6 +3544,7 @@ class RefiningEntry(Document):
 		(the Stock Entry hook then marks this entry Transferred) and ends the transit into
 		Central RM. Nothing moves until they do."""
 		se = frappe.new_doc("Stock Entry")
+		apply_refining_naming_series(se)
 		se.stock_entry_type = "Material Transfer"
 		se.purpose = "Material Transfer"
 		se.company = self.company
@@ -3450,8 +3645,15 @@ class RefiningEntry(Document):
 		(internal flow) or, when ``target_warehouse`` is given (external refining
 		sending), into the supplier's warehouse instead."""
 		target = target_warehouse or self.refining_warehouse
+		# Before anything moves or is released: every Work Order batch row must be the
+		# scanned MWOs' own stock at the warehouse it names.
+		if self.refining_type == "Work Order Refining":
+			# Class-qualified: callers that drive this method with a stand-in document
+			# (the lock-order tests) get the same check instead of an AttributeError.
+			RefiningEntry._validate_work_order_material_owned(self)
 
 		se = frappe.new_doc("Stock Entry")
+		apply_refining_naming_series(se)
 		se.stock_entry_type = "Material Transfer"
 		se.purpose = "Material Transfer"
 		se.company = self.company
@@ -3639,6 +3841,30 @@ class RefiningEntry(Document):
 						},
 					)
 
+		# Take every naming counter this submit will mint now, before the first Bin: the
+		# SRE cancels below write Bin.reserved_qty, then the transfer locks its own Bins.
+		# That covers the transfer and, for a Scrap shortfall, the dust Material Receipt that
+		# create_dust_opening_receipt_se mints right after it. Left to the inserts, Work
+		# Order Refining took MAT-STE- after the SRE cancels' Bins, and once Stock Entry
+		# naming is sharded per type the receipt's own counter would be taken while the
+		# transfer's Bins are held. The external Purchase Order counter stays terminal.
+		minted = ["Material Transfer"] if se.items else []
+		if self.refining_type == "Scrap Refining" and self._dust_shortfalls:
+			minted.append("Material Receipt")
+		if self._consolidates_batches(target_warehouse):
+			# kggk_uat: on_submit_external then repacks the batches this submit landed into one
+			# per item (consolidate_refinery_batches), after this transfer's Bins. Its Repack
+			# counter (on KG GK the Repack naming rule) is taken here too, before any Bin: left
+			# to the insert it came after MAT-STE- and the Bins, the reverse of Employee IR,
+			# Serial Number Creator and Product Certification.
+			minted.append("Repack")
+		if minted:
+			from jewellery_erpnext.jewellery_erpnext.lock_order import (
+				preallocate_series_for_docs,
+			)
+
+			preallocate_series_for_docs(*_refining_series_stubs(self.company, *minted))
+
 		# Work Order Refining: release the source MWO Stock Reservation Entries so this
 		# Stock Entry can consume the now unreserved stock (otherwise the submit fails with
 		# "stock is not available").
@@ -3820,6 +4046,156 @@ class RefiningEntry(Document):
 				seen.add(sre.name)
 				rows.append((mwo, sre))
 		return rows
+
+	def _owned_batch_reservations(self, keys):
+		"""``{(item_code, batch_no): {warehouse: {mwo: live_qty}}}`` for the scanned MWOs.
+
+		Built from the same reservations ``_source_mwo_sre_rows`` hands to
+		``_cancel_source_mwo_sres`` -- the ones this entry may consume. Each batch is capped
+		by its own undelivered child qty and by the header remainder, rounded to 3 dp
+		(EOD's and the Serial Number Creator's reading). Qty-based reservations name no
+		batch, so they are left out. Three queries, however many rows.
+		"""
+		sre_rows = [
+			(mwo, sre)
+			for mwo, sre in self._source_mwo_sre_rows(keys=keys)
+			if cint(sre.has_batch_no) and sre.reservation_based_on != "Qty"
+		]
+		if not sre_rows:
+			return {}
+		names = [sre.name for _mwo, sre in sre_rows]
+		headers = {
+			r.name: flt(r.reserved_qty) - flt(r.delivered_qty)
+			for r in frappe.get_all(
+				"Stock Reservation Entry",
+				filters={"name": ["in", names]},
+				fields=["name", "reserved_qty", "delivered_qty"],
+				limit_page_length=0,
+			)
+		}
+		scoped = {}
+		for child in frappe.get_all(
+			"Serial and Batch Entry",
+			filters={"parent": ["in", names], "parenttype": "Stock Reservation Entry"},
+			fields=["parent", "batch_no", "qty", "delivered_qty"],
+			limit_page_length=0,
+		):
+			if not child.batch_no:
+				continue
+			by_batch = scoped.setdefault(child.parent, {})
+			by_batch[child.batch_no] = (
+				by_batch.get(child.batch_no, 0.0)
+				+ flt(child.qty)
+				- flt(child.delivered_qty)
+			)
+
+		owned = {}
+		for mwo, sre in sre_rows:
+			for batch_no, qty in (scoped.get(sre.name) or {}).items():
+				remaining = flt(min(headers.get(sre.name, 0.0), qty), 3)
+				if remaining <= 0.0001:
+					continue
+				by_wh = owned.setdefault((sre.item_code, batch_no), {})
+				by_mwo = by_wh.setdefault(sre.warehouse, {})
+				by_mwo[mwo] = flt(by_mwo.get(mwo, 0.0) + remaining, 3)
+		return owned
+
+	def _validate_work_order_material_owned(self):
+		"""Work Order Refining preflight: each batch row must be the scanned MWOs' OWN stock.
+
+		Runs before the transfer touches anything (reservations, stock, weights, the
+		external PO). The table is grouped by (item, batch, warehouse) across MWOs and its
+		source warehouse was resolved from GROSS batch stock, so a row can name a warehouse
+		that holds the batch only for OTHER work orders -- e.g. an MWO whose EOD transfer is
+		still pending, its share sitting in the previous department. Work Order Refining
+		reads physical stock (it is about to release these reservations), so without this
+		check such a row either fails deep inside the transfer with a pooled, misleading
+		figure, or, worse, succeeds by taking a sibling MWO's reserved metal.
+
+		Per (item, batch, warehouse) the rows' TOTAL is compared with what the scanned MWOs
+		hold live there, capped by the batch's physical qty -- one running figure, so two
+		rows can never claim the same grams twice. A batch none of the scanned MWOs holds a
+		live batch reservation for is left to the existing checks (stock-based work orders).
+		"""
+		if self.refining_type != "Work Order Refining":
+			return
+		from erpnext.stock.doctype.batch.batch import get_batch_qty
+
+		required = {}
+		for row in self.material_items:
+			if row.get("source_type") == "BOM Component":
+				continue
+			if not row.batch_no or row.serial_no or flt(row.qty) <= 0:
+				continue
+			key = (row.item_code, row.batch_no, row.warehouse or self.warehouse)
+			entry = required.setdefault(key, [0.0, []])
+			entry[0] += flt(row.qty)
+			entry[1].append(row.idx)
+		if not required:
+			return
+
+		owned = RefiningEntry._owned_batch_reservations(
+			self, {(item_code, batch_no) for item_code, batch_no, _wh in required}
+		)
+		problems = []
+		for (item_code, batch_no, warehouse), (qty, idxs) in required.items():
+			holders = owned.get((item_code, batch_no))
+			if not holders:
+				continue
+			qty = flt(qty, 3)
+			here = holders.get(warehouse) or {}
+			reserved_here = flt(sum(here.values()), 3)
+			physical = flt(
+				get_batch_qty(
+					batch_no=batch_no,
+					warehouse=warehouse,
+					item_code=item_code,
+					ignore_reserved_stock=True,
+				)
+				or 0,
+				3,
+			)
+			usable = flt(min(reserved_here, physical), 3)
+			if qty <= usable + 0.0005:
+				continue
+			held_here = ", ".join(f"{m} {q}" for m, q in sorted(here.items())) or _(
+				"none"
+			)
+			elsewhere = "; ".join(
+				f"{m} {q} at {wh}"
+				for wh, by_mwo in sorted(holders.items())
+				if wh != warehouse
+				for m, q in sorted(by_mwo.items())
+			)
+			problems.append(
+				_(
+					"Row {0}: {1} / {2} at {3} — required {4}, held here by the scanned "
+					"Manufacturing Work Orders {5} ({6}; physical {7}).{8}"
+				).format(
+					", ".join(str(i) for i in idxs),
+					frappe.bold(item_code),
+					frappe.bold(batch_no),
+					frappe.bold(warehouse),
+					qty,
+					reserved_here,
+					held_here,
+					physical,
+					(" " + _("Still held elsewhere: {0}.").format(elsewhere))
+					if elsewhere
+					else "",
+				)
+			)
+		if problems:
+			frappe.throw(
+				_(
+					"Work Order material is not at its source warehouse for the scanned "
+					"Manufacturing Work Orders:<br>{0}<br><br>A share held at another warehouse "
+					"means that work order's EOD transfer has not run yet: resolve its EOD sync "
+					"first. If the material has moved since the table was built, clear Material "
+					"Items and save to re-fetch."
+				).format("<br>".join(problems)),
+				title=_("Work Order Material Not Available"),
+			)
 
 	def _append_serial_metal_row(self, sn_row, bom_no):
 		"""External only: stand in for the gold of a serial whose BOM lists no gold line.
@@ -4050,6 +4426,7 @@ class RefiningEntry(Document):
 			return
 
 		se = frappe.new_doc("Stock Entry")
+		apply_refining_naming_series(se)
 		se.stock_entry_type = "Material Receipt"
 		se.purpose = "Material Receipt"
 		se.company = self.company
@@ -4142,6 +4519,7 @@ class RefiningEntry(Document):
 		frappe.db.savepoint(repack_savepoint)
 
 		se = frappe.new_doc("Stock Entry")
+		apply_refining_naming_series(se)
 		se.stock_entry_type = "Manufacture"
 		se.purpose = "Manufacture"
 		se.company = self.company
@@ -4464,6 +4842,20 @@ class RefiningEntry(Document):
 					},
 				)
 
+		# Take this completion's naming counters before the Manufacture's Bins and the MOP
+		# Log rows complete_refining writes after it: the Manufacture itself and, when there
+		# is a refining loss, the scrap Material Transfer complete_refining mints last. With
+		# per-type naming that transfer's counter would otherwise be taken while Bins are
+		# held. The retry below re-enters the same rows.
+		from jewellery_erpnext.jewellery_erpnext.lock_order import (
+			preallocate_series_for_docs,
+		)
+
+		minted = ["Manufacture"]
+		if flt(self.refining_loss) > 0:
+			minted.append("Material Transfer")
+		preallocate_series_for_docs(*_refining_series_stubs(self.company, *minted))
+
 		se.insert(ignore_permissions=True)
 		try:
 			se.submit()
@@ -4489,6 +4881,16 @@ class RefiningEntry(Document):
 			child = self.append("batch_tracking", bt)
 			child.db_insert()
 
+	def _consolidates_batches(self, target_warehouse):
+		"""Whether consolidate_refinery_batches will repack anything for this submit: its own
+		early-return test, so the Repack counter is planned exactly when it can be minted."""
+		return bool(
+			cint(self.is_external)
+			and self.refining_type in CONSOLIDATED_REFINING_TYPES
+			and not self.parent_refining_entry
+			and target_warehouse
+		)
+
 	def consolidate_refinery_batches(self, target_warehouse):
 		"""Repack every batch this entry brought into ``target_warehouse`` (the refining
 		warehouse, or the supplier's for external refining) into ONE new batch per item.
@@ -4502,12 +4904,7 @@ class RefiningEntry(Document):
 		Repack fills its ``custom_origin_entries`` (update_parent_batch_id). The source ->
 		consolidated pairs are kept as Consolidation rows in Batch Tracking, which the
 		repack and the supplier receipt read to consume the consolidated batch."""
-		if (
-			not cint(self.is_external)
-			or self.refining_type not in CONSOLIDATED_REFINING_TYPES
-			or self.parent_refining_entry
-			or not target_warehouse
-		):
+		if not self._consolidates_batches(target_warehouse):
 			return
 
 		precision = 3
@@ -4566,6 +4963,8 @@ class RefiningEntry(Document):
 				continue
 
 			se = frappe.new_doc("Stock Entry")
+			# A Repack naming rule (KG GK's) still wins over this series.
+			apply_refining_naming_series(se)
 			se.stock_entry_type = "Repack"
 			se.purpose = "Repack"
 			se.company = self.company
@@ -4837,6 +5236,7 @@ class RefiningEntry(Document):
 		dust_item = self.get_dust_item()
 		if scrap_warehouse and dust_item:
 			se = frappe.new_doc("Stock Entry")
+			apply_refining_naming_series(se)
 			se.stock_entry_type = "Material Transfer"
 			se.purpose = "Material Transfer"
 			se.company = self.company
@@ -5513,35 +5913,10 @@ class RefiningEntry(Document):
 		single save share them."""
 		cache = self.__dict__.setdefault("_refining_restriction_cache", {})
 		key = self.refining_type or ""
-		if key in cache:
-			return cache[key]
-
-		# A site that has not migrated yet has no child table, and refining must keep
-		# working rather than throw "1146 Table doesn't exist" on every save. Same
-		# defensive shape the Batch.custom_batch_type reads use.
-		setting = (
-			resolve_manufacturing_setting(self.company, self.get("manufacturer"))
-			if frappe.db.table_exists("Refining Variant Restriction")
-			else None
-		)
-		if not setting:
-			cache[key] = frozenset()
-			return cache[key]
-
-		rows = frappe.db.get_all(
-			"Refining Variant Restriction",
-			filters={
-				"parent": setting,
-				"parenttype": "Manufacturing Setting",
-				"parentfield": "refining_variant_restrictions",
-			},
-			fields=["variant", "refining_type"],
-		)
-		cache[key] = frozenset(
-			row.variant
-			for row in rows
-			if row.variant and (not row.refining_type or row.refining_type == key)
-		)
+		if key not in cache:
+			cache[key] = restricted_variants_for(
+				self.company, self.refining_type, self.get("manufacturer")
+			)
 		return cache[key]
 
 	def _blocked_item_codes(self, item_codes):
@@ -5682,7 +6057,9 @@ class RefiningEntry(Document):
 
 	@frappe.whitelist()
 	def get_blocked_variants(self):
-		"""Restricted templates for the client-side Material Items link filter."""
+		"""Back-compat thin wrapper for API callers, scripts and browsers still running the
+		old form script. The desk form now calls the module-level ``get_blocked_variants_for``,
+		which does not lock this document. Remove after one release."""
 		return sorted(self._restricted_variants())
 
 	def is_gold_item(self, item_code):

@@ -137,6 +137,7 @@ jewellery_erpnext.patches.disable_mp_get_item_table_server_script
 jewellery_erpnext.patches.seed_stock_entry_types #2026-10-12 Material Transfer (Chain SC)
 jewellery_erpnext.patches.add_metal_conversion_chain_sc
 jewellery_erpnext.patches.add_metal_conversion_workflow #2026-10-14 chain to employee or supplier, Cancel Issue
+jewellery_erpnext.patches.metal_conversion_receive_submits_directly
 jewellery_erpnext.patches.remove_unused_chain_sc_stock_entry_type
 jewellery_erpnext.patches.repair_mwo_mop_link_labels
 jewellery_erpnext.patches.create_pmo_close_open_workflow #2026-10-21 PMO Submit/Hold/Open/Close workflow
@@ -159,3 +160,11 @@ jewellery_erpnext.patches.add_department_cell_flag #2026-11-12 Department cell f
 jewellery_erpnext.patches.add_process_control_fields
 jewellery_erpnext.patches.grant_process_transfer_user_work_order_read
 jewellery_erpnext.patches.add_process_control_stock_entry_field
+jewellery_erpnext.patches.add_stock_reconciliation_summary_fields #2026-11-17 Stock Reconciliation item group summary, pure weight and +/- difference fields
+jewellery_erpnext.patches.backfill_customer_gold_gl_narration #2026-11-17 Customer Gold GL narration for receipts, returns and settlement JEs
+jewellery_erpnext.patches.add_purchase_order_item_serial_id_bom_field #2026-11-20 Serial Id BOM on Purchase Order Item (repair BOM carry-forward)
+jewellery_erpnext.patches.create_hybrid_outwork_item #2026-11-23 Subcontracting Charges item for Hybrid Sales Orders
+jewellery_erpnext.patches.set_do_not_explode_on_old_bom_items #2026-11-23 tick Do Not Explode on existing Template BOM rows
+jewellery_erpnext.patches.set_customer_gold_rate_precision_3 #2026-11-25 Customer Gold rate fields at 3 decimals
+jewellery_erpnext.patches.clear_bom_no_on_self_item_bom_rows #2026-11-27 clear BOM No on draft BOMs' own-item row (BOM recursion on Sales Order save)
+jewellery_erpnext.patches.ensure_read_path_indexes
