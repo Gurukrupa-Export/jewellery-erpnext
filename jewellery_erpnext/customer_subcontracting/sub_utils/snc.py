@@ -14,6 +14,9 @@ from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
 from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils import (
 	snc_settlement_conversion,
 )
+from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
+	get_purity_percentage,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	create_mr_wo_stock_entry,
 	get_make_receive_entry_rows,
@@ -239,6 +242,12 @@ def create_snc(mwo):
 	# several batches of one warehouse (e.g. 12 g + 1.777 g for 13.777 g) instead of failing.
 	allocated = {}
 	plan = []
+	# Rows the store cannot settle but another work order can: it holds the owner's gold as
+	# borrowed stock (an Outright order that ran on this customer's gold). They are settled
+	# after the Make Receive by a swap with that order (_swap_with_lender).
+	deferred = []
+	lender_claims = {}
+	lender_cache = {}
 	for row in settle_rows:
 		owner_batch = find_owner_batch(
 			owner_customer,
@@ -253,35 +262,53 @@ def create_snc(mwo):
 			plan.append((row, owner_batch, False))
 			continue
 
-		if _item_template(row["item_code"]) == FINDING_TEMPLATE:
-			# A finding is replaced only by the owner's SAME finding, moved by transfer.
-			# Create SNC never repacks across item groups (metal -> finding or back), so a
-			# missing finding stops here -- before anything is submitted -- until it is
-			# inwarded into a store Raw Material warehouse.
-			frappe.throw(
-				_no_owner_stock_message(owner_customer, row, source_warehouses),
-				title=_("Customer finding not available"),
+		# A finding is replaced only by the owner's SAME finding, moved by transfer: Create
+		# SNC never repacks across item groups (metal -> finding or back).
+		is_finding = _item_template(row["item_code"]) == FINDING_TEMPLATE
+		if not is_finding:
+			# Metal converts only from the owner's metal of another purity, same colour
+			# (_get_gold_items_for_purity offers M-G- items only).
+			source_batch = find_owner_rm_warehouse(
+				owner_customer,
+				row["item_code"],
+				row["custom_pure_qty"],
+				search_different_purity=True,
+				company=mwo.company,
+				warehouses=source_warehouses,
+				allocated=allocated,
+				allow_split=True,
 			)
-		# Metal converts only from the owner's metal of another purity, same colour
-		# (_get_gold_items_for_purity offers M-G- items only).
-		source_batch = find_owner_rm_warehouse(
+			if source_batch:
+				plan.append((row, source_batch, True))
+				continue
+
+		takes = _claim_from_lenders(
+			mwo,
 			owner_customer,
-			row["item_code"],
-			row["custom_pure_qty"],
-			search_different_purity=True,
-			company=mwo.company,
-			warehouses=source_warehouses,
-			allocated=allocated,
-			allow_split=True,
+			row,
+			source_warehouses,
+			allocated,
+			lender_claims,
+			lender_cache,
 		)
-		if not source_batch:
-			frappe.throw(
-				_no_owner_stock_message(owner_customer, row, source_warehouses),
-				title=_("Customer metal not available")
-				if owner_customer
-				else _("Regular metal not available"),
-			)
-		plan.append((row, source_batch, True))
+		if takes:
+			deferred.append((row, takes))
+			continue
+
+		# Nothing is submitted yet, so the settlement stops here until the owner's stock is
+		# inwarded into a store Raw Material warehouse.
+		if is_finding:
+			title = _("Customer finding not available")
+		elif owner_customer:
+			title = _("Customer metal not available")
+		else:
+			title = _("Regular metal not available")
+		frappe.throw(
+			_no_owner_stock_message(
+				owner_customer, row, source_warehouses, company=mwo.company
+			),
+			title=title,
+		)
 
 	# Pass 2 -- ONE Make Receive that lands each borrowed row in the warehouse its own
 	# settlement draws from, so the conversions and the transfer below find the received
@@ -291,12 +318,33 @@ def create_snc(mwo):
 	receive_items = [
 		dict(row, t_warehouse=source["warehouse"]) for row, source, _convert in plan
 	]
+	if deferred:
+		# The borrowed rows a lender settles land in one store warehouse, where the
+		# lender's swap looks for them first.
+		deferred_warehouse = (
+			plan[0][1]["warehouse"]
+			if plan
+			else _deferred_receive_warehouse(mwo, source_warehouses)
+		)
+		receive_items += [
+			dict(row, t_warehouse=deferred_warehouse) for row, _takes in deferred
+		]
 	# C-09a: every naming counter this settlement mints, before the Make Receive cancels its
 	# reservations and locks its Bins (nothing is submitted before this point).
 	_prelock_settlement_counters(mwo)
 	created["make_receive"] = trigger_make_receive(
 		mwo, receive_items[0]["t_warehouse"], receive_items=receive_items
 	)
+	if deferred:
+		created["swaps"] = _settle_deferred_rows(
+			mwo,
+			owner_customer,
+			deferred,
+			deferred_warehouse,
+			source_warehouses,
+			allocated,
+			plan,
+		)
 
 	transfer_rows = []
 	for row, source, convert in plan:
@@ -386,6 +434,348 @@ def _prelock_settlement_counters(mwo):
 			"Material Transfer (WORK ORDER)",
 		)
 	)
+
+
+# ---- Lenders: another work order holding the owner's gold as borrowed stock ----------
+#
+# An Outwork order (customer C) ran on regular gold while an Outright order ran on C's gold,
+# which now sits in the Outright order's WO warehouse. Both owe a settlement; between them it
+# is a swap. Create SNC on the Outwork order takes C's gold back from the Outright order (a
+# Make Receive of only C's rows there) and gives that order its own owner's gold instead --
+# regular gold, first the very batch the Outwork order just returned -- by a Material
+# Transfer (WORK ORDER). Only the SAME item is taken this way: a conversion's mirror leg must
+# run where its owner leg runs, which a lender's stock cannot promise.
+
+
+def _deferred_receive_warehouse(mwo, warehouses):
+	"""Store warehouse the borrowed rows settled by a lender are received into: the Raw
+	Material warehouse of the operation's department when SNC may draw from it, else the
+	first SNC source warehouse."""
+	department = frappe.db.get_value(
+		"Manufacturing Operation", mwo.manufacturing_operation, "department"
+	)
+	if department:
+		department_rm = frappe.db.get_value(
+			"Warehouse",
+			{"warehouse_type": "Raw Material", "department": department, "disabled": 0},
+			"name",
+		)
+		if department_rm in warehouses:
+			return department_rm
+	if not warehouses:
+		frappe.throw(_("No store Raw Material warehouse found for Create SNC."))
+	return warehouses[0]
+
+
+def _active_sre_holders(batch_nos, item_code):
+	"""``[{mwo, warehouse, batch_no, qty}]`` -- the work orders whose active Stock
+	Reservation Entries still hold ``batch_nos`` of ``item_code``: the gold their operations
+	hold in WO warehouses (what ``get_make_receive_entry_rows`` reads)."""
+	holders = []
+	for start in range(0, len(batch_nos or []), 500):
+		chunk = batch_nos[start : start + 500]
+		placeholders = ", ".join(["%s"] * len(chunk))
+		holders += frappe.db.sql(
+			f"""
+			select sre.manufacturing_work_order as mwo, sre.warehouse, sbe.batch_no,
+				sum(sbe.qty - ifnull(sbe.delivered_qty, 0)) as qty
+			from `tabStock Reservation Entry` sre
+			join `tabSerial and Batch Entry` sbe
+				on sbe.parent = sre.name and sbe.parenttype = 'Stock Reservation Entry'
+			where sre.docstatus = 1
+				and sre.status not in ('Cancelled', 'Delivered')
+				and sre.item_code = %s
+				and sbe.batch_no in ({placeholders})
+			group by sre.manufacturing_work_order, sre.warehouse, sbe.batch_no
+			having qty > 0
+			""",
+			(item_code, *chunk),
+			as_dict=True,
+		)
+	return holders
+
+
+def _owner_lenders(mwo, owner_customer, item_code, cache=None):
+	"""Work orders other than ``mwo`` that hold ``owner_customer``'s ``item_code`` as
+	BORROWED gold, oldest first: ``[{"mwo": doc, "rows": [receivable rows]}]``.
+
+	A row is lendable when it is the owner's batch of exactly this item and the holding work
+	order must itself settle it (``_row_needs_settlement``) -- an Outright order, or another
+	customer's Outwork order. The customer's gold in the customer's own order is in use, not
+	borrowed, so it is never taken. Already-settled work orders are skipped.
+	"""
+	if not owner_customer:
+		# Regular gold is not looked for in work orders: every Outwork order that ran on
+		# regular gold would be a candidate.
+		return []
+	key = (owner_customer, item_code)
+	if cache is not None and key in cache:
+		return cache[key]
+
+	batches = _owner_batch_names(owner_customer, item_code)
+	batch_set = set(batches)
+	names = {
+		holder.mwo
+		for holder in _active_sre_holders(batches, item_code)
+		if holder.mwo and holder.mwo != mwo.name
+	}
+	lenders = []
+	if names:
+		candidates = frappe.get_all(
+			"Manufacturing Work Order",
+			filters={"name": ["in", sorted(names)], "docstatus": 1, "snc_done": 0},
+			pluck="name",
+			order_by="creation asc",
+		)
+		for name in candidates:
+			lender = _get_mwo(name)
+			if not lender.manufacturing_operation:
+				continue
+			rows = _get_receivable_gold_rows(lender)
+			is_customer_gold = _is_customer_gold(lender)
+			hybrid = _hybrid_finding_context(lender, rows, is_customer_gold)
+			lendable = [
+				row
+				for row in rows
+				if row["item_code"] == item_code
+				and row.get("batch_customer") == owner_customer
+				and row.get("batch_no") in batch_set
+				and _row_needs_settlement(lender, row, is_customer_gold, hybrid)
+			]
+			if lendable:
+				lenders.append({"mwo": lender, "rows": lendable})
+	if cache is not None:
+		cache[key] = lenders
+	return lenders
+
+
+def _claim_from_lenders(
+	mwo, owner_customer, row, warehouses, allocated, lender_claims, lender_cache=None
+):
+	"""Plan ``row`` against lenders when the store holds too little of the owner's SAME item.
+
+	What the owner has free in the store counts first; lenders cover only the rest, oldest
+	work order first. Returns ``[(lender_doc, lender_row, qty, key)]`` and records the claims
+	in ``lender_claims`` (so two rows never take the same lent qty), or ``None`` when the
+	store and the lenders together fall short. Books nothing.
+	"""
+	if not owner_customer:
+		return None
+	item_code = row["item_code"]
+	need = flt(row["qty"], 3)
+	batches = _owner_batch_names(owner_customer, item_code)
+	store = (
+		_consumable_batch_qty_map(batches, item_code, warehouses)
+		if batches and warehouses
+		else {}
+	)
+	store_free = flt(
+		sum(
+			max(flt(qty, 3) - flt((allocated or {}).get(key, 0), 3), 0)
+			for key, qty in store.items()
+		),
+		3,
+	)
+	short = flt(need - store_free, 3)
+	if short <= 0:
+		# The store holds enough, yet the finders refused it (reserved, or claimed by an
+		# earlier row): a lender would not change that.
+		return None
+
+	takes = []
+	for lender in _owner_lenders(mwo, owner_customer, item_code, lender_cache):
+		for lender_row in lender["rows"]:
+			key = (
+				lender["mwo"].name,
+				lender_row.get("stock_reservation_entry_detail")
+				or lender_row.get("stock_reservation_entry"),
+				lender_row.get("batch_no"),
+			)
+			free = flt(flt(lender_row["qty"], 3) - flt(lender_claims.get(key, 0), 3), 3)
+			if free <= 0:
+				continue
+			take = flt(min(free, short), 3)
+			takes.append((lender["mwo"], lender_row, take, key))
+			short = flt(short - take, 3)
+			if short <= 0:
+				break
+		if short <= 0:
+			break
+	if short > 0:
+		return None
+	for _lender, _lender_row, take, key in takes:
+		lender_claims[key] = flt(lender_claims.get(key, 0) + take, 3)
+	return takes
+
+
+def _settle_deferred_rows(
+	mwo, owner_customer, deferred, warehouse, source_warehouses, allocated, plan
+):
+	"""Swap with every lender the deferred rows claimed, then find those rows' owner stock --
+	now in the store -- and add them to ``plan`` as plain transfers. Returns
+	``[{"lender", "make_receive", "transfer"}]``."""
+	by_lender = {}
+	for row, takes in deferred:
+		for lender, lender_row, take, key in takes:
+			entry = by_lender.setdefault(lender.name, {"mwo": lender, "takes": []})
+			entry["takes"].append((lender_row, take, key, row))
+
+	swaps = []
+	replacement_allocated = {}
+	for entry in by_lender.values():
+		swaps.append(
+			_swap_with_lender(
+				entry["mwo"],
+				entry["takes"],
+				warehouse,
+				source_warehouses,
+				replacement_allocated,
+				owner_customer,
+			)
+		)
+
+	for row, _takes in deferred:
+		found = find_owner_batch(
+			owner_customer,
+			row["item_code"],
+			row["qty"],
+			company=mwo.company,
+			warehouses=source_warehouses,
+			allocated=allocated,
+			allow_split=True,
+		)
+		if not found:
+			frappe.throw(
+				_no_owner_stock_message(
+					owner_customer, row, source_warehouses, company=mwo.company
+				),
+				title=_("Customer metal not available"),
+			)
+		plan.append((row, found, False))
+	return swaps
+
+
+def _swap_with_lender(
+	lender, takes, warehouse, source_warehouses, replacement_allocated, owner_customer
+):
+	"""Take the claimed rows of ``owner_customer``'s gold out of ``lender`` into
+	``warehouse`` (a Make Receive of only those rows), and give ``lender`` its own owner's
+	gold of the same item and qty back into the WO warehouse each row came from (a Material
+	Transfer (WORK ORDER)). For an Outright lender that is regular gold, first the borrowed
+	regular batches the caller just received into ``warehouse``.
+
+	The lender is marked settled when nothing else is left to settle on it; otherwise it
+	keeps "Need" for its own Create SNC. A failure is re-thrown naming the lender, and the
+	whole request rolls back.
+	"""
+	lender_owner = lender.customer if _is_customer_gold(lender) else None
+
+	merged = {}
+	preferred = {}
+	for lender_row, take, key, row in takes:
+		merged.setdefault(key, [lender_row, 0.0])
+		merged[key][1] = flt(merged[key][1] + take, 3)
+		# The caller's own borrowed batch of the lender's owner: the gold this swap returns.
+		if row.get("batch_customer") == lender_owner and row.get("batch_no"):
+			preferred.setdefault(row["item_code"], []).append(row["batch_no"])
+
+	receive_items = [
+		dict(
+			lender_row,
+			qty=qty,
+			custom_pure_qty=flt(
+				qty * _get_item_purity(lender_row["item_code"]) / 100, 3
+			),
+			t_warehouse=warehouse,
+		)
+		for lender_row, qty in merged.values()
+	]
+	try:
+		receive = trigger_make_receive(lender, warehouse, receive_items=receive_items)
+		transfer_rows = []
+		for item in receive_items:
+			replacement = None
+			if preferred.get(item["item_code"]):
+				replacement = find_owner_rm_warehouse(
+					lender_owner,
+					item["item_code"],
+					item["qty"],
+					warehouses=[warehouse],
+					allocated=replacement_allocated,
+					batch_nos=preferred[item["item_code"]],
+					allow_split=True,
+				)
+			if not replacement:
+				replacement = find_owner_rm_warehouse(
+					lender_owner,
+					item["item_code"],
+					item["qty"],
+					warehouses=source_warehouses,
+					allocated=replacement_allocated,
+					allow_split=True,
+				)
+			if not replacement:
+				frappe.throw(
+					_no_owner_stock_message(lender_owner, item, source_warehouses)
+				)
+			parts = (
+				_split_pure_qty(replacement["sources"], item["custom_pure_qty"])
+				if replacement.get("sources")
+				else [
+					(
+						replacement["batch_no"],
+						item["qty"],
+						item["custom_pure_qty"],
+						None,
+					)
+				]
+			)
+			for part_batch, part_qty, part_pure_qty, part_warehouse in parts:
+				transfer_rows.append(
+					{
+						"item_code": item["item_code"],
+						"qty": part_qty,
+						"custom_pure_qty": part_pure_qty,
+						"batch_no": part_batch,
+						"s_warehouse": part_warehouse or replacement["warehouse"],
+						"t_warehouse": item["s_warehouse"],
+					}
+				)
+		transfer = create_material_transfer_work_order(
+			lender,
+			_get_original_material_transfer(lender.name),
+			transfer_rows,
+			lender_owner,
+		)
+	except frappe.ValidationError as e:
+		_drop_last_message()
+		frappe.throw(
+			_(
+				"{0}'s gold for this order is held by {1}, which ran on it. Giving {1} its "
+				"own gold back failed: {2}"
+			).format(_owner_label(owner_customer), frappe.bold(lender.name), str(e)),
+			title=_("Could not take the gold back from {0}").format(lender.name),
+		)
+
+	if not _mwo_needs_settlement(lender):
+		frappe.db.set_value(
+			"Manufacturing Work Order",
+			lender.name,
+			{"snc_requirement": "Not Need", "snc_done": 1},
+		)
+	return {
+		"lender": lender.name,
+		"make_receive": (receive or {}).get("docname")
+		if isinstance(receive, dict)
+		else receive,
+		"transfer": transfer,
+	}
+
+
+def _drop_last_message():
+	"""Drop the message a caught ``frappe.throw`` queued, so only the re-thrown one shows."""
+	if getattr(frappe.local, "message_log", None):
+		frappe.local.message_log.pop()
 
 
 def _owner_label(owner_customer):
@@ -481,10 +871,116 @@ def _other_purity_notes(owner_customer, row, warehouses):
 	return notes, covered
 
 
-def _no_owner_stock_message(owner_customer, row, warehouses=None):
+def _batch_balances_everywhere(batch_nos, item_code, company):
+	"""``{(batch_no, warehouse): qty}`` over EVERY warehouse of ``company`` (WO, karigar,
+	subcontractor, store) -- the same consumable balance as ``_consumable_batch_qty_map``."""
+	result = {}
+	now_dt = now_datetime()
+	for start in range(0, len(batch_nos or []), 500):
+		chunk = batch_nos[start : start + 500]
+		placeholders = ", ".join(["%s"] * len(chunk))
+		rows = frappe.db.sql(
+			f"""
+			select sbe.batch_no, sbe.warehouse, coalesce(sum(sbe.qty), 0) as qty
+			from `tabSerial and Batch Entry` sbe
+			join `tabWarehouse` wh on wh.name = sbe.warehouse
+			where sbe.batch_no in ({placeholders}) and sbe.item_code = %s
+				and wh.company = %s and sbe.docstatus = 1
+				and sbe.type_of_transaction in ('Inward', 'Outward')
+				and sbe.posting_datetime <= %s
+			group by sbe.batch_no, sbe.warehouse
+			""",
+			(*chunk, item_code, company, now_dt),
+			as_dict=True,
+		)
+		for row in rows:
+			result[(row.batch_no, row.warehouse)] = flt(row.qty, 3)
+	return result
+
+
+def _owner_holdings_elsewhere(owner_customer, item_codes, store_warehouses, company):
+	"""``[(item_code, warehouse, qty, [work orders])]`` -- the owner's stock of ``item_codes``
+	outside the store Raw Material warehouses, with the work orders whose reservations hold
+	it there (WO warehouses)."""
+	store = set(store_warehouses or [])
+	found = []
+	for item_code in item_codes:
+		batches = _owner_batch_names(owner_customer, item_code)
+		if not batches:
+			continue
+		totals = {}
+		for (_batch_no, warehouse), qty in _batch_balances_everywhere(
+			batches, item_code, company
+		).items():
+			if warehouse not in store:
+				totals[warehouse] = flt(totals.get(warehouse, 0) + qty, 3)
+		held = {warehouse: qty for warehouse, qty in totals.items() if qty > 0}
+		if not held:
+			continue
+		holders = {}
+		for holder in _active_sre_holders(batches, item_code):
+			if holder.warehouse in held and holder.mwo:
+				holders.setdefault(holder.warehouse, set()).add(holder.mwo)
+		for warehouse, qty in sorted(held.items(), key=lambda h: -h[1]):
+			found.append(
+				(item_code, warehouse, qty, sorted(holders.get(warehouse, ())))
+			)
+	return found
+
+
+def _elsewhere_notes(owner_customer, row, warehouses, company, is_finding):
+	"""Message sentences on the owner's same item (and, for metal, same-colour other
+	purities) in every other warehouse of the company -- WO/WIP, karigar, subcontractor --
+	with the work order holding it."""
+	item_codes = [row["item_code"]]
+	if not is_finding:
+		required_label = _get_purity_label(row["item_code"])
+		for purity_label in PURITY_PRIORITY:
+			if purity_label != required_label:
+				item_codes += _get_gold_items_for_purity(purity_label, row["item_code"])
+	unit = "" if is_finding else " g"
+	lines, held_by_orders = [], False
+	for item_code, warehouse, qty, orders in _owner_holdings_elsewhere(
+		owner_customer, item_codes, warehouses, company
+	):
+		line = "{0}: {1}{2}".format(warehouse, fmt3(qty), unit)
+		if item_code != row["item_code"]:
+			line += " " + _("of {0}").format(frappe.bold(item_code))
+		if orders:
+			held_by_orders = True
+			# One batch can sit under many work orders' reservations: name a few.
+			names = ", ".join(orders[:3])
+			if len(orders) > 3:
+				names += " " + _("and {0} more").format(len(orders) - 3)
+			line += " " + _("(held by {0})").format(names)
+		lines.append(line)
+	if not lines:
+		return [
+			_("{0} holds no {1} in any other warehouse either.").format(
+				_owner_label(owner_customer), frappe.bold(row["item_code"])
+			)
+		]
+	notes = [
+		_("Elsewhere, outside the store Raw Material warehouses: {0}.").format(
+			"; ".join(lines)
+		)
+	]
+	if held_by_orders:
+		notes.append(
+			_(
+				"Gold in another work order is taken back only when that order ran on it as "
+				"borrowed gold, it is the same item, and its own gold can be given back to it; "
+				"otherwise receive it from that work order first."
+			)
+		)
+	return notes
+
+
+def _no_owner_stock_message(owner_customer, row, warehouses=None, company=None):
 	"""Why Create SNC cannot settle ``row``: what it needs, what the owner holds in each store
-	Raw Material warehouse (and, for metal, of other purities), and what to do. ``warehouses``
-	are SNC's source warehouses; without them no stock is looked up."""
+	Raw Material warehouse (and, for metal, of other purities), and -- given ``company``, for a
+	customer -- in every other warehouse, with the work order holding it; and what to do.
+	``warehouses`` are SNC's source warehouses; without them no stock is looked up."""
 	owner = _owner_label(owner_customer)
 	item = frappe.bold(row["item_code"])
 	need = flt(row["qty"], 3)
@@ -517,6 +1013,10 @@ def _no_owner_stock_message(owner_customer, row, warehouses=None):
 				"Part of it is held by a Stock Reservation Entry or by another row of this "
 				"settlement."
 			)
+		)
+	if warehouses is not None and company and owner_customer:
+		notes.extend(
+			_elsewhere_notes(owner_customer, row, warehouses, company, is_finding)
 		)
 
 	if is_finding:
@@ -1411,11 +1911,20 @@ def _item_template(item_code):
 
 
 def _get_item_purity(item_code):
-	# Read the Metal Purity attribute directly instead of frappe.get_doc("Item", …),
-	# which loads the whole Item document — every child table, including a ~59ms
-	# Design-Attribute-Multiselect load — just to scan for one attribute row. This
-	# helper is called once per receivable gold row, so on a multi-row settlement the
-	# same Item was fetched several times (the "redundant doc fetch" the profile flagged).
+	"""Metal purity % that pure weight is computed with.
+
+	The Metal Purity attribute value's ``purity_percentage`` -- the figure the Stock Entry
+	hook stamps ``custom_pure_qty`` with and Metal Conversions converts by. 24KT's value
+	"99.9" carries 100 there: 24KT is fine gold. Reading the attribute TEXT instead gave
+	99.9, so 2.5 g of 22KT (pure 2.294) took 2.294 / 0.999 = 2.296 g of 24KT (MAT-STE-74394)
+	and the two legs no longer balanced in pure weight.
+	"""
+	purity = get_purity_percentage(item_code) if item_code else None
+	if purity:
+		return flt(purity)
+
+	# No purity_percentage on the attribute value: fall back to its text (one column, not
+	# the whole Item document), then to the item code.
 	attribute_value = frappe.db.get_value(
 		"Item Variant Attribute",
 		{"parent": item_code, "attribute": "Metal Purity"},
@@ -1426,14 +1935,6 @@ def _get_item_purity(item_code):
 			return flt(attribute_value)
 		except (TypeError, ValueError):
 			pass
-
-		purity = frappe.db.get_value(
-			"Attribute Value",
-			attribute_value,
-			"custom_purity_percentage",
-		)
-		if purity:
-			return flt(purity)
 
 	# Purity is the 4th segment of both M-G-22KT-91.75-Y and F-G-22KT-91.75-Y-BA-...
 	try:

@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
+from frappe.utils import flt
 
 from jewellery_erpnext.customer_subcontracting.sub_utils import snc
 
@@ -422,3 +423,66 @@ class TestSNCSplitBatches(IntegrationTestCase):
 		self.assertEqual(len(lanes), 1)
 		self.assertIsNotNone(lanes.pop())
 		self.assertEqual(result["target_batch"], "TARGET-22")
+
+	# ---- purity: the master's purity_percentage, 24KT "99.9" = 100 (MAT-STE-74394) ----
+
+	def _purity_lookup(self, percentage, attribute_text):
+		"""Stub get_purity_percentage and the attribute-text read behind _get_item_purity."""
+		self.stack.enter_context(
+			patch.object(snc, "get_purity_percentage", return_value=percentage)
+		)
+		real_get_value = frappe.db.get_value
+
+		def get_value(*args, **kwargs):
+			if args and args[0] == "Item Variant Attribute":
+				return attribute_text
+			return real_get_value(*args, **kwargs)
+
+		self.stack.enter_context(
+			patch.object(frappe.db, "get_value", side_effect=get_value)
+		)
+
+	def test_purity_is_the_masters_purity_percentage(self):
+		# Attribute Value "99.9" carries purity_percentage 100: the Stock Entry hook stamps a
+		# 24KT row's pure qty = qty, and Metal Conversions converts 24KT as fine gold.
+		self._purity_lookup(100.0, "99.9")
+		self.assertEqual(snc._get_item_purity(GOLD_24), 100.0)
+
+	def test_purity_falls_back_to_the_attribute_text(self):
+		self._purity_lookup(None, "91.75")
+		self.assertEqual(snc._get_item_purity(GOLD_22), 91.75)
+
+	def test_purity_falls_back_to_the_item_code_last(self):
+		self._purity_lookup(None, None)
+		self.assertEqual(snc._get_item_purity("M-G-18KT-75.4-P"), 75.4)
+
+	def test_22kt_from_24kt_takes_the_fine_weight(self):
+		# MWO-KGJPL-EA01661-001-3-91.75-Y-01: 2.5 g of 22KT is 2.294 g pure, so it takes
+		# 2.294 g of the customer's 24KT -- not 2.294 / 0.999 = 2.296 g.
+		self._stock(["B16"], {("B16", RM): 15.0})
+		self.stack.enter_context(
+			patch.object(
+				snc,
+				"_get_gold_items_for_purity",
+				side_effect=lambda purity, item: [GOLD_24] if purity == "24KT" else [],
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				snc,
+				"get_purity_percentage",
+				side_effect=lambda item: {GOLD_24: 100.0, GOLD_22: 91.75}[item],
+			)
+		)
+		pure = flt(2.5 * snc._get_item_purity(GOLD_22) / 100, 3)
+		self.assertEqual(pure, 2.294)
+		found = snc.find_owner_rm_warehouse(
+			OWNER,
+			GOLD_22,
+			pure,
+			search_different_purity=True,
+			warehouses=[RM],
+			allocated={},
+			allow_split=True,
+		)
+		self.assertEqual((found["item_code"], found["qty"]), (GOLD_24, 2.294))
