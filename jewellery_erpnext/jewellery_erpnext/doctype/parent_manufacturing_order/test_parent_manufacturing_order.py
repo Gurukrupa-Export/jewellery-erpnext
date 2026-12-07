@@ -5092,11 +5092,16 @@ class TestPMOMaterialRequestRole(UnitTestCase):
 			patch(
 				f"{PMO_MODULE}.tracking_bom_is_draft", return_value=tracking_bom_draft
 			),
+			# onload also offers Create Refinery Work Order, which reads the Manufacturer.
+			patch(
+				"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo.can_create_refinery_work_order",
+				return_value=False,
+			),
 		):
 			ParentManufacturingOrder.onload(pmo)
-		key, value = pmo.set_onload.call_args.args
-		self.assertEqual(key, "can_create_material_request")
-		return value
+		values = dict(call.args for call in pmo.set_onload.call_args_list)
+		self.assertIn("can_create_material_request", values)
+		return values["can_create_material_request"]
 
 	def test_form_shows_the_button_on_a_submitted_pmo_to_an_allowed_user(self):
 		self.assertTrue(self._onload(docstatus=1, allowed=True))
