@@ -785,6 +785,7 @@ class RefiningEntry(Document):
 		metal, not stock this company bought.
 		"""
 		se = frappe.new_doc("Stock Entry")
+		apply_refining_naming_series(se)
 		se.stock_entry_type = "Material Receipt"
 		se.purpose = "Material Receipt"
 		se.company = self.company
