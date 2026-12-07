@@ -2380,12 +2380,13 @@ class TestCurrentOperationGuardDraftIndex(IntegrationTestCase):
 	def setUpClass(cls):
 		_warm_frappe_caches()
 
-	def _drafts_with_index(self, index_name, probe_error=None):
+	def _drafts_with_index(self, index_name, probe_error=None, extra=()):
 		indexes = [
 			("PRIMARY", "name", 1, 0),
 			("parent", "parent", 1, 1),
 			("modified", "modified", 1, 1),
 			("manufacturing_operation_index", "manufacturing_operation", 1, 1),
+			*extra,
 		]
 		if index_name:
 			indexes.append((index_name, "manufacturing_work_order", 1, 1))
@@ -2465,6 +2466,40 @@ class TestCurrentOperationGuardDraftIndex(IntegrationTestCase):
 		self._assert_locking_read(
 			*self._drafts_with_index("manufacturing_work_order_index")
 		)
+
+	def test_composite_index_led_by_the_column_is_used(self):
+		"""gurukrupa-uat registers add_jewellery_perf_indexes: where its eiro_mwo_docstatus_idx
+		(manufacturing_work_order, docstatus) exists, migrate adds no single-column index."""
+		composite = (
+			("eiro_mwo_docstatus_idx", "manufacturing_work_order", 1, 1),
+			("eiro_mwo_docstatus_idx", "docstatus", 2, 1),
+		)
+		self._assert_locking_read(*self._drafts_with_index(None, extra=composite))
+		self.assertTrue(
+			any("eiro_mwo_docstatus_idx" in q for q in self.statements), self.statements
+		)
+
+	def test_single_column_index_is_preferred_to_a_composite(self):
+		composite = (
+			("eiro_mwo_docstatus_idx", "manufacturing_work_order", 1, 1),
+			("eiro_mwo_docstatus_idx", "docstatus", 2, 1),
+		)
+		self._assert_locking_read(
+			*self._drafts_with_index("manufacturing_work_order_index", extra=composite)
+		)
+		self.assertFalse(
+			any("eiro_mwo_docstatus_idx" in q for q in self.statements), self.statements
+		)
+
+	def test_index_not_led_by_the_column_is_not_used(self):
+		other = (
+			("eiro_parent_mop_idx", "parent", 1, 1),
+			("eiro_parent_mop_idx", "manufacturing_work_order", 2, 1),
+		)
+		_drafts, log_error = self._drafts_with_index(None, extra=other)
+		self.assertEqual(len(self.statements), 1)
+		self.assertNotIn("FORCE INDEX", self.statements[0])
+		log_error.assert_called_once()
 
 	def test_missing_index_falls_back_to_one_plain_read_and_one_error_log(self):
 		_drafts, log_error = self._drafts_with_index(None)

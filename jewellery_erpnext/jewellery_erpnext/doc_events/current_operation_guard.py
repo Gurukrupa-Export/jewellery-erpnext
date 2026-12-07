@@ -836,17 +836,41 @@ def _previous_operations(mops):
 
 
 def _draft_index_name():
-	"""Name of the single-column index on ``manufacturing_work_order`` (``search_index`` in the
-	Employee IR Operation JSON), or ``None``. Frappe 16 names it ``<field>_index``, older versions
-	used the bare column name, so resolve it by column rather than by a hard-coded name.
+	"""Name of the index on ``manufacturing_work_order`` (``search_index`` in the Employee IR
+	Operation JSON), or ``None``. Frappe 16 names it ``<field>_index``, older versions used the
+	bare column name, so resolve it by column rather than by a hard-coded name.
+
+	A single-column index is preferred. Failing that, a non-unique index whose FIRST column is
+	``manufacturing_work_order`` is used: migrate counts any such index as the ``search_index``
+	and then adds none, so a site that already has ``add_jewellery_perf_indexes``'
+	``eiro_mwo_docstatus_idx`` (manufacturing_work_order, docstatus) never gets the single-column
+	one. Reads keyed on the leading column are just as covered there (InnoDB secondary entries
+	carry the primary key); a docstatus change also moves that index's entry, which can only make
+	the NOWAIT read report busy (a retry), never miss a row.
 	"""
 	try:
 		index = frappe.db.get_column_index(
 			EIR_OPERATION_TABLE, EIR_OPERATION_MWO_COLUMN
 		)
+		if index:
+			return index.get("Key_name")
+		leading = sorted(
+			r.get("Key_name")
+			for r in frappe.db.sql(
+				f"""SHOW INDEX FROM `{EIR_OPERATION_TABLE}`
+					WHERE Column_name = BINARY "{EIR_OPERATION_MWO_COLUMN}"
+						AND Seq_in_index = 1
+						AND Non_unique = 1
+						AND Index_type != 'FULLTEXT'
+					""",
+				as_dict=True,
+			)
+			or ()
+			if r.get("Key_name")
+		)
 	except Exception:
 		return None
-	return index.get("Key_name") if index else None
+	return leading[0] if leading else None
 
 
 _logged_missing_index = False
