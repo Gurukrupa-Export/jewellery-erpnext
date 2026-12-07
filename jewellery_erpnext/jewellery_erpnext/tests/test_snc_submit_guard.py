@@ -963,7 +963,7 @@ class TestSncFindingSettlement(IntegrationTestCase):
 		# Receive, so nothing is booked and the MWO stays "Need".
 		received = [_receive_row(F_ITEM, 2.5, "Central WO", None, "B-REG-F")]
 		patches = {}
-		with patch.object(snc, "_owner_store_qty", return_value=0.0) as store_qty:
+		with patch.object(snc, "_owner_store_holdings", return_value={}) as store_qty:
 			with self.assertRaises(frappe.ValidationError) as ctx:
 				self._run(self._mwo(), received, 1, patches=patches)
 		message = str(ctx.exception)
@@ -979,6 +979,45 @@ class TestSncFindingSettlement(IntegrationTestCase):
 		patches["trigger_make_receive"].assert_not_called()
 		patches["create_repack_metal_conversion"].assert_not_called()
 		patches["create_material_transfer_work_order"].assert_not_called()
+
+	def test_same_item_split_over_two_warehouses_moves_each_part_from_its_own(self):
+		# MWO-KGJPL-EA05130-001-1-91.75-Y-01: the customer's 10.048 g of 22KT sat as 8.399 g in
+		# Model Making RM + 1.649 g in Pre Polish RM. Same item, so no conversion: one
+		# transfer row per part, each from its own warehouse; the receive lands in the first.
+		received = [_receive_row(M_ITEM, 10.048, "Central WO", None, "B-REG-M")]
+		source = {
+			"batch_no": "CUST-15-A",
+			"item_code": M_ITEM,
+			"warehouse": "Model Making RM",
+			"qty": 10.048,
+			"sources": [
+				{"batch_no": "CUST-15-A", "warehouse": "Model Making RM", "qty": 8.399},
+				{"batch_no": "CUST-14-A", "warehouse": "Pre Polish RM", "qty": 1.649},
+			],
+		}
+		_, patches = self._run(self._mwo(), received, 1, find_owner_batch=source)
+		patches["find_owner_rm_warehouse"].assert_not_called()
+		patches["create_repack_metal_conversion"].assert_not_called()
+		receive_items = patches["trigger_make_receive"].call_args.kwargs[
+			"receive_items"
+		]
+		self.assertEqual([r["t_warehouse"] for r in receive_items], ["Model Making RM"])
+		rows = patches["create_material_transfer_work_order"].call_args[0][2]
+		self.assertEqual(
+			[
+				(r["batch_no"], r["qty"], r["s_warehouse"], r["t_warehouse"])
+				for r in rows
+			],
+			[
+				("CUST-15-A", 8.399, "Model Making RM", "Central WO"),
+				("CUST-14-A", 1.649, "Pre Polish RM", "Central WO"),
+			],
+		)
+		self.assertAlmostEqual(
+			sum(r["custom_pure_qty"] for r in rows),
+			received[0]["custom_pure_qty"],
+			places=6,
+		)
 
 	def test_metal_and_finding_rows_settle_in_one_receive_and_one_transfer(self):
 		received = [
@@ -1300,7 +1339,11 @@ class TestSncHardening(IntegrationTestCase):
 	def test_no_owner_stock_message_names_need_available_and_the_rule(self):
 		with patch.object(
 			snc, "_item_template", side_effect=_template_of
-		), patch.object(snc, "_owner_store_qty", return_value=0.5) as store_qty:
+		), patch.object(
+			snc, "_owner_store_holdings", return_value={"Store A": 0.5}
+		) as store_qty, patch.object(
+			snc, "_other_purity_store_holdings", return_value=[]
+		), patch.object(snc, "_get_item_purity", return_value=91.75):
 			finding = snc._no_owner_stock_message(
 				"GJCU0009",
 				_receive_row(F_ITEM, 1.25, "Waxing WO", None, "B"),
@@ -1315,17 +1358,78 @@ class TestSncHardening(IntegrationTestCase):
 		self.assertIn(F_ITEM, finding)
 		self.assertIn("Customer GJCU0009", finding)
 		self.assertIn("to settle 1.250", finding)
-		self.assertIn("(available: 0.500)", finding)
+		self.assertIn("(available: 0.500; Store A: 0.500)", finding)
 		self.assertIn("does not repack metal into a finding", finding)
 		self.assertIn("Inward the finding", finding)
 		self.assertIn(
 			"No available stock for Regular Stock to settle 2.000 g of", metal
 		)
-		self.assertIn("(available in store Raw Material warehouses: 0.500 g)", metal)
+		self.assertIn(
+			"(available in store Raw Material warehouses: 0.500 g; Store A: 0.500 g)",
+			metal,
+		)
 		self.assertIn("findings are never repacked into metal", metal)
 		self.assertNotIn("does not repack metal into a finding", metal)
+		self.assertNotIn("Stock Reservation Entry", metal)  # 0.5 g < 2 g: simply short
 		self.assertNotIn("(available", bare)  # no warehouses: no balance looked up
 		self.assertEqual(store_qty.call_count, 2)
+
+	def _metal_message(self, holdings, other_purities, qty=10.048):
+		"""The no-stock message for ``qty`` g of 22KT, as MWO-KGJPL-EA05130-001-1-91.75-Y-01
+		got it: ``holdings`` the owner's 22KT per store warehouse, ``other_purities``
+		``[(item, purity, {warehouse: qty})]``."""
+		with patch.object(
+			snc, "_item_template", side_effect=_template_of
+		), patch.object(
+			snc, "_owner_store_holdings", return_value=holdings
+		), patch.object(
+			snc, "_other_purity_store_holdings", return_value=other_purities
+		), patch.object(
+			snc, "_get_item_purity", side_effect=lambda code: float(code.split("-")[3])
+		):
+			return snc._no_owner_stock_message(
+				"GJCU0009", _receive_row(M_ITEM, qty, "Central WO", None, "B"), ["S"]
+			)
+
+	def test_no_owner_stock_message_shows_other_purity_and_its_worth(self):
+		# 7 Dec: no 22KT left in store; 3.476 g of 24KT in RM Procurement, worth 3.785 g of
+		# 22KT -- not enough for 10.048 g, and the old message never mentioned it.
+		message = self._metal_message(
+			{}, [("M-G-24KT-99.9-Y", 99.9, {"RM Procurement": 3.476})]
+		)
+		self.assertIn("(available in store Raw Material warehouses: 0.000 g)", message)
+		self.assertIn("Other purities of Customer GJCU0009", message)
+		self.assertIn(
+			"3.476 g of <strong>M-G-24KT-99.9-Y</strong> in RM Procurement "
+			"(= 3.785 g of M-G-22KT-91.75-Y)",
+			message,
+		)
+		self.assertNotIn("one warehouse only", message)
+		self.assertNotIn("Stock Reservation Entry", message)
+
+	def test_no_owner_stock_message_says_a_conversion_needs_one_warehouse(self):
+		# 5.0 g of 24KT in each of two stores is worth 10.888 g of 22KT in all, 5.444 g in
+		# each: a conversion draws from one warehouse, so it cannot settle 10.048 g.
+		message = self._metal_message(
+			{}, [("M-G-24KT-99.9-Y", 99.9, {"Store A": 5.0, "Store B": 5.0})]
+		)
+		self.assertIn(
+			"A conversion draws from one warehouse only: bring "
+			"<strong>M-G-24KT-99.9-Y</strong> together",
+			message,
+		)
+		self.assertNotIn("Stock Reservation Entry", message)
+
+	def test_no_owner_stock_message_flags_reserved_stock(self):
+		# Enough 22KT is on hand (the same item is drawn from any number of warehouses), so
+		# what blocked it is a reservation or another row of the same run.
+		message = self._metal_message(
+			{"Model Making RM": 8.399, "Pre Polish RM": 1.649}, []
+		)
+		self.assertIn(
+			"10.048 g; Model Making RM: 8.399 g, Pre Polish RM: 1.649 g)", message
+		)
+		self.assertIn("held by a Stock Reservation Entry", message)
 
 
 # ---- D6: the conversion lane on SNC's Repack-Metal Conversion -----------
