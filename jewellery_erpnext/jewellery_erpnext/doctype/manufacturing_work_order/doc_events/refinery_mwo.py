@@ -421,6 +421,19 @@ def _post_source_outward_logs(se, source):
 		create_mop_log_for_stock_transfer_to_mo(voucher, out, is_synced=True, outward=True)
 
 
+def _post_refinery_inward_logs(se):
+	"""Put the moved material on the Refinery Work Order's operation. A Material Transfer to
+	Department stays out of the MOP Settings reservation gate, so the Stock Entry's own submit
+	writes no MOP Log; without this the refinery operation's balance stays empty, and both PMO
+	Close (refinery_material_left) and Work Order Refining read that balance."""
+	from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
+		create_mop_log_for_stock_transfer_to_mo,
+	)
+
+	for row in se.get("items") or []:
+		create_mop_log_for_stock_transfer_to_mo(se, row, is_synced=True, outward=False)
+
+
 @frappe.whitelist()
 def transfer_to_refinery_mwo(refinery_mwo, source_mwos):
 	"""Move the full current balance of each of ``source_mwos`` into ``refinery_mwo``: one
@@ -437,15 +450,31 @@ def transfer_to_refinery_mwo(refinery_mwo, source_mwos):
 		frappe.throw(_("{0} is not a submitted Refinery Work Order.").format(refinery_mwo))
 	if not refinery.manufacturing_operation:
 		frappe.throw(_("{0} has no operation to receive into.").format(refinery_mwo))
+	# The PMO row is the control lock (lock_order: parent control row first), as for its
+	# Material Requests and Close: a second transfer of the same work order, by another user
+	# or another click, waits here until the first commits.
+	frappe.db.get_value(
+		"Parent Manufacturing Order",
+		refinery.manufacturing_order,
+		"name",
+		for_update=True,
+	)
 	target_warehouse = _refinery_target_warehouse(refinery.department)
-	already = {r.source_mwo for r in refinery.get("refinery_source_mwos") or []}
 
 	entries = []
 	for name in source_mwos:
-		if name in already:
+		# A locking read: it sees a transfer committed while this request waited, which this
+		# transaction's older REPEATABLE READ snapshot does not.
+		transferred_to = frappe.db.get_value(
+			"Refinery Source MWO",
+			{"source_mwo": name, "parenttype": "Manufacturing Work Order"},
+			"parent",
+			for_update=True,
+		)
+		if transferred_to:
 			frappe.throw(
 				_("{0} has already been transferred to {1}.").format(
-					frappe.bold(name), frappe.bold(refinery.name)
+					frappe.bold(name), frappe.bold(transferred_to)
 				)
 			)
 		source = frappe.get_doc("Manufacturing Work Order", name)
@@ -477,6 +506,7 @@ def transfer_to_refinery_mwo(refinery_mwo, source_mwos):
 		se.save()
 		se.submit()
 		_post_source_outward_logs(se, source)
+		_post_refinery_inward_logs(se)
 
 		row = refinery.append(
 			"refinery_source_mwos",
