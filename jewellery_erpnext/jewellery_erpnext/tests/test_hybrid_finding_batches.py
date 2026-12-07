@@ -34,7 +34,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
 	main_slip_inject as msi,
 )
 from jewellery_erpnext.jewellery_erpnext.tests import (
-	_child_batch_fakes as namespace,
+	test_create_child_batches_namespace as namespace,
 )
 
 GK_EXPORT = "GJCU0009"
@@ -250,24 +250,18 @@ class TestRules(_Case):
 				frappe._dict(finding_category="Chains", finding_sub_category=None),
 			]
 		)
-		with ExitStack() as _stack:
-			_stack.enter_context(
-				patch.object(H, "has_settings_capability", return_value=True)
-			)
-			_stack.enter_context(
-				patch.object(H, "get_customer_gold_settings", return_value=settings)
-			)
+		with (
+			patch.object(H, "has_settings_capability", return_value=True),
+			patch.object(H, "get_customer_gold_settings", return_value=settings),
+		):
 			rules = H.get_hybrid_finding_rules()
 		self.assertEqual(rules, RULES)
 
 	def test_an_unmigrated_site_has_no_rules(self):
-		with ExitStack() as _stack:
-			_stack.enter_context(
-				patch.object(H, "has_settings_capability", return_value=False)
-			)
-			settings = _stack.enter_context(
-				patch.object(H, "get_customer_gold_settings")
-			)
+		with (
+			patch.object(H, "has_settings_capability", return_value=False),
+			patch.object(H, "get_customer_gold_settings") as settings,
+		):
 			self.assertEqual(H.get_hybrid_finding_rules(), {})
 		settings.assert_not_called()
 
@@ -688,32 +682,17 @@ class TestRefCustomerOnBatches(_Case):
 		)
 		today = MagicMock()
 		today.today.return_value = datetime(2026, 10, 6)
-		with ExitStack() as _stack:
-			_stack.enter_context(
-				patch.object(batch_rename, "get_year_code", return_value="2F")
-			)
-			_stack.enter_context(
-				patch.object(batch_rename, "get_next_serial", return_value="01")
-			)
-			_stack.enter_context(
-				patch.object(batch_rename, "_source_row_rate", return_value=0.0)
-			)
-			# create=True: kggk_prod's batch_rename has no receipt-type lookup.
-			_stack.enter_context(
-				patch.object(
-					batch_rename,
-					"get_customer_gold_receipt_type",
-					return_value=None,
-					create=True,
-				)
-			)
-			_stack.enter_context(
-				patch.object(batch_rename.frappe, "new_doc", side_effect=new_doc)
-			)
-			_stack.enter_context(
-				patch.object(batch_rename.frappe.db, "exists", return_value=False)
-			)
-			_stack.enter_context(patch.object(batch_rename, "datetime", today))
+		with (
+			patch.object(batch_rename, "get_year_code", return_value="2F"),
+			patch.object(batch_rename, "get_next_serial", return_value="01"),
+			patch.object(batch_rename, "_source_row_rate", return_value=0.0),
+			patch.object(
+				batch_rename, "get_customer_gold_receipt_type", return_value=None
+			),
+			patch.object(batch_rename.frappe, "new_doc", side_effect=new_doc),
+			patch.object(batch_rename.frappe.db, "exists", return_value=False),
+			patch.object(batch_rename, "datetime", today),
+		):
 			batch_rename.create_parent_batches(doc)
 
 		self.assertEqual(len(inserted), 1)
@@ -724,36 +703,23 @@ class TestRefCustomerOnBatches(_Case):
 		table = namespace._BatchTable(
 			{row.batch_no for row in doc.items if row.batch_no}
 		)
-		with ExitStack() as _stack:
-			_stack.enter_context(
-				patch(
-					"frappe.new_doc",
-					side_effect=lambda doctype: namespace._FakeBatch(table),
-				)
-			)
-			_stack.enter_context(patch("frappe.db.sql", side_effect=table.sql))
-			_stack.enter_context(patch("frappe.db.exists", side_effect=table.exists))
-			_stack.enter_context(
-				patch.object(
-					batch_rename,
-					"get_batch_ref_customer_map",
-					side_effect=lambda names: {n: ref_customers.get(n) for n in names},
-				)
-			)
+		with (
+			patch(
+				"frappe.new_doc",
+				side_effect=lambda doctype: namespace._FakeBatch(table),
+			),
+			patch("frappe.db.sql", side_effect=table.sql),
+			patch("frappe.db.exists", side_effect=table.exists),
+			patch.object(
+				batch_rename,
+				"get_batch_ref_customer_map",
+				side_effect=lambda names: {n: ref_customers.get(n) for n in names},
+			),
+		):
 			batch_rename.create_child_batches(doc)
 		return table.minted
 
-	def test_a_process_loss_keeps_the_ref_customer_of_its_source(self):
-		source = "GJCU0009-2F09-M-G-22KT-91.75-Y-03-A"
-		doc = namespace._entry(
-			[namespace._consume("c1", source), namespace._produce("p1")]
-		)
-		minted = self._mint_children(doc, {source: REF})
-		self.assertEqual([b.custom_ref_customer for b in minted], [REF])
-
-	def test_a_process_loss_over_two_ref_customers_is_left_blank(self):
-		"""kggk_prod mints a lane's children from the whole lane (no per-row run source), so
-		a loss entry drawing two end customers' batches in one lane cannot pose as either."""
+	def test_each_process_loss_keeps_the_ref_customer_of_its_own_source(self):
 		first = "GJCU0009-2F09-M-G-22KT-91.75-Y-03-A"
 		second = "GJCU0009-2F09-M-G-22KT-91.75-Y-04"
 		doc = namespace._entry(
@@ -765,7 +731,7 @@ class TestRefCustomerOnBatches(_Case):
 			]
 		)
 		minted = self._mint_children(doc, {first: REF, second: OTHER_REF})
-		self.assertEqual([b.custom_ref_customer for b in minted], [None, None])
+		self.assertEqual([b.custom_ref_customer for b in minted], [REF, OTHER_REF])
 
 	def test_a_conversion_of_one_ref_customers_material_keeps_it(self):
 		a = "GJCU0009-2F09-M-G-24KT-99.9-Y-12"

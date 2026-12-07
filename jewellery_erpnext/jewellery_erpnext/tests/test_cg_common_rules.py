@@ -76,9 +76,6 @@ class _SncCase(IntegrationTestCase):
 
 		with ExitStack() as stack:
 			for name, value in targets.items():
-				if not hasattr(snc, name):
-					# kggk_prod's create_snc has no lender / source-warehouse / template step.
-					continue
 				patches[name] = stack.enter_context(
 					patch.object(snc, name, return_value=value)
 				)
@@ -216,9 +213,8 @@ class TestCommonCustomerGoodsRules(_SncCase):
 		received = [fx.receive_row(fx.GOLD_22KT, 5.0, batch_customer=None)]
 		with self.assertRaises(frappe.ValidationError) as raised:
 			self._create_snc(_outwork_mwo(), received, None)
-		# kggk_prod's create_snc throws its own "No available stock for <owner>" message.
-		self.assertIn("No available stock", str(raised.exception))
-		# Stopped before anything was received, transferred or marked done.
+		self.assertIn("owner stock short", str(raised.exception))
+		# Stopped in pass 1: nothing received, transferred or marked done.
 		self.patches["trigger_make_receive"].assert_not_called()
 		self.patches["create_material_transfer_work_order"].assert_not_called()
 		self.patches["set_value"].assert_not_called()

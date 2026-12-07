@@ -130,9 +130,6 @@ class _Case(IntegrationTestCase):
 			"_get_item_purity": lambda *a, **k: 91.75,
 			"_elsewhere_notes": lambda *a, **k: [],
 		}.items():
-			if not hasattr(snc, name):
-				# kggk_prod's create_snc has no lender / source-warehouse / template step.
-				continue
 			mocks[name] = self.enter(patch.object(snc, name, side_effect=effect))
 		mocks["set_value"] = self.enter(patch.object(snc.frappe.db, "set_value"))
 		return snc.create_snc(mwo.name), mocks

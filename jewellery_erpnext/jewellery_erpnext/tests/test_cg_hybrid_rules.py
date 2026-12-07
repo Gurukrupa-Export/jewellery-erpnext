@@ -269,15 +269,48 @@ class TestHybridRules(hfb._Case):
 			run(other_item)
 		self.assertIn(other_grade, str(raised.exception))
 
-	def test_HY_customer_gold_flag_kept_outside_settlement(self):
-		"""``for_settlement=False`` keeps the plain Customer Gold flag on a Hybrid order; only
-		settlement-need applies the Hybrid rule. kggk_prod has no lender path yet, so this pins
-		the parameter for a future caller."""
+	def test_HY_lender_keeps_customer_gold_flag(self):
+		"""Lender paths keep the plain Customer Gold flag on a Hybrid order: a Hybrid lender
+		with Customer Gold = Yes holding its own customer's gold has nothing to lend, and the
+		gold it returns keeps that owner. Only settlement-need applies the Hybrid rule."""
 		order = _hybrid_order(is_customer_gold=1)
-		with patch("frappe.db.get_value", return_value=order):
-			mwo = frappe._dict(name="MWO-HYBRID", manufacturing_order=PMO_NAME)
-			self.assertEqual(snc._is_customer_gold(mwo, for_settlement=False), 1)
-			self.assertEqual(snc._is_customer_gold(mwo), 0)
+		lender = _mwo(name="MWO-HYBRID-LENDER")
+		held = [
+			dict(_held(fx.GOLD_22KT, CUSTOMER), batch_no="B-OWN"),
+		]
+
+		def get_value(doctype, *args, **kwargs):
+			if doctype == "Parent Manufacturing Order":
+				return order
+			if doctype == "Manufacturing Operation":
+				return "In Progress"
+			return None
+
+		with ExitStack() as stack:
+			hfb._site(stack, attributes=ATTRIBUTES)
+			stack.enter_context(patch("frappe.db.get_value", side_effect=get_value))
+			# The Customer Gold flag as the lender paths read it, and as settlement reads it.
+			self.assertEqual(snc._is_customer_gold(lender, for_settlement=False), 1)
+			self.assertEqual(snc._is_customer_gold(lender), 0)
+			stack.enter_context(
+				patch.object(snc, "_owner_batch_names", return_value=["B-OWN"])
+			)
+			stack.enter_context(
+				patch.object(
+					snc,
+					"_active_sre_holders",
+					return_value=[frappe._dict(mwo=lender.name)],
+				)
+			)
+			stack.enter_context(patch("frappe.get_all", return_value=[lender.name]))
+			stack.enter_context(patch.object(snc, "_get_mwo", return_value=lender))
+			stack.enter_context(
+				patch.object(snc, "_get_receivable_gold_rows", return_value=held)
+			)
+			lenders = snc._owner_lenders(
+				_mwo(name="MWO-BORROWER"), CUSTOMER, fx.GOLD_22KT
+			)
+		self.assertEqual(lenders, [])
 
 	# ---- HY07 / HY12 / HY13: customer material forces settlement --------------------------
 	def test_HY07_customer_metal_forces_settlement(self):

@@ -1423,6 +1423,8 @@ def get_item_details(args, for_update=False):
 	)
 
 
+#: May submit a customer-diamond order's Material Request for a grade other than the one ordered.
+#: Created by ``patches.add_mr_diamond_substitution_fields``.
 DIAMOND_SUBSTITUTION_APPROVER_ROLE = "Diamond Substitution Approver"
 
 

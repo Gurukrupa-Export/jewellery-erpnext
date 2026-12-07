@@ -202,9 +202,6 @@ class TestOutworkRules(IntegrationTestCase):
 			"_lock_and_recheck_settled": lambda *a, **k: None,
 		}
 		for name, effect in mocks.items():
-			if not hasattr(snc, name):
-				# kggk_prod's create_snc has no lender / source-warehouse / template step.
-				continue
 			self.enter(patch.object(snc, name, side_effect=effect))
 		for name in (
 			"trigger_make_receive",
@@ -212,8 +209,6 @@ class TestOutworkRules(IntegrationTestCase):
 			"create_material_transfer_work_order",
 			"_swap_with_lender",
 		):
-			if not hasattr(snc, name):
-				continue
 			self.enter(
 				patch.object(
 					snc, name, side_effect=lambda *a, n=name, **k: booked.append(n)
@@ -222,8 +217,8 @@ class TestOutworkRules(IntegrationTestCase):
 		self.enter(patch.object(snc.frappe.db, "set_value"))
 		with self.assertRaises(frappe.ValidationError) as raised:
 			snc.create_snc(self.work.name)
-		# kggk_prod's create_snc names the owner, not the item.
 		self.assertIn("No available stock", str(raised.exception))
+		self.assertIn(fx.GOLD_22KT, str(raised.exception))
 		self.assertEqual(booked, [])
 
 	def test_OW10_customer_diamond_invalid_flow_blocked(self):
