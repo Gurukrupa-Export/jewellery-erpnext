@@ -434,6 +434,9 @@ class RefiningEntry(Document):
 			)
 		if self.source_purchase_order:
 			self.before_submit_po_receipt()
+			if not self.parent_refining_entry:
+				# The processing copy shares the PO but receives nothing.
+				self.validate_po_receipt_against_kggk()
 			return
 		# Build the consolidated Material Items at submit for the types that source from
 		# other documents, so an API-created entry (which never scanned) still has rows.
@@ -623,9 +626,13 @@ class RefiningEntry(Document):
 	# marks the PO received, and the normal refining lifecycle (Receive Materials ->
 	# Classify -> ... -> Transfer) runs on it unchanged.
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def set_from_kggk_purchase_order(self, purchase_order):
 		"""Fill this draft from KGGK's ``purchase_order``: PO details, customer, materials."""
+		# Called as a document method, which only needs read (every user has it on Refining
+		# Entry); it calls KGGK with this site's stored key, so only a user who may fill the
+		# entry may run it.
+		self.check_permission("create" if self.is_new() else "write")
 		if self.docstatus != 0:
 			frappe.throw(_("Only a draft Refining Entry can be filled from a Purchase Order."))
 		if cint(self.is_external):
@@ -773,6 +780,46 @@ class RefiningEntry(Document):
 			)
 		self.validate_customer_block()
 		self.validate_variant_restriction()
+
+	def validate_po_receipt_against_kggk(self):
+		"""Receive exactly what KGGK's Purchase Order sends. Material Items stay editable after
+		Get Items, and on this submit KGGK marks every line of the PO received, so a row
+		changed or added here would book material KGGK never sent."""
+		data = frappe._dict(kggk_po.fetch_refining_po(self.source_purchase_order) or {})
+		received_by = data.get("gk_refining_entry")
+		if received_by and received_by != self.name:
+			frappe.throw(
+				_(
+					"KGGK Purchase Order {0} is already received by Refining Entry {1}."
+				).format(
+					frappe.bold(self.source_purchase_order), frappe.bold(received_by)
+				)
+			)
+
+		def totals(rows):
+			out = {}
+			for row in rows:
+				code = row.get("item_code")
+				out[code] = flt(flt(out.get(code)) + flt(row.get("qty")), 3)
+			return out
+
+		sent = totals(data.get("materials") or [])
+		entered = totals(self.material_items)
+		differ = [
+			_("{0}: KGGK sent {1}, entered {2}").format(
+				frappe.bold(code), flt(sent.get(code), 3), flt(entered.get(code), 3)
+			)
+			for code in sorted(set(sent) | set(entered), key=lambda c: c or "")
+			if flt(sent.get(code), 3) != flt(entered.get(code), 3)
+		]
+		if differ:
+			frappe.throw(
+				_(
+					"Material Items do not match KGGK Purchase Order {0}. Use Get Items from "
+					"KGGK Purchase Order again.<br>{1}"
+				).format(frappe.bold(self.source_purchase_order), "<br>".join(differ)),
+				title=_("KGGK Purchase Order"),
+			)
 
 	def create_po_receipt_se(self):
 		"""One Material Receipt of the KGGK material into the refining warehouse.
