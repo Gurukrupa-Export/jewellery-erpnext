@@ -127,6 +127,13 @@ frappe.ui.form.on("Parent Manufacturing Order", {
 				);
 			});
 		}
+		// Set by the server's onload: submitted, not on Hold or Closed, and the user holds a
+		// role from Jewellery Settings. The server methods check the role again.
+		if (frm.doc.docstatus == 1 && frm.doc.__onload?.can_create_material_request) {
+			frm.add_custom_button(__("Create Material Request"), () =>
+				create_material_request_for_pending_raw_materials(frm)
+			);
+		}
 	},
 
 	customer(frm) {
@@ -226,6 +233,36 @@ frappe.ui.form.on("Parent Manufacturing Order", {
 		}
 	},
 });
+
+const PMO_METHOD =
+	"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order";
+
+// Requests every raw material of the updated BOM still pending, at its full pending qty. The
+// server works the pending qty out afresh and says so when nothing is left.
+function create_material_request_for_pending_raw_materials(frm) {
+	frappe.call({
+		method: `${PMO_METHOD}.create_pmo_material_request`,
+		args: { pmo_name: frm.doc.name },
+		freeze: true,
+		freeze_message: __("Creating Material Request..."),
+		callback: (r) => {
+			if (r.exc) return;
+			// One request per item type, as on PMO submit, so there can be several.
+			const links = r.message
+				.map((name) => frappe.utils.get_form_link("Material Request", name, true))
+				.join(", ");
+			// Reload first so the PMO already lists the request under Connections, and the
+			// reload cannot clear the message.
+			frm.reload_doc().then(() =>
+				frappe.msgprint({
+					title: __("Material Request Created"),
+					message: __("{0} created for the pending raw materials of this PMO.", [links]),
+					indicator: "green",
+				})
+			);
+		},
+	});
+}
 
 // The section break plus every field in it: hiding the break alone leaves the fields reachable if
 // anything later re-renders them, and the list is short enough to be exact.
@@ -402,9 +439,13 @@ function request_message(detail) {
 	const destination = departments.length
 		? frappe.utils.comma_or(departments)
 		: `<b>${__("a Close / Hold Request Department")}</b>`;
+	// MOP Settings > Close Department (Manufacturing Plan & Management when it is empty).
+	const close_department = `<b>${frappe.utils.escape_html(
+		(detail && detail.close_department) || __("the Close Department")
+	)}</b>`;
 	return __(
-		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or Manufacturing Plan & Management (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in Manufacturing Plan & Management with no metal.",
-		[destination]
+		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or {1} (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in {1} with no metal.",
+		[destination, close_department]
 	);
 }
 
@@ -522,6 +563,12 @@ function ask_close_with_stock(frm, plan, reject) {
 	const stopped = (plan.stopped || []).length
 		? `<p>${__("The Stopped Material Requests {0} are re-opened first.", [plan.stopped.join(", ")])}</p>`
 		: "";
+	const issued = (plan.issued || []).length
+		? `<p>${__(
+				"Material Requests {0} issued stock to work orders, which has already come back by their own entries: their Stock Entries are left as they are and they are only closed.",
+				[plan.issued.join(", ")]
+		  )}</p>`
+		: "";
 	const dialog = new frappe.ui.Dialog({
 		title: __("Close: cancel Stock Entries first"),
 		fields: [
@@ -536,6 +583,7 @@ function ask_close_with_stock(frm, plan, reject) {
 						"Date"
 					)}</th></tr></thead><tbody>${rows}</tbody></table>` +
 					stopped +
+					issued +
 					`<p>${__(
 						"It is on Hold until then. If a cancel fails it stays on Hold with what was done, and Close carries on from there."
 					)}</p>`,
