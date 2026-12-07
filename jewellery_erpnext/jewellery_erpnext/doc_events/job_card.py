@@ -1,7 +1,6 @@
 import frappe
 from frappe import _
 from frappe.model.mapper import get_mapped_doc
-from frappe.query_builder import CustomFunction
 from frappe.query_builder.custom import ConstantColumn
 from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import flt, get_link_to_form
@@ -24,25 +23,22 @@ def validate(self, method):
 	add_qc_params(self)
 
 	# Set Employee and Workstation From Operations
-	try:
-		self.workstation = (
-			frappe.db.get_value("Operation", self.operation, "workstation")
-			or self.operation
-		)
-		data = frappe.db.get_value(
-			"Workstation",
-			self.workstation,
-			["workstation_type", "employee"],
-			as_dict=True,
-		)
+	# An Operation without a Workstation record is allowed: skip the defaults. This used
+	# to be a blanket `except Exception: pass`, which also hid real errors.
+	self.workstation = (
+		frappe.db.get_value("Operation", self.operation, "workstation")
+		or self.operation
+	)
+	data = frappe.db.get_value(
+		"Workstation", self.workstation, ["workstation_type", "employee"], as_dict=True
+	)
+	if data:
 		if data.get("workstation_type"):
 			self.workstation_type = data.get("workstation_type")
 		if not self.employee and data.get("employee"):
 			self.append(
 				"employee", {"employee": data.get("employee"), "completed_qty": 1}
 			)
-	except Exception as e:
-		pass
 
 	# Set Wax Weigt In Tree Making And Casting Doctypes
 	set_waxing_weight(self)
@@ -639,8 +635,6 @@ def get_external_in_weight(self):
 	external_in_weight_data = query.run(as_dict=True)
 	if external_in_weight_data:
 		metal_item = "M"
-		diamond_item = "D"
-		gemstone_item = "G"
 		finding_item = "F"
 		# in_gold_weight = in_diamond_weight = in_gemstone_weight = in_finding_weight = in_other_weight = 0
 		for item in external_in_weight_data:
@@ -813,7 +807,6 @@ def get_return_stock(self):
 		html_content = frappe.render_template(
 			table_html, {"data": return_stock_html, "table_type": "External In Weight"}
 		)
-		total_in = sum(i.get("required_qty") / 5 for i in self.items)
 		total_returned = sum(i.get("gross_wt") / 5 for i in return_stock_html)
 		self.return_balance = self.total_in_gross_weight - (
 			self.out_gross_weight + total_returned
@@ -1028,30 +1021,6 @@ def get_wastages_from_prev_combined_jc(self):
 
 
 def get_totals(self):
-	JobCardInternalTransferItem = frappe.qb.DocType("Job Card Internal Transfer Item")
-
-	query = (
-		frappe.qb.from_(JobCardInternalTransferItem)
-		.select(
-			IfNull(Sum(JobCardInternalTransferItem.gross_wt), 0).as_(
-				"internal_in_gross_wt"
-			),
-			IfNull(Sum(JobCardInternalTransferItem.net_wt), 0).as_(
-				"internal_in_net_wt"
-			),
-		)
-		.where(
-			(JobCardInternalTransferItem.docstatus == 1)
-			& (JobCardInternalTransferItem.to_job_card == self.name)
-			& (
-				JobCardInternalTransferItem.from_job_card.isnotnull()
-				| JobCardInternalTransferItem.from_combine_job_card.isnotnull()
-			)
-		)
-	)
-
-	internal_in_weights = query.run(as_dict=True)
-
 	# set_total_in_weight_fields(self, internal_in_weights[0]['internal_in_gross_wt'])
 	set_total_out_weight_fields(self)
 	self.balance_gross = self.total_in_gross_weight - self.total_out_gross_weight
@@ -1457,9 +1426,6 @@ def make_stock_return(source_name, target_doc=None):
 		target.set_missing_values()
 		target.set_stock_entry_type()
 
-		wo_allows_alternate_item = frappe.db.get_value(
-			"Work Order", target.work_order, "allow_alternative_item"
-		)
 		target.items = []
 		# for item in target.items:
 		# 	item.allow_alternative_item = int(
@@ -1541,9 +1507,6 @@ def make_additional_stock_entry(source_name, target_doc=None):
 		target.set_missing_values()
 		target.set_stock_entry_type()
 		target.from_job_card = ""
-		wo_allows_alternate_item = frappe.db.get_value(
-			"Work Order", target.work_order, "allow_alternative_item"
-		)
 		target.items = []
 		# for item in target.items:
 		# 	item.allow_alternative_item = int(

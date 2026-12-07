@@ -17,13 +17,19 @@ class CustomStockReconciliation(StockReconciliation):
 
 		def _changed(item):
 			if item.current_serial_and_batch_bundle:
-				bundle_data = frappe.get_all(
+				bundle_rows = frappe.get_all(
 					"Serial and Batch Bundle",
 					filters={"name": item.current_serial_and_batch_bundle},
 					fields=["total_qty as qty", "avg_rate as rate"],
-				)[0]
+				)
+				if not bundle_rows:
+					frappe.throw(
+						_("Row {0}: Serial and Batch Bundle {1} not found.").format(
+							item.idx, item.current_serial_and_batch_bundle
+						)
+					)
 
-				self.calculate_difference_amount(item, bundle_data)
+				self.calculate_difference_amount(item, bundle_rows[0])
 				return True
 
 			inventory_dimensions_dict = {}
