@@ -576,6 +576,13 @@ class TestCompanyOrdersTakeOnlyCompanyStock(_FifoCase):
 		)
 		self.assertEqual(lanes, {COMPANY_GOLD: ("Regular Stock", None)})
 
+	def test_a_repair_job_still_finds_the_repaired_pieces_gold(self):
+		"""Repair Unpack books the piece's gold as the customer's; the repair job may draw it."""
+		lanes = self._gold(
+			[(CUSTOMER_GOLD, 6.106)], order=self._company_order(order_type="Repair")
+		)
+		self.assertIn(CUSTOMER_GOLD, lanes)
+
 	def test_a_hybrid_finding_still_draws_its_customers_batch(self):
 		"""Hybrid findings are the customer's on a company-gold order; no company-only refusal."""
 		hybrid = frappe._dict(customer=CUSTOMER, ref_customer=None, pmo=PMO)
@@ -622,6 +629,15 @@ class TestCompanyOnlyVariants(unittest.TestCase):
 	def test_no_order_is_not_judged(self):
 		self.assertFalse(row_ownership.pmo_requires_company_stock(None, "M"))
 		self.assertFalse(row_ownership.pmo_requires_company_stock(frappe._dict(), "M"))
+
+	def test_a_repair_order_keeps_metal_and_findings_open(self):
+		"""The repaired piece's own gold is the customer's on a repair order with the box clear."""
+		repair = frappe._dict(self.COMPANY, order_type="Repair")
+		self.assertFalse(row_ownership.pmo_requires_company_stock(repair, "M"))
+		self.assertFalse(row_ownership.pmo_requires_company_stock(repair, "F"))
+		# Diamonds and gemstones were company-only on repairs before, and still are.
+		self.assertTrue(row_ownership.pmo_requires_company_stock(repair, "D"))
+		self.assertTrue(row_ownership.pmo_requires_company_stock(repair, "G"))
 
 	def test_customer_goods_only_stays_strict_for_stones(self):
 		"""The allowance (company metal for a customer's) still applies to metal and findings."""

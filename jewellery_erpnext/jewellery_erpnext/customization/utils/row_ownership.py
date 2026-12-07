@@ -85,6 +85,9 @@ STRICT_CUSTOMER_GOODS_VARIANTS = ("D", "G")
 #: findings were left out here, and the finished pieces were then priced as customer gold.
 COMPANY_ONLY_VARIANTS = ("M", "F", "D", "G")
 
+#: Parent Manufacturing Order.order_type of a repair; see :func:`pmo_requires_company_stock`.
+REPAIR_ORDER_TYPE = "Repair"
+
 
 def pmo_requires_customer_goods(pmo_data, variant_of):
 	"""True when a row of this variant letter may draw ONLY the order customer's own goods.
@@ -103,12 +106,20 @@ def pmo_requires_company_stock(pmo_data, variant_of):
 	The other half of :func:`pmo_requires_customer_goods`: a metal, finding, diamond or gemstone
 	row (:data:`COMPANY_ONLY_VARIANTS`) on an order that does NOT say the customer supplied it.
 	``pmo_data`` must be a real order -- a row that names none is not judged here.
+
+	A repair order is the exception for metal and findings: the piece being repaired is the
+	customer's, so its own gold comes back as Customer Goods (Repair Unpack) on an order whose
+	customer-gold box is clear (PMO-KGJPL-EA02144-006-0004, GJCU0009). Those keep the behaviour
+	they had before metal and findings were added here; diamonds and gemstones are unchanged.
 	"""
-	return (
-		bool(pmo_data)
-		and variant_of in COMPANY_ONLY_VARIANTS
-		and not pmo_expects_customer_goods(pmo_data, variant_of)
-	)
+	if not pmo_data or variant_of not in COMPANY_ONLY_VARIANTS:
+		return False
+	if (
+		variant_of not in STRICT_CUSTOMER_GOODS_VARIANTS
+		and pmo_data.get("order_type") == REPAIR_ORDER_TYPE
+	):
+		return False
+	return not pmo_expects_customer_goods(pmo_data, variant_of)
 
 
 def pmo_expects_customer_goods(pmo_data, variant_of):

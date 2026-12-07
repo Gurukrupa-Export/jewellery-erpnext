@@ -371,6 +371,7 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 					"is_customer_material",
 					"customer",
 					"manufacturer",
+					"order_type",
 				],
 				as_dict=1,
 			)
