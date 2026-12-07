@@ -5595,6 +5595,7 @@ def issued_operation_chain(holder):
 	issue.department = EIR_DEPARTMENT
 	issue.operation = EIR_OPERATION
 	issue.employee = EIR_EMPLOYEE
+	issue.manufacturer = "Shubh"
 	issue.scan_mwo = mo.manufacturing_work_order
 	scan_mwo_eir(issue)
 	issue.save()
@@ -5622,6 +5623,7 @@ def _receive(chain, mwo):
 	doc.department = EIR_DEPARTMENT
 	doc.operation = EIR_OPERATION
 	doc.employee = EIR_EMPLOYEE
+	doc.manufacturer = "Shubh"
 	doc.append(
 		"employee_ir_operations",
 		{
