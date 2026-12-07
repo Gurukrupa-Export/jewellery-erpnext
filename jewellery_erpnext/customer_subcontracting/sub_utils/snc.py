@@ -5,6 +5,7 @@ from erpnext.stock.doctype.batch.batch import get_batch_qty
 from frappe import _
 from frappe.utils import cint, flt, now_datetime
 
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
 	get_batch_ref_customer_map,
 	hybrid_settlement_context,
@@ -287,6 +288,9 @@ def create_snc(mwo):
 	receive_items = [
 		dict(row, t_warehouse=source["warehouse"]) for row, source, _convert in plan
 	]
+	# C-09a: every naming counter this settlement mints, before the Make Receive cancels its
+	# reservations and locks its Bins (nothing is submitted before this point).
+	_prelock_settlement_counters(mwo)
 	created["make_receive"] = trigger_make_receive(
 		mwo, receive_items[0]["t_warehouse"], receive_items=receive_items
 	)
@@ -354,13 +358,40 @@ def create_snc(mwo):
 	return created
 
 
+def _prelock_settlement_counters(mwo):
+	"""Take the naming counter of every Stock Entry type ``create_snc`` mints, before the
+	Make Receive cancels its reservations and locks its Bins.
+
+	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row
+	and one closing Material Transfer (WORK ORDER). Today all three share ``MAT-STE-``,
+	which the Make Receive takes first and the later ones re-enter. Once Stock Entry naming
+	is sharded per type, each type has its own counter, and the conversion and transfer
+	counters would be taken while the Make Receive's Bins are held. Pinning them all here,
+	sorted, keeps the canonical order (naming counters, then Bins). Over-covers the
+	conversions on a run that needs none, which only holds an idle counter a little longer.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.lock_order import (
+		preallocate_series_for_docs,
+		series_stubs,
+	)
+
+	preallocate_series_for_docs(
+		*series_stubs(
+			mwo.company,
+			"Material Receive (WORK ORDER)",
+			"Repack-Metal Conversion",
+			"Material Transfer (WORK ORDER)",
+		)
+	)
+
+
 def _owner_label(owner_customer):
 	return "Customer {0}".format(owner_customer) if owner_customer else "Regular Stock"
 
 
 def _no_owner_stock_message(owner_customer, row):
 	message = _("No available stock for {0} to settle {1} g of {2}.").format(
-		_owner_label(owner_customer), flt(row["qty"], 3), frappe.bold(row["item_code"])
+		_owner_label(owner_customer), fmt3(row["qty"]), frappe.bold(row["item_code"])
 	)
 	if _item_template(row["item_code"]) == FINDING_TEMPLATE:
 		message += " " + _(
@@ -1071,14 +1102,16 @@ def _submit_consuming_stock_entry(se):
 		if not item.get("s_warehouse") or not item.get("batch_no"):
 			continue
 		key = (item.item_code, item.batch_no, item.s_warehouse)
-		needed[key] = flt(needed.get(key, 0)) + flt(item.qty, 3)
+		# Rounded as it adds up: 0.1 + 0.2 is 0.30000000000000004, which a balance of 0.3
+		# would fail ("need 0.300, have 0.300").
+		needed[key] = flt(flt(needed.get(key, 0)) + flt(item.qty, 3), 3)
 	for (item_code, batch_no, warehouse), qty in needed.items():
 		available = _consumable_batch_qty(batch_no, item_code, warehouse)
 		if available < qty:
 			frappe.throw(
 				_(
 					"Not enough stock of batch {0} ({1}) in {2}: need {3}, have {4}."
-				).format(batch_no, item_code, warehouse, qty, available)
+				).format(batch_no, item_code, warehouse, fmt3(qty), fmt3(available))
 			)
 	se.submit()
 
