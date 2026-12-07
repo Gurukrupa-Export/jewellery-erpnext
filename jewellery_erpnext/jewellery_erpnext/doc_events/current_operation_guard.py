@@ -178,6 +178,16 @@ RECEIVABLE_STATUSES = ("On Hold", "WIP", "QC Completed")
 ISSUE_BLOCKED_TRANSIT = ("In-Transit", "Revert")
 EIR_CANCELLABLE_ISSUE_STATUSES = ("WIP", "QC Pending", "QC Completed", "On Hold")
 REVERT = "Revert"
+# GEPL's CAD / CAM scan exceptions (employee_ir.js ``scan_mwo``), mirrored here so the guard does
+# not refuse what the scanner offers. A CAD work order's first operation is created with its
+# ``operation`` already set to the department (``manufacturing_work_order.create_manufacturing_
+# operation``), so an Issue in these departments does not require a blank ``operation``; and a
+# "CAD Updation" Receive is scanned without matching the operation's employee.
+OPERATION_PRESET_ISSUE_DEPARTMENTS = (
+	"Computer Aided Designing - GEPL",
+	"Computer Aided Manufacturing - GEPL",
+)
+ANY_EMPLOYEE_RECEIVE_OPERATIONS = ("CAD Updation",)
 
 
 def is_reverted(status, department_ir_status=None):
@@ -1321,11 +1331,14 @@ def _state_problem(doc, prof, idx, mop, mwo, m):
 		holder_taken = (
 			m.employee if doc.get("subcontracting") == "Yes" else m.subcontractor
 		)
+		operation_preset = (
+			cstr(doc.get("department")) in OPERATION_PRESET_ISSUE_DEPARTMENTS
+		)
 		if (
 			status != "Not Started"
 			or not _same(m.department, doc.get("department"))
 			or transit in ISSUE_BLOCKED_TRANSIT
-			or m.operation
+			or (m.operation and not operation_preset)
 			or holder_taken
 		):
 			return _(
@@ -1342,7 +1355,11 @@ def _state_problem(doc, prof, idx, mop, mwo, m):
 			problems.append(_("department {0}").format(_b(m.department)))
 		if not _same(m.operation, doc.get("operation")):
 			problems.append(_("operation {0}").format(_b(m.operation)))
-		if doc.get("employee") and not _same(m.employee, doc.employee):
+		if (
+			doc.get("employee")
+			and cstr(doc.get("operation")) not in ANY_EMPLOYEE_RECEIVE_OPERATIONS
+			and not _same(m.employee, doc.employee)
+		):
 			problems.append(_("employee {0}").format(_b(m.employee)))
 		if (
 			doc.get("subcontracting") == "Yes"

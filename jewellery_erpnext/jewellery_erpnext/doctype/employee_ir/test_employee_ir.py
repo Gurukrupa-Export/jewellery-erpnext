@@ -1484,6 +1484,34 @@ class TestCurrentOperationGuardEmployeeIssueRule(IntegrationTestCase):
 	def test_operation_already_given_an_operation_is_refused(self):
 		self._refused(operation="Op-Previous")
 
+	def test_cad_and_cam_issues_accept_an_operation_already_set(self):
+		"""GEPL scan exception (employee_ir.js ``scan_mwo``): a CAD work order's first operation
+		is created with ``operation`` preset to its department, and the scanner issues it in the
+		CAD / CAM departments without requiring a blank operation."""
+		for department in (
+			"Computer Aided Designing - GEPL",
+			"Computer Aided Manufacturing - GEPL",
+		):
+			with self.subTest(department=department):
+				doc = _eir_doc("Issue", department=department)
+				self.assertEqual(
+					self._issue(doc, department=department, operation=department), []
+				)
+
+	def test_cad_issue_still_refuses_what_the_scanner_refuses(self):
+		department = "Computer Aided Designing - GEPL"
+		doc = _eir_doc("Issue", department=department)
+		for fields in (
+			{"status": "WIP"},
+			{"department_ir_status": "In-Transit"},
+			{"subcontractor": "SUP-1"},
+			{"department": "Dept-X"},
+		):
+			with self.subTest(**fields):
+				self._refused(
+					doc, **{"department": department, "operation": department, **fields}
+				)
+
 	def test_in_house_issue_refuses_an_operation_held_by_a_subcontractor(self):
 		self._refused(subcontractor="SUP-1")
 
@@ -1578,6 +1606,24 @@ class TestCurrentOperationGuardEmployeeReceiveRule(IntegrationTestCase):
 	def test_blank_header_employee_skips_the_employee_match(self):
 		doc = _eir_doc("Receive", employee=None)
 		self.assertEqual(self._receive(doc, employee="EMP-ANY"), [])
+
+	def test_cad_updation_receive_skips_the_employee_match(self):
+		"""GEPL scan exception (employee_ir.js ``scan_mwo``): a "CAD Updation" Receive is scanned
+		without matching the operation's employee."""
+		doc = _eir_doc("Receive", operation="CAD Updation")
+		self.assertEqual(
+			self._receive(doc, operation="CAD Updation", employee="EMP-X"), []
+		)
+
+	def test_cad_updation_receive_still_matches_the_rest(self):
+		doc = _eir_doc("Receive", operation="CAD Updation")
+		message = self._mismatch(
+			doc, status="Not Started", operation="CAD Updation", employee="EMP-X"
+		)
+		self.assertIn("status Not Started", message)
+		self.assertNotIn("employee", message)
+		message = self._mismatch(doc, operation="Op-X", employee="EMP-X")
+		self.assertIn("operation <strong>Op-X", message)
 
 	def test_subcontracting_receive_matches_the_subcontractor(self):
 		doc = _eir_doc(
