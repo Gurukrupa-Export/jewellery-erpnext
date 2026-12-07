@@ -150,6 +150,23 @@ def validate_customer_gold_batches(doc, method=None):
 
 	customer = doc.get("_customer")
 
+	# Every row's batch in one query instead of one per row.
+	batch_names = {
+		row.batch_no for row in doc.get("items") or [] if row.get("batch_no")
+	}
+	batch_map = (
+		{
+			b.name: b
+			for b in frappe.get_all(
+				"Batch",
+				filters={"name": ["in", list(batch_names)]},
+				fields=["name", "custom_customer", "custom_inventory_type"],
+			)
+		}
+		if batch_names
+		else {}
+	)
+
 	for row in doc.get("items") or []:
 		if not row.get("batch_no"):
 			frappe.throw(
@@ -159,12 +176,16 @@ def validate_customer_gold_batches(doc, method=None):
 				title=_("Batch Missing"),
 			)
 
-		batch = frappe.db.get_value(
-			"Batch",
-			row.batch_no,
-			["custom_customer", "custom_inventory_type"],
-			as_dict=True,
-		)
+		batch = batch_map.get(row.batch_no)
+		if batch is None:
+			# Not returned by the bulk query (missing, or matched only by the database's
+			# case-insensitive collation): look it up exactly as before.
+			batch = frappe.db.get_value(
+				"Batch",
+				row.batch_no,
+				["custom_customer", "custom_inventory_type"],
+				as_dict=True,
+			)
 		if not batch:
 			frappe.throw(
 				_("Row #{0}: Batch {1} does not exist.").format(
