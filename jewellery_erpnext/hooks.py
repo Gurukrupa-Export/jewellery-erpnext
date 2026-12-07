@@ -72,7 +72,6 @@ doctype_js = {
 	"Purchase Receipt": "public/js/doctype_js/purchase_receipt.js",
 	"Purchase Invoice": "public/js/doctype_js/purchase_invoice.js",
 	"Supplier Quotation": "public/js/doctype_js/supplier_quotation.js",
-	"Stock Reconciliation": "public/js/doctype_js/stock_reconciliation.js",
 	"Payment Entry": "public/js/doctype_js/payment_entry.js",
 	"Warehouse": "public/js/doctype_js/warehouse.js",
 }
@@ -194,6 +193,7 @@ doc_events = {
 		],
 	},
 	"Sales Order": {
+		"onload": "jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.onload",
 		"before_validate": [
 			# "jewellery_erpnext.jewellery_erpnext.customization.sales_order.sales_order.before_validate",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.before_validate",
@@ -247,6 +247,10 @@ doc_events = {
 	},
 	"Stock Entry": {
 		"validate": [
+			# No stock moves for a PMO on Hold or Closed. First, so nothing else runs for an
+			# entry that is refused anyway; validate never sees a cancel, so a Close's cancels
+			# go through.
+			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.refuse_stock_entry_while_blocked",
 			# Fills to_<dimension> from <dimension> on every row. Must be at `validate`, not
 			# `before_validate`: StockEntry.validate_warehouse() has not yet resolved
 			# t_warehouse there, and validate_customer_gold_receipt (last before_validate
@@ -261,6 +265,12 @@ doc_events = {
 			# the Stock Entry itself, never on the dozen cascades that mint one from
 			# another doctype's lifecycle -- see the module docstring.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_type.validate_stock_entry_type_permission",
+			# F5: a consuming row must draw the owner's material its PMO was placed on. At
+			# `validate` because before_validate's update_batches has by then allocated the
+			# batches this reads, and because the original on_submit wiring only complained
+			# after the stock had already moved. Restored here rather than by un-commenting
+			# its old call site, so the ordering against the other row rewriters is explicit.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.se_utils.validate_inventory_dimention",
 		],
 		"before_save": [_EOD_LOCK_VALIDATOR, _RECON_WINDOW_MOVEMENT_VALIDATOR],
 		"before_validate": [
@@ -278,6 +288,9 @@ doc_events = {
 			"jewellery_erpnext.customer_subcontracting.customer_gold_return.prepare_return_entry",
 		],
 		"before_submit": [
+			# An EOD "Unresolved" draft is diagnostic evidence: submitting it moves stock
+			# without relocating reservations or syncing MOP Logs. First, before any lock.
+			"jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.mop_eod_sync.refuse_unresolved_eod_draft_submit",
 			_EOD_LOCK_VALIDATOR,
 			_RECON_WINDOW_MOVEMENT_VALIDATOR,
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.prelock_bins",
@@ -307,6 +320,9 @@ doc_events = {
 			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.record_stock_movement",
 			# The Return event and its receipt allocation, for the configured return type.
 			"jewellery_erpnext.customer_subcontracting.customer_gold_return.record_return",
+			# A metal return or adjustment for a PMO with a Close / Hold request: its requester
+			# is told once the last of the work is back (queued after commit; no-op otherwise).
+			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.queue_ready_check_after_stock_entry",
 		],
 		"before_cancel": [
 			_EOD_LOCK_VALIDATOR,
@@ -431,10 +447,15 @@ doc_events = {
 	},
 	"Material Request": {
 		"before_validate": [
+			# A Material Request of a PMO on Hold or Closed cannot be saved or moved on.
+			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.refuse_material_request_while_blocked",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_validate",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.guard_non_system_manager_field_edits",
 		],
-		"before_update_after_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_update_after_submit",
+		"before_update_after_submit": [
+			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.refuse_material_request_while_blocked",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_update_after_submit",
+		],
 		"validate": "jewellery_erpnext.jewellery_erpnext.doc_events.material_request.create_stock_entry",
 		# F11: a customer-diamond order gets the grade it ordered, or an approved substitute.
 		"before_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.material_request.validate_customer_diamond_grade",
@@ -499,6 +520,10 @@ override_whitelisted_methods = {
 	# Core returns None when a title-link doctype's title_field is empty, which blanks the
 	# Link input until a page reload (Manufacturing Operation with no `operation`).
 	"frappe.desk.search.get_link_title": "jewellery_erpnext.jewellery_erpnext.doc_events.search.get_link_title",
+	"frappe.core.doctype.data_import.data_import.download_template": "jewellery_erpnext.jewellery_erpnext.doc_events.data_export.download_template",
+	# Single Variant "Create": reject Attribute Value "Not Allowed" combinations
+	# before the dialog closes, instead of only when the new item is saved.
+	"erpnext.controllers.item_variant.get_variant": "jewellery_erpnext.jewellery_erpnext.doc_events.item.get_variant",
 }
 
 override_doctype_class = {

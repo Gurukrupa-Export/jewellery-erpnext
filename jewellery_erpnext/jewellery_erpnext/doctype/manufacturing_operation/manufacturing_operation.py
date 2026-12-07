@@ -27,6 +27,7 @@ from jewellery_erpnext.customer_subcontracting.customer_goods_eligibility import
 from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils import (
 	carry_rates_from_source_batches,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import clear_kggk_source
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	get_available_qty_pcs_for_mop_item,
 	get_current_mop_balance_rows,
@@ -126,6 +127,13 @@ class ManufacturingOperation(Document):
 
 		if self.is_new():
 			return
+
+		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
+			validate_operation_hold,
+		)
+
+		# Hold here is the PMO's (Hold / Open / Close), not the timer's "On Hold".
+		validate_operation_hold(self)
 
 		self.set_start_finish_time()
 		# self.sync_weights_from_mop_log()
@@ -3654,6 +3662,8 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	# Copy subcategory-driven values captured on the Employee IR Receive into the
 	# configured BOM fields (Dynamic FG BOM Field Mapping).
 	_apply_fg_bom_dynamic_fields(new_bom, self)
+	# Last writer wins: a dynamic mapping may target the Source fields, so blank them after it.
+	clear_kggk_source(new_bom)
 
 	new_bom.flags.ignore_links = True
 
@@ -4159,7 +4169,7 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		)
 
 	precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
-	tolerance = _float_tolerance(precision)
+	tolerance = _receive_tolerance(precision)
 
 	# MWO-scoped fetch: every active SRE under this Manufacturing Work
 	# Order, regardless of which MOP it was created against. ERPNext's SRE
@@ -4605,12 +4615,29 @@ def _float_tolerance(precision=None):
 	return 10**-precision if precision else 0.0001
 
 
+def _receive_tolerance(precision=None):
+	"""Tolerance for the Make Receive Entry quantity checks: half a unit at the
+	float precision (0.0005 at precision 3).
+
+	``_float_tolerance`` is a FULL unit, which equals the smallest quantity the
+	system can hold, so a real 0.001 g reservation compared as zero
+	(``0.001 <= 0.001``) and the popup silently dropped it ("no receivable MOP
+	balance"), the validator accepted a 0.001 over-receive, and a 0.001 leftover
+	got no replacement SRE. Half a unit still absorbs binary float noise.
+	Employee IR loss handling keeps ``_float_tolerance``: its one-unit slack is
+	intentional.
+	"""
+	if precision is None:
+		precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
+	return 0.5 * 10**-precision if precision else 0.0001
+
+
 def _is_positive_qty(qty, tolerance=None):
 	"""True iff qty is strictly greater than the float tolerance.
 	Centralised so every zero-or-near-zero check uses the same rule and
 	never falls into the "Available Qty to Reserve is required" trap."""
 	if tolerance is None:
-		tolerance = _float_tolerance()
+		tolerance = _receive_tolerance()
 	return flt(qty) > tolerance
 
 
@@ -4639,7 +4666,7 @@ def _build_replacement_sre(original_sre, remaining_qty, sb_remaining=None):
 		get_available_qty_to_reserve,
 	)
 
-	tolerance = _float_tolerance()
+	tolerance = _receive_tolerance()
 
 	# Filter batch rows once; we use the filtered list for both the SRE check
 	# and the actual append loop to keep them in lockstep.
@@ -4672,6 +4699,14 @@ def _build_replacement_sre(original_sre, remaining_qty, sb_remaining=None):
 	new_sre.reservation_based_on = original_sre.reservation_based_on
 	new_sre.manufacturing_work_order = original_sre.manufacturing_work_order
 	new_sre.manufacturing_operation = original_sre.manufacturing_operation
+	# Carried forward, not re-derived: this is a RELOCATION of an existing reservation,
+	# so it keeps its link to the Stock Entry Detail it was created from. Dropping it
+	# here would strand every relocated SRE without a sub_setting_type source.
+	from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry import (
+		copy_sre_provenance,
+	)
+
+	copy_sre_provenance(original_sre, new_sre)
 
 	# has_batch_no / has_serial_no — required so ERPNext picks the right
 	# validation branch. Resolve from Item master (matches stock_entry.py:667).
@@ -4795,7 +4830,7 @@ def create_mr_wo_stock_entry(
 		frappe.throw(_("No warehouse found for warehouse type Raw Material"))
 
 	precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
-	tolerance = _float_tolerance(precision)
+	tolerance = _receive_tolerance(precision)
 
 	# ONE MWO-wide balance map shared by every row, built exactly the way
 	# `get_make_receive_entry_rows` builds the popup's — same function, same
