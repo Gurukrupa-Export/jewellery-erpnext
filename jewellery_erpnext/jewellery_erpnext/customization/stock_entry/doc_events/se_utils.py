@@ -18,6 +18,12 @@ from frappe import _
 # from frappe.query_builder.functions import CombineDatetime, Locate, Sum
 from frappe.utils import flt
 
+from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
+	batch_is_eligible,
+	get_batch_ownership_map,
+	hybrid_requirement,
+	shortfall_hint,
+)
 from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.subcontracting_utils import (
 	create_subcontracting_doc,
 )
@@ -40,7 +46,21 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.sample_goods import
 	SAMPLE_ALLOWED_SE_TYPES,
 	is_customer_sample_batch,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
+	refuse_customer_grade_diamond,
+)
 from jewellery_erpnext.utils import bulk_map
+
+#: Stock Entry types that consume a stone into work, where the customer-diamond-grade guard
+#: (OR06/OR07/HY06) applies. Returns (Material Receive (WORK ORDER)), issue-backs, repair and
+#: refining entries only move a stone already drawn, so they are never refused for its grade.
+GRADE_GUARDED_SE_TYPES = frozenset(
+	(
+		"Material Transfer (WORK ORDER)",
+		"Manufacture",
+		"Material Transfer For Manufacture",
+	)
+)
 
 # from jewellery_erpnext.utils import get_item_from_attribute
 
@@ -140,6 +160,12 @@ def validate_inventory_dimention(self, method=None):
 		["custom_inventory_type", "custom_customer"],
 	)
 
+	# PMO -> its hand-chosen diamond rows, checked for a customer-quality grade below. Only on
+	# entries that consume stone INTO work; a return, issue-back, repair or refining entry
+	# only moves a stone the order already holds, and refusing it would strand that stone.
+	grade_rows = {}
+	grade_guarded = self.get("stock_entry_type") in GRADE_GUARDED_SE_TYPES
+
 	for row in rows:
 		pmo_list = row.get("custom_parent_manufacturing_order") or header_pmo
 		inventory_type, customer = resolve_batch_ownership(
@@ -163,11 +189,20 @@ def validate_inventory_dimention(self, method=None):
 						"is_customer_material",
 						"customer",
 						"manufacturer",
+						"sales_type",
+						"diamond_grade",
 					],
 					as_dict=1,
 				)
 
 			pmo_data = pmo_cache[pmo]
+			if (
+				pmo_data
+				and chosen_here
+				and grade_guarded
+				and row_variant_of(row, item_map) == "D"
+			):
+				grade_rows.setdefault(pmo, []).append(row)
 			# A deleted or mistyped order is not this guard's business to report, and the
 			# original raised TypeError here by subscripting the None straight away.
 			if not pmo_data:
@@ -240,6 +275,12 @@ def validate_inventory_dimention(self, method=None):
 					soft=allow_substitution,
 					hard=strict,
 				)
+
+	# OR06/OR07/HY06: a company-diamond Outright or Hybrid order never draws a Customer Diamond
+	# Quality grade, whoever owns the batch (a Regular Stock stone of that grade passes every
+	# ownership check above). Hand-built entries only, like the diamond ownership refusals.
+	for pmo, diamond_rows in grade_rows.items():
+		refuse_customer_grade_diamond(pmo_cache[pmo], diamond_rows, pmo_name=pmo)
 
 
 def row_variant_of(row, item_map=None):
@@ -333,19 +374,22 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 	if pmo:
 		# ``or frappe._dict()``: a row pointing at a deleted order returns None here, and every
 		# ``.get`` below would then raise AttributeError instead of simply finding no flags.
-		customer_item_data = frappe.db.get_value(
-			"Parent Manufacturing Order",
-			pmo,
-			[
-				"is_customer_gold",
-				"is_customer_diamond",
-				"is_customer_gemstone",
-				"is_customer_material",
-				"customer",
-				"manufacturer",
-			],
-			as_dict=1,
-		) or frappe._dict()
+		customer_item_data = (
+			frappe.db.get_value(
+				"Parent Manufacturing Order",
+				pmo,
+				[
+					"is_customer_gold",
+					"is_customer_diamond",
+					"is_customer_gemstone",
+					"is_customer_material",
+					"customer",
+					"manufacturer",
+				],
+				as_dict=1,
+			)
+			or frappe._dict()
+		)
 	if not manufacturer_data.get(customer_item_data.get("manufacturer")):
 		manufacturer_data[customer_item_data.get("manufacturer")] = frappe.db.get_value(
 			"Manufacturer",
@@ -376,6 +420,15 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 		row.inventory_type = "Regular Stock"
 		row.customer = None
 
+	# Hybrid orders: a finding listed in Subcontracting Settings may come only from the order's
+	# own customer batch -- Customer Goods received for the PMO's Ref Customer (hybrid_findings).
+	# Set before the expected lane is captured below, so neither the "regular instead of
+	# customer goods" fallback nor the Regular Stock branch can ever take such a row.
+	hybrid = hybrid_requirement(self, row)
+	if hybrid:
+		row.inventory_type = "Customer Goods"
+		row.customer = hybrid.customer
+
 	if not row.inventory_type:
 		row.inventory_type = "Regular Stock"
 	# Prefetch the Batch fields read per batch in the loop below (custom_inventory_type
@@ -386,7 +439,10 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 	# so the ordinary Regular Stock path keeps issuing zero Batch queries; every reader
 	# is behind an ``and`` that short-circuits before touching an empty map.
 	batch_info = {}
-	if (
+	if hybrid:
+		# The same map plus the Ref Customer that batch_is_eligible reads.
+		batch_info = get_batch_ownership_map([batch.batch_no for batch in batch_data])
+	elif (
 		row.inventory_type in ["Customer Goods", "Customer Stock"]
 		or self.flags.only_regular_stock_allowed
 		or company_only
@@ -445,6 +501,9 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 			continue
 		# Diamond Conversion output is not eligible input for another Diamond Conversion.
 		if batch.batch_no in barred_batches:
+			continue
+		# A listed Hybrid finding draws only its customer's batch (see ``hybrid`` above).
+		if hybrid and not batch_is_eligible(batch_info.get(batch.batch_no), hybrid):
 			continue
 		if (
 			expected_type in ["Customer Goods", "Customer Stock"]
@@ -600,6 +659,8 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 		)
 		if row.get("manufacturing_operation"):
 			message += _("<br><b>Ref : {0}</b>").format(row.manufacturing_operation)
+		if hybrid:
+			message += "<br>" + shortfall_hint(hybrid)
 		if self.flags.throw_batch_error:
 			frappe.throw(message)
 			self.flags.throw_batch_error = False

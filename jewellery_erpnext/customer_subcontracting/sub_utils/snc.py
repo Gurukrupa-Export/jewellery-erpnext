@@ -5,6 +5,12 @@ from erpnext.stock.doctype.batch.batch import get_batch_qty
 from frappe import _
 from frappe.utils import cint, flt, now_datetime
 
+from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
+	HYBRID_SALES_TYPE,
+	get_batch_ref_customer_map,
+	hybrid_settlement_context,
+	is_own_hybrid_finding,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	create_mr_wo_stock_entry,
 	get_make_receive_entry_rows,
@@ -46,32 +52,70 @@ def _mwo_needs_settlement(mwo):
 	):
 		return False
 	pmo_is_customer_gold = _is_customer_gold(mwo)
+	rows = _get_receivable_gold_rows(mwo)
+	hybrid = _hybrid_finding_context(mwo, rows, pmo_is_customer_gold)
 	return any(
-		_row_needs_settlement(mwo, row, pmo_is_customer_gold)
-		for row in _get_receivable_gold_rows(mwo)
+		_row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid) for row in rows
 	)
 
 
-def _is_customer_gold(mwo):
-	return cint(
-		frappe.db.get_value(
-			"Parent Manufacturing Order", mwo.manufacturing_order, "is_customer_gold"
-		)
+def _hybrid_finding_context(mwo, rows, pmo_is_customer_gold):
+	"""Context for the Hybrid exemption in ``_row_needs_settlement``, or ``None``.
+
+	Built only where it can change an answer: a regular (not customer-gold) order holding a
+	customer-owned row. A customer-gold order already treats its own customer's batch as owned.
+	"""
+	if pmo_is_customer_gold:
+		return None
+	return hybrid_settlement_context(
+		mwo.manufacturing_order,
+		[row.get("item_code") for row in rows if row.get("batch_customer")],
 	)
 
 
-def _row_needs_settlement(mwo, row, pmo_is_customer_gold):
+def _is_customer_gold(mwo, for_settlement=True):
+	"""Whether the order's own customer's gold counts as owned (not borrowed) for SNC.
+
+	With ``for_settlement`` (where an order's own settlement need is decided): never on a
+	Hybrid order, where only the listed findings are the customer's (the
+	``is_own_hybrid_finding`` exemption), so customer metal is settled even when the
+	order carries Customer Gold = Yes.
+
+	A caller that only needs the plain Customer Gold flag (e.g. a lender path that keeps
+	a Hybrid order's gold with its owner) passes ``for_settlement=False``.
+	"""
+	pmo = frappe.db.get_value(
+		"Parent Manufacturing Order",
+		mwo.manufacturing_order,
+		["is_customer_gold", "sales_type"],
+		as_dict=True,
+	)
+	if not pmo:
+		return 0
+	if for_settlement and pmo.sales_type == HYBRID_SALES_TYPE:
+		return 0
+	return cint(pmo.is_customer_gold)
+
+
+def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	"""Decide whether an original transfer gold row must be settled by SNC.
 
 	A batch received under a "Customer Repair" voucher is never settled by SNC,
 	regardless of order type or batch ownership (business rule): repair gold is
 	returned as-is, so no owner gold is owed against it.
 
+	A Hybrid order's listed finding drawn from its own customer's batch (Customer Goods
+	received for the order's Ref Customer) is not borrowed either: ``hybrid_findings``
+	requires exactly that batch, so settling it would swap the customer's finding back out.
+	``hybrid`` is ``_hybrid_finding_context``.
+
 	Subcontracting order: settle whenever the borrowed gold is not the order
 	customer's own gold (covers other-customer gold and regular/company gold).
 	Regular order: settle only when a customer's gold was borrowed.
 	"""
 	if row.get("batch_voucher_type") == "Customer Repair":
+		return False
+	if is_own_hybrid_finding(hybrid, row):
 		return False
 	batch_customer = row.get("batch_customer")
 	if pmo_is_customer_gold:
@@ -163,10 +207,15 @@ def stamp_snc_requirement(doc, method=None):
 @frappe.whitelist()
 def create_snc(mwo):
 	mwo = _get_mwo(mwo)
+	_throw_if_already_settled(mwo.name, cint(getattr(mwo, "snc_done", 0)))
 	if not validate_button_visibility(mwo.name):
 		frappe.throw(
 			_("Create SNC is not available for this Manufacturing Work Order.")
 		)
+	# CM10: a second Create SNC on the same MWO that read it before the first one committed
+	# waits here on the row lock; once the first commits it sees snc_done and stops instead
+	# of settling the same borrowed gold twice.
+	_lock_and_recheck_settled(mwo.name)
 
 	original_transfer = _get_original_material_transfer(mwo.name)
 	pmo_is_customer_gold = _is_customer_gold(mwo)
@@ -178,10 +227,12 @@ def create_snc(mwo):
 	# Make Receive uses -- loss-adjusted, per current batch), so the replacement
 	# transfer mirrors the received rows row-for-row instead of copying the stale
 	# earliest Material Transfer.
+	receivable_rows = _get_receivable_gold_rows(mwo)
+	hybrid = _hybrid_finding_context(mwo, receivable_rows, pmo_is_customer_gold)
 	settle_rows = [
 		row
-		for row in _get_receivable_gold_rows(mwo)
-		if _row_needs_settlement(mwo, row, pmo_is_customer_gold)
+		for row in receivable_rows
+		if _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid)
 	]
 	if not settle_rows:
 		frappe.throw(_("No borrowed gold rows to settle found."))
@@ -375,6 +426,32 @@ def find_owner_rm_warehouse(
 	return None
 
 
+def _item_class(item_code):
+	"""The metal-vs-finding class of an item: its template (``Item.variant_of``), e.g. 'M' or
+	'F'. Not ``item_group``: purities of one metal must always convert into each other."""
+	return frappe.db.get_value("Item", item_code, "variant_of", cache=True)
+
+
+def _assert_same_item_class(source_item_code, target_item_code):
+	"""Create SNC repacks only within one class (metal of one purity into another, e.g. 24KT
+	into 22KT). Metal is never repacked into a finding, nor a finding into metal."""
+	source_class = _item_class(source_item_code)
+	target_class = _item_class(target_item_code)
+	if source_class != target_class:
+		frappe.throw(
+			_(
+				"Create SNC repacks only metal into metal or a finding into the same finding: "
+				"{0} ({1}) cannot be repacked into {2} ({3})."
+			).format(
+				frappe.bold(source_item_code),
+				source_class or _("no template"),
+				frappe.bold(target_item_code),
+				target_class or _("no template"),
+			),
+			title=_("Repack across metal and finding not allowed"),
+		)
+
+
 def create_repack_metal_conversion(
 	mwo,
 	original_transfer,
@@ -384,6 +461,7 @@ def create_repack_metal_conversion(
 	required_qty,
 	owner_customer=None,
 ):
+	_assert_same_item_class(source_batch["item_code"], required_item_code)
 	required_purity = _get_item_purity(required_item_code)
 	if not required_purity:
 		frappe.throw(
@@ -567,6 +645,13 @@ def _get_receivable_gold_rows(mwo, target_warehouse=None):
 				"s_warehouse": row.get("s_warehouse"),
 			}
 		)
+	# The end customer each batch was received for, for the Hybrid exemption in
+	# _row_needs_settlement. One read for all rows; nothing when no row has a batch.
+	ref_customers = get_batch_ref_customer_map(
+		[item["batch_no"] for item in receive_items]
+	)
+	for item in receive_items:
+		item["batch_ref_customer"] = ref_customers.get(item["batch_no"])
 	return receive_items
 
 
@@ -587,6 +672,30 @@ def trigger_make_receive(mwo, target_warehouse, receive_items=None):
 		request_id="SNC-"
 		+ hashlib.md5(f"{mwo.name}-{target_warehouse}".encode()).hexdigest()[:10],
 		target_warehouse=target_warehouse,
+	)
+
+
+def _throw_if_already_settled(mwo_name, snc_done):
+	"""Refuse a duplicate gold settlement (Create SNC) on an MWO already settled."""
+	if snc_done:
+		frappe.throw(
+			_(
+				"Gold Settlement is already done for Manufacturing Work Order {0}. "
+				"Create SNC cannot be run twice."
+			).format(frappe.bold(mwo_name)),
+			title=_("Duplicate Settlement"),
+		)
+
+
+def _lock_and_recheck_settled(mwo_name):
+	"""Row-lock the MWO and re-read ``snc_done`` (see ``create_snc``)."""
+	_throw_if_already_settled(
+		mwo_name,
+		cint(
+			frappe.db.get_value(
+				"Manufacturing Work Order", mwo_name, "snc_done", for_update=True
+			)
+		),
 	)
 
 

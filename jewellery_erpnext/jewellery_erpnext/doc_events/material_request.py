@@ -23,6 +23,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.material_request.utils.be
 from jewellery_erpnext.jewellery_erpnext.customization.material_request.utils.prefetch import (
 	mri_warehouse_map,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
+	refuse_customer_grade_diamond,
+)
 
 
 def _get_default_gemstone_item(manufacturer):
@@ -1417,4 +1420,84 @@ def get_item_details(args, for_update=False):
 			"sample_quantity": item.sample_quantity,
 			"expense_account": item.expense_account,
 		}
+	)
+
+
+DIAMOND_SUBSTITUTION_APPROVER_ROLE = "Diamond Substitution Approver"
+
+
+def validate_customer_diamond_grade(doc, method=None):
+	"""``before_submit``: a customer-diamond order gets the grade it ordered, or an approved substitute (F11).
+
+	KLHGX62F1119's PMO is a customer-diamond order for grade MH12A. Its diamond Material Request
+	was edited to the company's 6B before submit -- the customer was charged for a company stone
+	at a mark-up -- and nothing recorded who allowed it. On kg-gk 3 submitted Material Requests on
+	customer-diamond orders carry a grade other than the order's.
+
+	A diamond row whose Diamond Grade differs from ``Parent Manufacturing Order.diamond_grade``
+	is refused unless a Diamond Substitution Approver records a reason, and the approver is
+	stamped on the request. Ownership of the stone that is then issued is a separate question,
+	answered by its batch (F5).
+	"""
+	pmo = doc.get("manufacturing_order")
+	if not pmo:
+		return
+
+	order = frappe.db.get_value(
+		"Parent Manufacturing Order",
+		pmo,
+		["is_customer_diamond", "diamond_grade", "sales_type"],
+		as_dict=True,
+	)
+	doc.custom_diamond_substitution_by = None
+	# OR08/HY06: a company-diamond Outright or Hybrid order may not reserve a Customer Diamond
+	# Quality grade. No substitution approval lifts this: it is the wrong owner's stone class.
+	refuse_customer_grade_diamond(order, doc.get("items") or [], pmo_name=pmo)
+	if not order or not order.is_customer_diamond or not order.diamond_grade:
+		return
+
+	item_codes = {row.item_code for row in doc.get("items") or [] if row.item_code}
+	grades = (
+		{
+			attr.parent: attr.attribute_value
+			for attr in frappe.get_all(
+				"Item Variant Attribute",
+				filters={
+					"parent": ["in", list(item_codes)],
+					"attribute": "Diamond Grade",
+				},
+				fields=["parent", "attribute_value"],
+			)
+		}
+		if item_codes
+		else {}
+	)
+
+	substituted = [
+		(row.idx, row.item_code, grades[row.item_code])
+		for row in doc.get("items") or []
+		if grades.get(row.item_code) and grades[row.item_code] != order.diamond_grade
+	]
+	if not substituted:
+		return
+
+	reason = (doc.get("custom_diamond_substitution_reason") or "").strip()
+	if reason and DIAMOND_SUBSTITUTION_APPROVER_ROLE in frappe.get_roles():
+		doc.custom_diamond_substitution_by = frappe.session.user
+		return
+
+	frappe.throw(
+		_(
+			"{0} is a customer-diamond order for grade {1}, but this request asks for {2}. A {3} "
+			"may submit it after entering a Diamond Substitution Reason."
+		).format(
+			frappe.bold(pmo),
+			frappe.bold(order.diamond_grade),
+			", ".join(
+				_("row {0}: {1} ({2})").format(idx, item, grade)
+				for idx, item, grade in substituted
+			),
+			frappe.bold(DIAMOND_SUBSTITUTION_APPROVER_ROLE),
+		),
+		title=_("Customer Diamond Substituted"),
 	)
