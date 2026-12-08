@@ -66,10 +66,14 @@ class _Doc(SimpleNamespace):
 		getattr(self, table).append(obj)
 		return obj
 
+	def get(self, key, default=None):
+		return getattr(self, key, default)
+
 
 def _doc(**fields):
 	values = {
 		"name": "SWAP-0001",
+		"docstatus": 0,
 		"company": "GK",
 		"employee": "EMP-1",
 		"department": "Casting - GK",
