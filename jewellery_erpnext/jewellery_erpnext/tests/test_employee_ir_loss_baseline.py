@@ -80,8 +80,8 @@ class _StubEIR:
 		self.employee_loss_details = []
 		self.manually_book_loss_details = []
 		self.mop_loss_details_total = 0
-		# Every real Document carries `flags`; validate_process_loss resets the
-		# customer-loss spill collector on it before booking.
+		# Every real Document carries `flags`; validate_process_loss stashes the
+		# blocked loss variants on it before booking.
 		self.flags = frappe._dict()
 		self._bml_returns = book_metal_loss_returns or []
 
@@ -94,10 +94,6 @@ class _StubEIR:
 		# to a stub return so the baseline calculation under test runs in
 		# isolation from the proportional-distribution algorithm.
 		return self._bml_returns
-
-	def _warn_customer_loss_spill(self):
-		# Real method lives on EmployeeIR; the stub only needs it to be callable.
-		EmployeeIR._warn_customer_loss_spill(self)
 
 
 class TestMopLossDetailsTotalBaseline(IntegrationTestCase):
@@ -200,6 +196,134 @@ class TestMopLossDetailsTotalBaseline(IntegrationTestCase):
 		EmployeeIR.validate_process_loss(stub)
 		self.assertAlmostEqual(stub.mop_loss_details_total, 3.0, places=3)
 
+	def test_customer_loss_spill_shows_no_popup(self):
+		"""Loss landing on customer-owned metal is booked without any dialog."""
+		ops = [
+			frappe._dict(
+				{
+					"manufacturing_work_order": "MWO-1",
+					"manufacturing_operation": "MOP-1",
+					"gross_wt": 2.55,
+					"received_gross_wt": 2.51,
+				}
+			),
+		]
+		stub = _StubEIR(ops)
+
+		def _book_with_customer_spill(*args, **kwargs):
+			stub.flags.setdefault("customer_loss_spill", []).append(
+				{
+					"customer": "TNCU0085",
+					"item_code": "M-G-18KT-75.4-P",
+					"batch_no": "B-1",
+					"qty": 0.04,
+				}
+			)
+			return []
+
+		stub.book_metal_loss = _book_with_customer_spill
+		module = "jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir"
+		with patch(f"{module}.frappe.get_cached_value", return_value=None), patch(
+			f"{module}.frappe.db.get_value", return_value=None
+		), patch(f"{module}.frappe.msgprint") as msgprint:
+			EmployeeIR.validate_process_loss(stub)
+
+		self.assertTrue(stub.flags.customer_loss_spill)
+		msgprint.assert_not_called()
+
+
+class TestDraftSaveCustomerLossIsSilent(IntegrationTestCase):
+	"""A draft save that books loss on customer-owned metal shows no dialog.
+
+	Runs the real validate_process_loss with only the loss engine stubbed. Both
+	triggers of the old save-time popup are present -- an automatic row and a
+	manually booked row, each on a customer batch -- and the loss must still be
+	booked.
+	"""
+
+	ROW = {
+		"item_code": "M-T",
+		"qty": 1.0,
+		"batch_no": "B-CUST",
+		"manufacturing_work_order": "MWO-T",
+		"manufacturing_operation": "MOP-T",
+		"proportionally_loss": 0.01,
+		"received_gross_weight": 0.99,
+		"customer": "CUST-T",
+	}
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _stub(self):
+		row = self.ROW
+
+		class SpillingStub(_StubEIR):
+			def __getattr__(self, name):
+				# Anything the stub lacks runs the real EmployeeIR code, so a helper
+				# put back on the save path is exercised here rather than skipped.
+				attr = getattr(EmployeeIR, name)
+				return attr.__get__(self) if hasattr(attr, "__get__") else attr
+
+			def book_metal_loss(self, *args, **kwargs):
+				# A flat-split share landing on the customer's batch.
+				return [dict(row)]
+
+		stub = SpillingStub(
+			[
+				frappe._dict(
+					{
+						"manufacturing_work_order": "MWO-T",
+						"manufacturing_operation": "MOP-T",
+						"gross_wt": 1.0,
+						"received_gross_wt": 0.99,
+					}
+				)
+			]
+		)
+		stub.manually_book_loss_details = [
+			frappe._dict(
+				{
+					"item_code": "M-T",
+					"batch_no": "B-CUST-M",
+					"proportionally_loss": 0.02,
+				}
+			)
+		]
+		return stub
+
+	def _validate(self, stub, no_wastage_batches=()):
+		with (
+			patch.object(employee_ir.frappe, "get_cached_value", return_value=None),
+			patch.object(employee_ir, "_bulk_variant_of", return_value={}),
+			patch.object(
+				employee_ir,
+				"_bulk_no_wastage_batches",
+				return_value=set(no_wastage_batches),
+			),
+			patch("frappe.msgprint") as msgprint,
+			patch("frappe.publish_realtime") as publish,
+		):
+			EmployeeIR.validate_process_loss(stub)
+		return msgprint, publish
+
+	def test_a_no_wastage_customer_batch_still_throws(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._validate(self._stub(), no_wastage_batches={"B-CUST"})
+
+	def test_loss_on_customer_metal_is_booked_without_a_dialog(self):
+		stub = self._stub()
+		msgprint, publish = self._validate(stub)
+
+		# Nothing is shown on save.
+		msgprint.assert_not_called()
+		publish.assert_not_called()
+		# The loss is still booked on the customer's batch.
+		(booked,) = stub.employee_loss_details
+		self.assertEqual(booked.batch_no, "B-CUST")
+		self.assertEqual(booked.proportionally_loss, 0.01)
+
 
 class TestBookMetalLossPrecisionResidual(IntegrationTestCase):
 	"""Independently-rounded rows must reconcile to flt(loss, 3) exactly."""
@@ -254,19 +378,6 @@ class TestBookMetalLossPrecisionResidual(IntegrationTestCase):
 			patch(
 				"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir.get_item_from_attribute_full",
 				return_value=frappe._dict({"name": "M-G-22KT-91.9-Y"}),
-			),
-			# Pin ONE ownership tier and no reservation cap, so these examples keep
-			# asserting the flat proportional split. Without this they would still
-			# pass -- batch_priority_map tolerates the MOP Log stub rows above and
-			# returns {}, ranking everything as Regular Stock -- but only by
-			# accident, and get_batch_sre_headroom would hit the real database.
-			patch(
-				"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir.batch_priority_map",
-				return_value={},
-			),
-			patch(
-				"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir.get_batch_sre_headroom",
-				return_value={},
 			),
 		]
 		for p in patches:
@@ -790,19 +901,6 @@ class TestBookMetalLossSpecExamples(IntegrationTestCase):
 			patch(
 				"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir.get_item_from_attribute_full",
 				return_value=frappe._dict({"name": "M-G-22KT-91.9-Y"}),
-			),
-			# Pin ONE ownership tier and no reservation cap, so these examples keep
-			# asserting the flat proportional split. Without this they would still
-			# pass -- batch_priority_map tolerates the MOP Log stub rows above and
-			# returns {}, ranking everything as Regular Stock -- but only by
-			# accident, and get_batch_sre_headroom would hit the real database.
-			patch(
-				"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir.batch_priority_map",
-				return_value={},
-			),
-			patch(
-				"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir.get_batch_sre_headroom",
-				return_value={},
 			),
 		]
 		for p in patches:
@@ -1937,6 +2035,7 @@ def _doc(**fields):
 		"msl_warehouse": "EMP-0001 RM - GK",
 		"scrap_warehouse": "Casting Scrap - GK",
 		"stock_entry": None,
+		"subcontracting": "No",
 		"items": [_se_row("M-G-18KT-75.4-Y", 5.0)],
 	}
 	defaults.update(fields)
@@ -1980,6 +2079,131 @@ class TestResolvers(IntegrationTestCase):
 		with self.assertRaises(ValidationError):
 			ele._resolve_msl_warehouse(_doc(employee=None))
 
+	def test_raw_material_and_non_raw_resolve_identically(self):
+		"""The behavioural claim of the routing change, not just that it runs.
+
+		Before, ``is_raw_material`` short-circuited to the employee's or
+		subcontractor's Raw Material warehouse and returned ``row.item_code``
+		unchanged. All four (is_raw_material, subcontracting) combinations must now
+		converge on the department Scrap warehouse AND on the manufacturer's loss
+		variant -- so the assertion that matters is that the raw-material answer is
+		no longer the ORIGINAL item.
+		"""
+		answers = set()
+		for is_raw, sub in [(0, "No"), (1, "No"), (0, "Yes"), (1, "Yes")]:
+			eir = _doc(
+				is_raw_material=is_raw, subcontracting=sub, subcontractor="Sub-1"
+			)
+			row = SimpleNamespace(
+				item_code="ORIGINAL-ITEM",
+				variant_of="VARIANT",
+				idx=1,
+				loss_type="Loss",
+				manufacturing_work_order="MWO-1",
+			)
+
+			with patch(
+				"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry._resolve_scrap_warehouse",
+				return_value="Scrap - GK",
+			), patch(
+				"jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip.get_item_loss_item",
+				return_value="LOSS-ITEM-1",
+			), patch(
+				"frappe.db.get_value",
+				side_effect=TestLossManufacturerFallback._get_value(),
+			):
+				answers.add(
+					(
+						loss_stock_entry._resolve_t_warehouse(eir),
+						loss_stock_entry._resolve_loss_item(
+							eir, row, "employee_loss_details"
+						),
+					)
+				)
+
+		# One answer for all four inputs: the branch really is gone.
+		self.assertEqual(answers, {("Scrap - GK", "LOSS-ITEM-1")})
+		# And it is the loss variant, not the item that was consumed.
+		self.assertNotEqual(answers.pop()[1], "ORIGINAL-ITEM")
+
+	def test_scrap_warehouse_resolves_the_single_enabled_warehouse(self):
+		with patch(
+			"frappe.db.get_all",
+			return_value=[frappe._dict({"name": "Casting Scrap - GK"})],
+		):
+			self.assertEqual(
+				loss_stock_entry._resolve_scrap_warehouse(_doc()), "Casting Scrap - GK"
+			)
+
+	def test_scrap_warehouse_missing_throws(self):
+		"""F3's first precondition: zero enabled Scrap warehouses blocks the submit."""
+		with patch("frappe.db.get_all", return_value=[]):
+			with self.assertRaises(ValidationError):
+				loss_stock_entry._resolve_scrap_warehouse(_doc())
+
+	def test_scrap_warehouse_ambiguous_throws_and_names_both(self):
+		"""F3's second precondition: two is as fatal as none, and easier to miss."""
+		with patch(
+			"frappe.db.get_all",
+			return_value=[
+				frappe._dict({"name": "Casting Scrap - GK"}),
+				frappe._dict({"name": "Casting Scrap 2 - GK"}),
+			],
+		):
+			with self.assertRaises(ValidationError) as ctx:
+				loss_stock_entry._resolve_scrap_warehouse(_doc())
+		message = str(ctx.exception)
+		self.assertIn("Casting Scrap - GK", message)
+		self.assertIn("Casting Scrap 2 - GK", message)
+
+	def test_scrap_warehouse_without_department_throws(self):
+		with patch("frappe.db.get_all") as mock_get_all:
+			with self.assertRaises(ValidationError):
+				loss_stock_entry._resolve_scrap_warehouse(_doc(department=None))
+		mock_get_all.assert_not_called()
+
+	def test_process_loss_resolves_under_the_manufacturers_own_template(self):
+		"""Two manufacturers map the same variant + loss type to different templates. The
+		Employee IR's own manufacturer's template must reach get_item_loss_item, whose own
+		Variant Loss Table lookup carries no manufacturer filter."""
+		from types import SimpleNamespace
+
+		from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
+			loss_stock_entry,
+		)
+
+		mappings = {"MFR-A": "ML-A", "MFR-B": "ML-B"}
+		real_get_value = frappe.db.get_value
+
+		def get_value(doctype, filters=None, *args, **kwargs):
+			if doctype == "Variant Loss Table":
+				return mappings.get(filters.get("parent"))
+			return real_get_value(doctype, filters, *args, **kwargs)
+
+		eir = _doc(manufacturer="MFR-A")
+		row = SimpleNamespace(
+			item_code="M-G-22KT-91.9-Y", variant_of="M", idx=1, loss_type="Loss"
+		)
+		with (
+			patch("frappe.db.get_value", side_effect=get_value),
+			patch(
+				"jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip.get_item_loss_item",
+				return_value="ML-A-G-22KT-91.9-Y",
+			) as mock_resolve,
+			patch(
+				"jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip.ensure_loss_item_stockable",
+				side_effect=lambda item: item,
+			),
+		):
+			loss_item = loss_stock_entry._resolve_loss_item(
+				eir, row, "employee_loss_details"
+			)
+
+		self.assertEqual(loss_item, "ML-A-G-22KT-91.9-Y")
+		mock_resolve.assert_called_once_with(
+			eir.company, "M-G-22KT-91.9-Y", "M", "Loss", loss_variant="ML-A"
+		)
+
 	def test_scrap_warehouse(self):
 		with patch(
 			"jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.gemstone_conversion.get_scrap_warehouse",
@@ -2017,6 +2241,241 @@ class TestResolvers(IntegrationTestCase):
 			self.assertEqual(
 				ele._resolve_loss_item(_doc(), "M-G-18KT-75.4-Y"), "ML-G-18KT-75.4-Y"
 			)
+
+
+class TestProcessLossStockEntryFinalRows(IntegrationTestCase):
+	def test_produce_row_uses_correct_item_and_warehouse(self):
+		from types import SimpleNamespace
+
+		from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
+			loss_stock_entry,
+		)
+
+		# Internal Employee route
+		eir_internal = _doc(subcontracting="No")
+		row_internal = SimpleNamespace(
+			item_code="ORIGINAL-ITEM",
+			variant_of="VARIANT",
+			idx=1,
+			loss_type="Loss",
+			batch_no="B1",
+			manufacturing_work_order="MWO-1",
+			proportionally_loss=5.0,
+		)
+
+		# Subcontractor route
+		eir_sub = _doc(subcontracting="Yes", subcontractor="Sub-1")
+		row_sub = SimpleNamespace(
+			item_code="ORIGINAL-ITEM",
+			variant_of="VARIANT",
+			idx=1,
+			loss_type="Loss",
+			batch_no="B1",
+			manufacturing_work_order="MWO-1",
+			proportionally_loss=5.0,
+		)
+
+		with patch(
+			"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry._resolve_scrap_warehouse",
+			return_value="Scrap - GK",
+		), patch(
+			"jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip.get_item_loss_item",
+			return_value="LOSS-ITEM-1",
+		), patch("frappe.db.get_value", return_value="Some Value"), patch(
+			"frappe.get_precision", return_value=3
+		), patch(
+			"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry.batch_owner_no_wastage",
+			return_value=False,
+		), patch(
+			"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry._find_sre",
+			return_value=(
+				SimpleNamespace(
+					warehouse="Source WH - GK", name="SRE-1", get=lambda x: None
+				),
+				[],
+			),
+		), patch(
+			"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry._sre_remaining",
+			return_value=10.0,
+		), patch(
+			"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry._resolve_batch_inventory",
+			return_value=("Internal", None),
+		):
+			res_internal = loss_stock_entry._prepare_loss_row(
+				eir_internal, row_internal, "employee_loss_details"
+			)
+			self.assertEqual(res_internal["loss_item"], "LOSS-ITEM-1")
+			self.assertEqual(res_internal["t_warehouse"], "Scrap - GK")
+			self.assertEqual(res_internal["s_warehouse"], "Source WH - GK")
+
+			res_sub = loss_stock_entry._prepare_loss_row(
+				eir_sub, row_sub, "employee_loss_details"
+			)
+			self.assertEqual(res_sub["loss_item"], "LOSS-ITEM-1")
+			self.assertEqual(res_sub["t_warehouse"], "Scrap - GK")
+			self.assertEqual(res_sub["s_warehouse"], "Source WH - GK")
+
+
+class TestLossManufacturerFallback(IntegrationTestCase):
+	"""``_resolve_manufacturer``: EIR -> row's MWO -> Department, then throw.
+
+	``Employee IR.manufacturer`` is optional. Routing raw-material loss to the
+	Scrap warehouse made the Variant Loss Table lookup (which is keyed by
+	Manufacturer) reachable for receives that previously posted without ever
+	reading the field, so a blank one must still resolve.
+	"""
+
+	@staticmethod
+	def _get_value(mwo_manufacturer=None, department_manufacturer=None):
+		"""Stub ``frappe.db.get_value`` for only the doctypes under test."""
+
+		def side_effect(doctype, filters=None, fieldname="name", *args, **kwargs):
+			if doctype == "Manufacturing Work Order":
+				return mwo_manufacturer
+			if doctype == "Department":
+				return department_manufacturer
+			if doctype == "Variant Loss Table":
+				return "LOSS-VARIANT-TEMPLATE"
+			if doctype == "Item":
+				# ``ensure_loss_item_stockable`` reads the resolved loss item's flags
+				# at the point of use. Answer with flags already correct so it is a
+				# pass-through and never repairs.
+				return {"is_stock_item": 1, "has_variants": 0, "disabled": 0}
+			raise AssertionError(f"unexpected get_value on {doctype}")
+
+		return side_effect
+
+	@staticmethod
+	def _row(**fields):
+		defaults = {
+			"item_code": "ORIGINAL-ITEM",
+			"variant_of": "VARIANT",
+			"idx": 1,
+			"loss_type": "Loss",
+			"manufacturing_work_order": "MWO-1",
+		}
+		defaults.update(fields)
+		return SimpleNamespace(**defaults)
+
+	def test_eir_manufacturer_wins(self):
+		with patch(
+			"frappe.db.get_value", side_effect=self._get_value("MWO-MFR")
+		) as mock_get:
+			self.assertEqual(
+				loss_stock_entry._resolve_manufacturer(
+					_doc(manufacturer="Shubh"), self._row(), "employee_loss_details"
+				),
+				"Shubh",
+			)
+		mock_get.assert_not_called()
+
+	def test_falls_back_to_row_mwo(self):
+		with patch(
+			"frappe.db.get_value",
+			side_effect=self._get_value(mwo_manufacturer="MWO-MFR"),
+		):
+			self.assertEqual(
+				loss_stock_entry._resolve_manufacturer(
+					_doc(manufacturer=None), self._row(), "employee_loss_details"
+				),
+				"MWO-MFR",
+			)
+
+	def test_falls_back_to_department_when_mwo_has_none(self):
+		with patch(
+			"frappe.db.get_value",
+			side_effect=self._get_value(department_manufacturer="DEPT-MFR"),
+		):
+			self.assertEqual(
+				loss_stock_entry._resolve_manufacturer(
+					_doc(manufacturer=None), self._row(), "employee_loss_details"
+				),
+				"DEPT-MFR",
+			)
+
+	def test_falls_back_to_department_when_row_has_no_mwo(self):
+		with patch(
+			"frappe.db.get_value",
+			side_effect=self._get_value(department_manufacturer="DEPT-MFR"),
+		):
+			self.assertEqual(
+				loss_stock_entry._resolve_manufacturer(
+					_doc(manufacturer=None),
+					self._row(manufacturing_work_order=None),
+					"employee_loss_details",
+				),
+				"DEPT-MFR",
+			)
+
+	def test_throws_when_nothing_resolves(self):
+		with patch("frappe.db.get_value", side_effect=self._get_value()):
+			with self.assertRaises(ValidationError):
+				loss_stock_entry._resolve_manufacturer(
+					_doc(manufacturer=None), self._row(), "employee_loss_details"
+				)
+
+	def test_loss_item_resolves_with_blank_eir_manufacturer(self):
+		"""The F2 regression: a blank manufacturer must stay postable."""
+		with patch(
+			"frappe.db.get_value",
+			side_effect=self._get_value(mwo_manufacturer="MWO-MFR"),
+		), patch(
+			"jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip.get_item_loss_item",
+			return_value="LOSS-ITEM-1",
+		) as mock_loss_item:
+			self.assertEqual(
+				loss_stock_entry._resolve_loss_item(
+					_doc(manufacturer=None), self._row(), "employee_loss_details"
+				),
+				"LOSS-ITEM-1",
+			)
+		mock_loss_item.assert_called_once_with(
+			"GK",
+			"ORIGINAL-ITEM",
+			"VARIANT",
+			"Loss",
+			loss_variant="LOSS-VARIANT-TEMPLATE",
+		)
+
+	def test_loss_item_uses_the_template_of_the_resolved_manufacturer(self):
+		"""Two manufacturers map one variant + loss type to different loss variants: each must
+		resolve its own, never whichever row an unscoped lookup meets first."""
+		templates = {"MFR-A": "LOSS-TEMPLATE-A", "MFR-B": "LOSS-TEMPLATE-B"}
+
+		def get_value(doctype, filters=None, fieldname="name", *args, **kwargs):
+			if doctype == "Variant Loss Table":
+				return templates[filters["parent"]]
+			return TestLossManufacturerFallback._get_value()(
+				doctype, filters, fieldname
+			)
+
+		for manufacturer, expected in templates.items():
+			with self.subTest(manufacturer=manufacturer), patch(
+				"frappe.db.get_value", side_effect=get_value
+			), patch(
+				"jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip.get_item_loss_item",
+				return_value="LOSS-ITEM-1",
+			) as mock_loss_item:
+				loss_stock_entry._resolve_loss_item(
+					_doc(manufacturer=manufacturer),
+					self._row(),
+					"employee_loss_details",
+				)
+			self.assertEqual(mock_loss_item.call_args.kwargs["loss_variant"], expected)
+
+	def test_loss_item_throws_when_no_variant_loss_mapping(self):
+		def no_mapping(doctype, filters=None, fieldname="name", *args, **kwargs):
+			if doctype == "Variant Loss Table":
+				return None
+			if doctype == "Item":
+				return {"is_stock_item": 1, "has_variants": 0, "disabled": 0}
+			return "MWO-MFR" if doctype == "Manufacturing Work Order" else None
+
+		with patch("frappe.db.get_value", side_effect=no_mapping):
+			with self.assertRaises(ValidationError):
+				loss_stock_entry._resolve_loss_item(
+					_doc(manufacturer=None), self._row(), "employee_loss_details"
+				)
 
 
 class TestFifoBatches(IntegrationTestCase):
@@ -3691,33 +4150,26 @@ class TestWLossStockEntryPrecision(IntegrationTestCase):
 _EIR_PATH = "jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir"
 
 
-class TestBookMetalLossWaterfall(IntegrationTestCase):
-	"""Loss is booked Regular Stock -> Pure Metal -> Customer Goods.
+class TestBookMetalLossFlatSplit(IntegrationTestCase):
+	"""Loss is split flat across every item, whatever its inventory type.
 
-	The customer's gold absorbs wastage only when nothing else on the operation
-	has capacity left, and doing so warns rather than blocks.
+	Each row loses the same share of its own MOP balance: no Regular Stock ->
+	Pure Metal -> Customer Goods priority and no reservation cap.
 	"""
 
 	@classmethod
 	def setUpClass(cls):
 		pass
 
-	def _run(self, mop_log_rows, gwt, r_gwt, ownership=None, headroom=None):
+	def _run(self, mop_log_rows, gwt, r_gwt):
 		class DocStub:
+			# No spill / overflow collectors on purpose: the flat split must not call
+			# them, and an AttributeError here would say it still does.
 			def __init__(self):
 				self.manually_book_loss_details = []
 				self.operation = None
 				self.flags = frappe._dict()
-				self.spills = []
-				self.overflows = []
 
-			def _collect_customer_loss_spill(self, entry, qty):
-				self.spills.append((entry["batch_no"], flt(qty, 3)))
-
-			def _collect_loss_overflow(self, mwo, opt, qty):
-				self.overflows.append(flt(qty, 3))
-
-		doc = DocStub()
 		patches = [
 			patch(
 				f"{_EIR_PATH}.frappe.get_cached_value",
@@ -3735,22 +4187,22 @@ class TestBookMetalLossWaterfall(IntegrationTestCase):
 				f"{_EIR_PATH}.frappe.get_system_settings",
 				return_value="Banker's Rounding (legacy)",
 			),
-			patch(f"{_EIR_PATH}.frappe.db.get_all", return_value=mop_log_rows),
 			patch(
 				f"{_EIR_PATH}.get_item_from_attribute_full",
 				return_value=frappe._dict({"name": "M-G-22KT-91.9-Y"}),
 			),
-			patch(f"{_EIR_PATH}.batch_priority_map", return_value=ownership or {}),
-			patch(f"{_EIR_PATH}.get_batch_sre_headroom", return_value=headroom or {}),
 		]
 		for p in patches:
 			p.start()
 			self.addCleanup(p.stop)
+		get_all = patch(f"{_EIR_PATH}.frappe.db.get_all", return_value=mop_log_rows)
+		self.get_all = get_all.start()
+		self.addCleanup(get_all.stop)
 
 		result = EmployeeIR.book_metal_loss(
-			doc, mwo="MWO-1", opt="MOP-1", gwt=gwt, r_gwt=r_gwt
+			DocStub(), mwo="MWO-1", opt="MOP-1", gwt=gwt, r_gwt=r_gwt
 		)
-		return doc, {e["batch_no"]: e for e in result}
+		return {e["batch_no"]: e for e in result}
 
 	@staticmethod
 	def _rows(*specs):
@@ -3761,101 +4213,38 @@ class TestBookMetalLossWaterfall(IntegrationTestCase):
 			for b, q in specs
 		]
 
-	@staticmethod
-	def _own(**by_batch):
-		return {
-			b: frappe._dict(
-				inventory_type=inv,
-				customer=("CUST-1" if inv and inv.startswith("Customer") else None),
-				creation="2026-01-01",
-				no_wastage=False,
-			)
-			for b, inv in by_batch.items()
-		}
+	def test_customer_and_regular_share_the_loss_in_proportion(self):
+		# 10 g customer + 4 g regular, loss 3 g: each loses 3/14 of its balance.
+		by = self._run(self._rows(("BCG", 10.0), ("BRS", 4.0)), gwt=20.0, r_gwt=17.0)
+		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 2.143, places=3)
+		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 0.857, places=3)
 
-	def test_regular_absorbs_the_whole_loss_customer_untouched(self):
-		rows = self._rows(("BCG", 10.0), ("BRS", 4.0))
-		own = self._own(BCG="Customer Goods", BRS="Regular Stock")
-		doc, by = self._run(rows, gwt=20.0, r_gwt=17.0, ownership=own)
-		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 3.0, places=3)
-		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 0.0, places=3)
-		self.assertEqual(doc.spills, [])
+	def test_every_row_loses_the_same_percentage(self):
+		# Customer 10 g, regular 2 g, pure metal 3 g, loss 5 g: one third of each.
+		by = self._run(
+			self._rows(("BCG", 10.0), ("BRS", 2.0), ("BPM", 3.0)), gwt=20.0, r_gwt=15.0
+		)
+		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 3.333, places=3)
+		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 0.667, places=3)
+		self.assertAlmostEqual(by["BPM"]["proportionally_loss"], 1.0, places=3)
 
-	def test_spills_to_customer_only_after_regular_is_exhausted(self):
-		rows = self._rows(("BCG", 10.0), ("BRS", 4.0))
-		own = self._own(BCG="Customer Goods", BRS="Regular Stock")
-		doc, by = self._run(rows, gwt=20.0, r_gwt=14.0, ownership=own)
-		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 4.0, places=3)
-		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 2.0, places=3)
-		self.assertEqual(doc.spills, [("BCG", 2.0)])
-
-	def test_pure_metal_absorbs_before_customer(self):
-		rows = self._rows(("BCG", 10.0), ("BRS", 2.0), ("BPM", 3.0))
-		own = self._own(BCG="Customer Goods", BRS="Regular Stock", BPM="Pure Metal")
-		doc, by = self._run(rows, gwt=20.0, r_gwt=15.0, ownership=own)
-		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 2.0, places=3)
-		self.assertAlmostEqual(by["BPM"]["proportionally_loss"], 3.0, places=3)
-		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 0.0, places=3)
-		self.assertEqual(doc.spills, [])
+	def test_ownership_is_never_looked_up(self):
+		# The only read is the MOP balance itself; no Batch is queried for its
+		# inventory type, customer or reservation.
+		self._run(self._rows(("BCG", 10.0), ("BRS", 4.0)), gwt=20.0, r_gwt=17.0)
+		self.assertEqual([c.args[0] for c in self.get_all.call_args_list], ["MOP Log"])
 
 	def test_booked_total_always_equals_the_shortfall(self):
 		rows = self._rows(("BCG", 7.0), ("BRS", 3.0))
-		own = self._own(BCG="Customer Goods", BRS="Regular Stock")
 		for shortfall in (0.001, 1.0, 3.0, 4.567, 9.999):
-			_doc, by = self._run(rows, gwt=20.0, r_gwt=20.0 - shortfall, ownership=own)
+			by = self._run(rows, gwt=20.0, r_gwt=20.0 - shortfall)
 			booked = flt(sum(e["proportionally_loss"] for e in by.values()), 3)
 			self.assertEqual(booked, flt(shortfall, 3))
 
-	def test_overflow_lands_on_regular_not_on_the_customer(self):
-		# Loss exceeds every balance. The unattributable excess must go to company
-		# metal -- never inflate the customer's write-off beyond what they hold.
-		rows = self._rows(("BCG", 4.0), ("BRS", 2.0))
-		own = self._own(BCG="Customer Goods", BRS="Regular Stock")
-		doc, by = self._run(rows, gwt=20.0, r_gwt=10.0, ownership=own)
-		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 4.0, places=3)
-		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 6.0, places=3)
-		self.assertEqual(doc.overflows, [4.0])
-
-	def test_reservation_headroom_caps_a_tier_and_spills_the_excess(self):
-		# BRS holds 4 g but its largest single SRE has only 1 g remaining;
-		# _validate_sre_qty would throw on a 3 g row. The cap spills instead.
-		rows = self._rows(("BCG", 10.0), ("BRS", 4.0))
-		own = self._own(BCG="Customer Goods", BRS="Regular Stock")
-		headroom = {("M-G-22KT-91.9-Y", "BRS"): 1.0}
-		doc, by = self._run(
-			rows, gwt=20.0, r_gwt=17.0, ownership=own, headroom=headroom
-		)
-		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 1.0, places=3)
-		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 2.0, places=3)
-		self.assertEqual(doc.spills, [("BCG", 2.0)])
-
-	def test_no_wastage_batch_is_funded_last(self):
-		rows = self._rows(("BNW", 10.0), ("BRS", 4.0))
-		own = self._own(BNW="Customer Goods", BRS="Regular Stock")
-		own["BNW"].no_wastage = True
-		_doc, by = self._run(rows, gwt=20.0, r_gwt=17.0, ownership=own)
-		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 3.0, places=3)
-		self.assertAlmostEqual(by["BNW"]["proportionally_loss"], 0.0, places=3)
-
-	def test_unresolvable_batch_ranks_as_company_metal(self):
-		# MOP Log.batch_no has no referential integrity, so an unresolved batch is
-		# routine. It must absorb loss like Regular Stock, not sort behind the customer.
-		rows = self._rows(("BGHOST", 4.0), ("BCG", 10.0))
-		own = self._own(BCG="Customer Goods")
-		doc, by = self._run(rows, gwt=20.0, r_gwt=17.0, ownership=own)
-		self.assertAlmostEqual(by["BGHOST"]["proportionally_loss"], 3.0, places=3)
-		self.assertAlmostEqual(by["BCG"]["proportionally_loss"], 0.0, places=3)
-		self.assertEqual(doc.spills, [])
-
-	def test_received_gross_weight_uses_the_true_balance_not_the_cap(self):
-		rows = self._rows(("BRS", 4.0))
-		own = self._own(BRS="Regular Stock")
-		headroom = {("M-G-22KT-91.9-Y", "BRS"): 1.0}
-		_doc, by = self._run(
-			rows, gwt=20.0, r_gwt=19.0, ownership=own, headroom=headroom
-		)
-		self.assertAlmostEqual(by["BRS"]["proportionally_loss"], 1.0, places=3)
-		self.assertAlmostEqual(by["BRS"]["received_gross_weight"], 3.0, places=3)
+	def test_received_gross_weight_is_balance_less_loss(self):
+		by = self._run(self._rows(("BCG", 6.0), ("BRS", 4.0)), gwt=20.0, r_gwt=19.0)
+		self.assertAlmostEqual(by["BCG"]["received_gross_weight"], 5.4, places=3)
+		self.assertAlmostEqual(by["BRS"]["received_gross_weight"], 3.6, places=3)
 
 
 class TestMainSlipPoolSharedAcrossWorkOrders(IntegrationTestCase):

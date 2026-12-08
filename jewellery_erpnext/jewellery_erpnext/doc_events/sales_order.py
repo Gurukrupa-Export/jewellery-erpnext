@@ -8,8 +8,15 @@ from frappe import _
 from frappe.utils import flt
 from frappe.utils.background_jobs import is_job_enqueued
 
+from jewellery_erpnext.jewellery_erpnext.doc_events.bom import (
+	set_self_item_do_not_explode,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
+	clear_kggk_source,
 	set_bom_item_details,
+)
+from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
+	keep_po_rate,
 )
 
 # Companies allowed to use Sales Type "Hybrid" (3% on company-owned material +
@@ -2577,6 +2584,8 @@ def create_serial_no_bom(self, row, ctx=None):
 			"Customer", self.customer, "custom_ignore_po_creation_for_certification"
 		)
 	doc = frappe.copy_doc(bom_doc)
+	clear_kggk_source(doc)
+	set_self_item_do_not_explode(doc)
 	doc.customer = self.customer
 	if product_certification:
 		doc.hallmarking_amount = 0
@@ -2736,11 +2745,82 @@ def _process_single_row(self, row, ctx):
 		row.bom = doc.name
 		row.bom_no = doc.name
 
-	elif not row.bom and frappe.db.exists("Tracking Bom", row.custom_tracking_bom):
+	elif not row.bom and _tracking_bom_exists(row.custom_tracking_bom, ctx):
 		# row.bom = row.custom_tracking_bom
+		# Linked to this Sales Order in one bulk write by create_new_bom1 after the loop;
+		# nothing in the loop reads these fields back.
+		ctx.tracking_boms_to_link.append(row.custom_tracking_bom)
+		# Only the amounts are read below, and the link write above does not touch them.
+		doc = ctx.tracking_bom_data.get(row.custom_tracking_bom) or frappe.get_doc(
+			"Tracking Bom", row.custom_tracking_bom
+		)
+		row.gold_bom_rate = doc.gold_bom_amount
+		row.diamond_bom_rate = doc.diamond_bom_amount
+		row.gemstone_bom_rate = doc.gemstone_bom_amount
+		row.other_bom_rate = doc.other_bom_amount
+		row.making_charge = doc.making_charge
+		row.bom_rate = doc.total_bom_amount
+		# Outwork rows from a Purchase Order keep the rate carried from the Quotation
+		# (see keep_po_rate); amount follows from it in calculate_taxes_and_totals.
+		if not keep_po_rate(self, row):
+			row.rate = doc.total_bom_amount
+
+
+_TRACKING_BOM_AMOUNT_FIELDS = (
+	"gold_bom_amount",
+	"diamond_bom_amount",
+	"gemstone_bom_amount",
+	"other_bom_amount",
+	"making_charge",
+	"total_bom_amount",
+)
+
+
+def _get_tracking_bom_amounts(self):
+	"""Amounts of every Tracking BOM linked on the items, keyed by name, in one query."""
+	names = list(
+		{
+			row.custom_tracking_bom
+			for row in self.items
+			if row.get("custom_tracking_bom")
+		}
+	)
+	if not names:
+		return {}
+	return {
+		d.name: d
+		for d in frappe.get_all(
+			"Tracking Bom",
+			filters={"name": ["in", names]},
+			fields=["name", *_TRACKING_BOM_AMOUNT_FIELDS],
+		)
+	}
+
+
+def _tracking_bom_exists(name, ctx):
+	"""``frappe.db.exists("Tracking Bom", name)`` answered from the prefetched map.
+
+	A name the bulk query did not return (missing, or matched only by the database's
+	case-insensitive collation) is checked exactly as before.
+	"""
+	if name and name in ctx.tracking_bom_data:
+		return True
+	return frappe.db.exists("Tracking Bom", name)
+
+
+def _link_tracking_boms_to_sales_order(self, tracking_bom_names):
+	"""Point the rows' Tracking BOMs at this Sales Order in one UPDATE.
+
+	Same values the per-row ``frappe.db.set_value`` wrote. A failure is logged like the per-row
+	failures in create_new_bom1 rather than stopping the save.
+	"""
+	names = list(dict.fromkeys(tracking_bom_names))
+	if not names:
+		return
+	try:
 		frappe.db.set_value(
 			"Tracking Bom",
-			row.custom_tracking_bom,
+			{"name": ["in", names]},
 			{
 				"bom_type": "Sales Order",
 				"reference_doctype": "Sales Order",
@@ -2748,14 +2828,11 @@ def _process_single_row(self, row, ctx):
 				"gold_rate_with_gst": self.gold_rate_with_gst,
 			},
 		)
-		doc = frappe.get_doc("Tracking Bom", row.custom_tracking_bom)
-		row.gold_bom_rate = doc.gold_bom_amount
-		row.diamond_bom_rate = doc.diamond_bom_amount
-		row.gemstone_bom_rate = doc.gemstone_bom_amount
-		row.other_bom_rate = doc.other_bom_amount
-		row.making_charge = doc.making_charge
-		row.bom_rate = doc.total_bom_amount
-		row.rate = doc.total_bom_amount
+	except Exception:
+		frappe.log_error(
+			frappe.get_traceback(),
+			f"BOM failed — {self.name} linking Tracking BOMs",
+		)
 
 
 def _bulk_update_child_rows(self):
@@ -2843,6 +2920,10 @@ def create_new_bom1(self):
 		["compute_making_charges_on", "custom_ignore_po_creation_for_certification"],
 	) or (None, None)
 	ctx.reusable_boms = _get_reusable_so_boms(self)
+	# Tracking BOM rows: amounts read in one query (was an exists + get_doc per row) and the
+	# Sales Order link written in one UPDATE (was a set_value per row).
+	ctx.tracking_bom_data = _get_tracking_bom_amounts(self)
+	ctx.tracking_boms_to_link = []
 	failures = []
 
 	for i, row in enumerate(self.items):
@@ -2880,6 +2961,7 @@ def create_new_bom1(self):
 			title=_("BOM not created for {0} rows").format(len(failures)),
 			indicator="orange",
 		)
+	_link_tracking_boms_to_sales_order(self, ctx.tracking_boms_to_link)
 	_bulk_update_child_rows(self)
 	if failures:
 		# Failed rows must be priced again at Submit, so this order must not
@@ -3129,6 +3211,7 @@ def create_boms_in_background(sales_order, user=None):
 
 def create_sales_order_bom(self, row, diamond_grade_data):
 	doc = frappe.copy_doc(frappe.get_doc("BOM", row.quotation_bom))
+	clear_kggk_source(doc)
 	# doc = get_mapped_doc(
 	# 	"BOM",
 	# 	row.quotation_bom,

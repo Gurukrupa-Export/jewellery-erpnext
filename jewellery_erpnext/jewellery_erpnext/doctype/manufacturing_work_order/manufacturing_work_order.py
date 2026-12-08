@@ -21,12 +21,19 @@ from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_ev
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock import (
 	validate_not_eod_sync_locked,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
+	blocking_message,
+	pmo_blocking_state,
+	pmo_request_state,
+	request_message,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.serial_number_creator import (
 	create_snc_from_mwo_submit,
 )
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	get_item_from_attribute,
+	get_repair_order_design_bom,
 	set_values_in_bulk,
 )
 
@@ -64,6 +71,26 @@ class ManufacturingWorkOrder(Document):
 			)
 
 	def before_submit(self):
+		# Holding or closing a PMO holds / closes its draft work orders too; on_submit would set
+		# one back to Not Started under the still held or closed PMO.
+		if state := pmo_blocking_state(self.manufacturing_order):
+			frappe.throw(
+				blocking_message(self.manufacturing_order, state)
+				+ " "
+				+ _("Its work orders cannot be submitted."),
+				title=_("Work Order {0}").format(state),
+			)
+		# A Close / Hold request waits for the work to come back; a newly submitted work order
+		# would start new work under it.
+		if state := pmo_request_state(self.manufacturing_order):
+			frappe.throw(
+				request_message(self.manufacturing_order, state)
+				+ " "
+				+ _(
+					"Its work orders cannot be submitted until the request is done or withdrawn."
+				),
+				title=_("Parent Manufacturing Order Restricted"),
+			)
 		self.validate_photoshop_images()
 
 	def on_submit(self):
@@ -152,7 +179,6 @@ class ManufacturingWorkOrder(Document):
 						SUM(other_wt) AS other_wt,
 						SUM(received_gross_wt) AS received_gross_wt,
 						SUM(received_net_wt) AS received_net_wt,
-						SUM(loss_wt) AS loss_wt,
 						SUM(diamond_pcs) AS diamond_pcs,
 						SUM(gemstone_pcs) AS gemstone_pcs
 					FROM `tabManufacturing Operation`
@@ -174,9 +200,11 @@ class ManufacturingWorkOrder(Document):
 					self.other_wt = flt(agg.get("other_wt"))
 					self.received_gross_wt = flt(agg.get("received_gross_wt"))
 					self.received_net_wt = flt(agg.get("received_net_wt"))
-					self.loss_wt = flt(agg.get("loss_wt"))
 					self.diamond_pcs = flt(agg.get("diamond_pcs"))
 					self.gemstone_pcs = flt(agg.get("gemstone_pcs"))
+					# Loss is the one weight that does NOT live on the latest operation (F14):
+					# see cumulative_loss_wt. Summed over the latest operations it was always 0.
+					self.loss_wt = cumulative_loss_wt(sibling_mwos)
 
 		# The carat->gram twins are DERIVED, never summed: SUM(diamond_wt_in_gram) over
 		# siblings adds values that were each already rounded to 3, so it drifts from
@@ -439,47 +467,107 @@ class ManufacturingWorkOrder(Document):
 		se.save()
 		se.submit()
 
-	def _resolve_repair_order_bom(self):
-		"""Return (design BOM, PMO name) for this repair unpack.
+	def find_existing_unpack_entry(self):
+		"""Name of the live Repair Unpack Stock Entry for this work order, if any.
 
-		The BOM to unpack against is the Repair Order's ``bom`` -- the design BOM, reached
-		from the PMO's ``order_form_type`` / ``order_form_id`` dynamic link. Its detail
-		tables carry the item's FULL composition, which is what
-		``_resolve_full_repair_components`` books.
-
-		We deliberately do NOT require the Repair Order's ``new_bom``. That field is only
-		ever written by the Repair Order's own ``on_submit`` when ``required_design == 'No'``,
-		so a Manual/CAD-design repair never gets one and demanding it blocked the unpack
-		outright. Throws only if there is no Repair Order link, or it carries no ``bom``.
+		Keyed on the work order alone, not on the serial: one Repair MWO unpacks one
+		finished serial, and keying on the serial too would let a cleared/reassigned
+		serial slip a second unpack past the guard. Cancelled entries (docstatus 2) are
+		deliberately ignored so a legitimate retry after cancellation stays possible;
+		drafts count, because the batches and rows of a draft already exist.
 		"""
-		pmo_name = self.manufacturing_order
+		return frappe.db.get_value(
+			"Stock Entry",
+			{
+				"manufacturing_work_order": self.name,
+				"stock_entry_type": "Repair Unpack",
+				"docstatus": ["!=", 2],
+			},
+			"name",
+		)
+
+	def _assert_serial_matches_bom(self, serial_bom):
+		"""The serial being unpacked must be the item its Serial No BOM manufactures.
+
+		The work order's own item is deliberately NOT compared: a repair can change the
+		design (attribute change), so the MWO makes e.g. BA05820-002 while the piece in hand
+		is a BA05820-001 serial. What is unpacked is the serial against ITS BOM, so the two
+		of them must agree. Returns the serial's item code.
+		"""
+		serial_item = frappe.db.get_value("Serial No", self.serial_no, "item_code")
+		if not serial_item:
+			frappe.throw(_("Serial No {0} does not exist.").format(self.serial_no))
+		bom_item = frappe.db.get_value("BOM", serial_bom, "item")
+		if serial_item != bom_item:
+			frappe.throw(
+				_(
+					"Serial No {0} is Item {1}, but its Serial No BOM {2} makes {3}. "
+					"Refusing to unpack against a BOM of another item."
+				).format(self.serial_no, serial_item, serial_bom, bom_item or "-")
+			)
+		return serial_item
+
+	def _sync_repair_order_master_bom(self):
+		"""Write the Repair Order's design BOM to master_bom (PMO + this MWO), if there is one.
+
+		Not a gate: the unpack books the serial's own BOM, so a repair with no Repair Order (a
+		customer Purchase Order repair, or any other) unpacks all the same and keeps its
+		master_bom. The design BOM is written only because it drives repair pricing/quotation.
+		"""
+		if not self._has_repair_order_link():
+			return
+		order_form_id = frappe.db.get_value(
+			"Parent Manufacturing Order", self.manufacturing_order, "order_form_id"
+		)
+		design_bom = get_repair_order_design_bom("Repair Order", order_form_id)
+		if not design_bom:
+			return
+		frappe.db.set_value(
+			"Parent Manufacturing Order", self.manufacturing_order, "master_bom", design_bom
+		)
+		self.db_set("master_bom", design_bom)
+
+	def _assert_serial_matches_repair_order(self):
+		"""When the repair has a Repair Order, its serial must be this work order's serial.
+
+		The serial-vs-BOM check holds for almost any serial, so on its own it would not catch a
+		mistyped or pasted serial. The Repair Order's serial survives a design change, so it
+		keeps that protection. A repair without a Repair Order is not checked here.
+		"""
 		order_form_type, order_form_id = frappe.db.get_value(
 			"Parent Manufacturing Order",
-			pmo_name,
+			self.manufacturing_order,
 			["order_form_type", "order_form_id"],
 		) or (None, None)
 		if order_form_type != "Repair Order" or not order_form_id:
+			return
+		order_serial = frappe.db.get_value("Repair Order", order_form_id, "serial_no")
+		if order_serial and order_serial != self.serial_no:
 			frappe.throw(
 				_(
-					"No Repair Order is linked to {0}; cannot resolve the repair BOM to unpack."
-				).format(pmo_name)
+					"Serial No {0} is not the serial of Repair Order {1} ({2}). "
+					"Refusing to unpack an unrelated serial."
+				).format(self.serial_no, order_form_id, order_serial)
 			)
-		design_bom = frappe.db.get_value("Repair Order", order_form_id, "bom")
-		if not design_bom:
-			frappe.throw(
-				_(
-					"Repair Order {0} has no BOM to unpack; set its design BOM first."
-				).format(order_form_id)
-			)
-		return design_bom, pmo_name
+
+	def _has_repair_order_link(self):
+		order_form_type, order_form_id = frappe.db.get_value(
+			"Parent Manufacturing Order",
+			self.manufacturing_order,
+			["order_form_type", "order_form_id"],
+		) or (None, None)
+		return order_form_type == "Repair Order" and bool(order_form_id)
 
 	def _resolve_serial_bom(self):
-		"""The as-built BOM of the serial being unpacked (Serial No.custom_bom_no).
+		"""The BOM of the serial being unpacked: the work order's Serial No BOM
+		(serial_id_bom), else the serial's own BOM (Serial No.custom_bom_no).
 
 		That, and not the Repair Order's design BOM, describes what is physically in the
-		piece. No fallback: unpacking against another BOM would book the wrong materials.
+		piece. Never the design BOM: unpacking against it would book the wrong materials.
 		"""
-		serial_bom = frappe.db.get_value("Serial No", self.serial_no, "custom_bom_no")
+		serial_bom = getattr(self, "serial_id_bom", None) or frappe.db.get_value(
+			"Serial No", self.serial_no, "custom_bom_no"
+		)
 		if not serial_bom:
 			frappe.throw(
 				_(
@@ -501,8 +589,7 @@ class ManufacturingWorkOrder(Document):
 		order's Diamond Grade (design diamond rows carry the sieve/type/shape but not
 		the grade -- that comes from the order). The in-memory copy is never saved.
 
-		``design_bom`` comes from ``_resolve_repair_order_bom``, which has already
-		validated the Repair Order link.
+		``design_bom`` is the serial's BOM (``_resolve_serial_bom``).
 
 		Returns (components, gross_wt, bom_qty) where
 		``components = [{"item_code", "qty"}]`` aggregated by item.
@@ -559,19 +646,6 @@ class ManufacturingWorkOrder(Document):
 		]
 		return component_rows, flt(design.gross_weight), flt(design.quantity) or 1.0
 
-	def _assert_serial_in_department(self, source_wh):
-		"""Block unpacking unless the serial's current warehouse belongs to THIS work
-		order's department. Department stored as "" and NULL are normalized together.
-		"""
-		sn_dept = frappe.db.get_value("Warehouse", source_wh, "department")
-		if (sn_dept or None) != (self.department or None):
-			frappe.throw(
-				_(
-					"Serial No {0} is in {1} (department {2}), not this work order's "
-					"department {3}. Move it into a {3} warehouse before unpacking."
-				).format(self.serial_no, source_wh, sn_dept or "-", self.department)
-			)
-
 	def _assert_components_bookable(self, item_codes, bom_name):
 		"""Fail fast (before building the SE) if any component is serial-tracked with no
 		Serial No Series. erpnext cannot auto-generate a serial bundle for such an inward
@@ -594,11 +668,11 @@ class ManufacturingWorkOrder(Document):
 
 	@frappe.whitelist()
 	def create_unpack_serial_no_stock_entry(self):
-		"""Unpack a repaired FG serial into the raw materials of ITS OWN BOM as Customer
-		Goods.
+		"""Unpack a repaired FG serial into the raw materials of ITS OWN BOM, booked as
+		Regular Stock.
 
 		Consumes the finished-good serial from the RM warehouse that currently holds
-		it and books the raw materials of the serial's as-built BOM (Serial No.custom_bom_no)
+		it and books the raw materials of the serial's BOM (serial_id_bom, else Serial No.custom_bom_no)
 		into the work order's warehouse (see _resolve_unpack_target_warehouse), so the repair
 		operations have their inputs without a separate stock transfer. Only valid for Repair work orders (see the Unpack
 		Serial No button). This is a Customer-Goods sibling of
@@ -610,20 +684,44 @@ class ManufacturingWorkOrder(Document):
 		if pmo_type != "Repair" or not self.serial_no:
 			frappe.throw(
 				_(
-					"Unpack Raw Material is only available for Repair work orders that "
+					"Unpack Serial No is only available for Repair work orders that "
 					"carry a serial number."
 				)
 			)
+		if self.docstatus != 1:
+			frappe.throw(
+				_("Unpack Serial No requires a submitted Manufacturing Work Order.")
+			)
+		# A finding work order carries the same serial as the main one, but only makes a
+		# finding: unpacking there would book the whole piece onto the wrong operation.
+		if self.is_finding_mwo:
+			frappe.throw(
+				_(
+					"{0} is a finding work order. Unpack Serial No from the main work order "
+					"of this repair."
+				).format(self.name)
+			)
 
-		# The Repair Order's design BOM is still persisted onto the PMO + this MWO (it
-		# drives repair pricing/quotation), but it is NOT what gets unpacked: the piece in
-		# hand was built against its own BOM, so the components booked come from that one.
-		design_bom, pmo_name = self._resolve_repair_order_bom()
-		frappe.db.set_value(
-			"Parent Manufacturing Order", pmo_name, "master_bom", design_bom
-		)
-		self.db_set("master_bom", design_bom)
+		# Idempotency: a double-click, a page reload mid-post or a retried request must not
+		# produce a second Stock Entry -- that would consume the serial twice, mint a second
+		# set of component batches and double every MOP weight booked off these rows.
+		if existing := self.find_existing_unpack_entry():
+			frappe.throw(
+				_(
+					"Serial No {0} has already been unpacked for this work order by Stock "
+					"Entry {1}. Cancel it first if you need to unpack again."
+				).format(self.serial_no, get_link_to_form("Stock Entry", existing))
+			)
+
+		# Only the serial and its BOM decide what is unpacked; no Repair Order is needed. The
+		# Repair Order's design BOM, when there is one, is still written to master_bom.
 		serial_bom = self._resolve_serial_bom()
+		# The serial must be the item its BOM makes. The work order's own item is not
+		# compared: a design-change repair makes another item from this serial.
+		serial_item = self._assert_serial_matches_bom(serial_bom)
+		self._assert_serial_matches_repair_order()
+		self._sync_repair_order_master_bom()
+		pmo_name = self.manufacturing_order
 
 		# Source: the RM warehouse that currently holds the serial (not the
 		# manufacturer's repair warehouse used by the legacy method).
@@ -635,21 +733,26 @@ class ManufacturingWorkOrder(Document):
 				).format(self.serial_no)
 			)
 
-		# The serial must physically sit in a warehouse of THIS work order's
-		# department before it can be unpacked here.
-		self._assert_serial_in_department(source_wh)
+		# The serial leaves from its own warehouse's department; the work order's department
+		# is not compared.
+		source_department = frappe.db.get_value("Warehouse", source_wh, "department")
 
 		target_wh = self._resolve_unpack_target_warehouse()
 
-		source_inventory_type, source_customer, customer = _resolve_unpack_inventory(
-			self.serial_no, self.manufacturing_order
+		source_inventory_type, source_customer = _resolve_unpack_inventory(
+			self.serial_no
 		)
-		if not customer:
+		# The serial leaves under its own owner. A Customer Goods serial whose batch names no
+		# customer cannot be consumed that way (ownership normalisation would book it as
+		# Regular Stock and the outward ledger entry would not match), so say so up front.
+		if source_inventory_type in ("Customer Goods", "Customer Stock") and not (
+			source_customer
+		):
 			frappe.throw(
 				_(
-					"Cannot unpack as Customer Goods: no customer found on the serial's "
-					"batch or on Parent Manufacturing Order {0}."
-				).format(self.manufacturing_order)
+					"Serial No {0} is {1} but its batch has no customer, so it cannot be "
+					"unpacked. Set the customer on the serial's batch first."
+				).format(self.serial_no, source_inventory_type)
 			)
 
 		# Unpack the FULL item, not the reduced repair new_bom: resolve every
@@ -680,7 +783,8 @@ class ManufacturingWorkOrder(Document):
 				"stock_entry_type": "Repair Unpack",
 				"purpose": "Repack",
 				"company": self.company,
-				"inventory_type": "Customer Goods",
+				# The unpacked materials are booked as Regular Stock (target rows below).
+				"inventory_type": "Regular Stock",
 				"auto_created": 1,
 				"branch": self.branch,
 				# Header MWO/PMO/operation are required by the MOP-Log + reservation
@@ -693,17 +797,19 @@ class ManufacturingWorkOrder(Document):
 		)
 		# Source row: consume the FG serial under its ACTUAL inventory type so the
 		# outward ledger entry nets against real stock (inventory_type is a
-		# ledger-enforced Inventory Dimension). Gross weight is the full design gross
-		# so the disassembly is mass-balanced against the resolved components.
+		# ledger-enforced Inventory Dimension). Gross weight is the full gross of the
+		# serial's BOM so the disassembly is mass-balanced against the resolved components.
+		# The item consumed is the SERIAL's item, which differs from the work order's
+		# item when the repair changes the design.
 		se.append(
 			"items",
 			{
-				"item_code": self.item_code,
+				"item_code": serial_item,
 				"qty": self.qty,
 				"inventory_type": source_inventory_type,
 				"customer": source_customer,
 				"serial_no": self.serial_no,
-				"department": self.department,
+				"department": source_department,
 				"manufacturer": self.manufacturer,
 				"use_serial_batch_fields": 1,
 				"s_warehouse": source_wh,
@@ -716,7 +822,7 @@ class ManufacturingWorkOrder(Document):
 			item_code = comp["item_code"]
 			qty = flt((self.qty * comp["qty"]) / design_qty, 3)
 
-			# Only batch-tracked items get a (Customer Goods) child batch; setting a
+			# Only batch-tracked items get a (Regular Stock) child batch; setting a
 			# batch on a non-batch item would fail SE validation at submit.
 			has_batch, batch_number_series = frappe.db.get_value(
 				"Item", item_code, ["has_batch_no", "batch_number_series"]
@@ -729,13 +835,14 @@ class ManufacturingWorkOrder(Document):
 					batch_doc.batch_id = make_autoname(
 						batch_number_series, doc=batch_doc
 					)
-				batch_doc.custom_inventory_type = "Customer Goods"
-				batch_doc.custom_customer = customer
-				# Unpacked raw material is the customer's repair stock -- tag the voucher type
-				# so it is correctly identified as Customer Repair downstream (the SE-level
-				# customer_voucher_type cannot be used here: it would trip
-				# inventory_utils.validate_customer_voucher's "Customer Repair" branch, which
-				# forbids batch-tracked rows).
+				# Unpacked raw material is booked as Regular Stock: no customer on the
+				# batch, matching the Regular Stock target row it is received on.
+				batch_doc.custom_inventory_type = "Regular Stock"
+				# Still marked as repair material. SNC settlement skips "Customer Repair"
+				# batches (snc._row_needs_settlement); without the mark a customer-gold
+				# repair would settle this metal as borrowed (None != the order's
+				# customer). Batch validation only rewrites the voucher type on a batch
+				# that has a customer, so the mark survives on this one.
 				batch_doc.custom_customer_voucher_type = "Customer Repair"
 				batch_doc.flags.ignore_permissions = True
 				batch_doc.save()
@@ -744,8 +851,8 @@ class ManufacturingWorkOrder(Document):
 			row = {
 				"item_code": item_code,
 				"qty": qty,
-				"inventory_type": "Customer Goods",
-				"customer": customer,
+				"inventory_type": "Regular Stock",
+				"customer": None,
 				"t_warehouse": target_wh,
 				"department": self.department,
 				"use_serial_batch_fields": 1,
@@ -769,6 +876,7 @@ class ManufacturingWorkOrder(Document):
 		se.save()
 		self._rate_unpacked_components(se)
 		se.save()
+		_link_batches_to_rows(se)
 		se.submit()
 		return se.name
 
@@ -948,16 +1056,95 @@ class ManufacturingWorkOrder(Document):
 		create_se_entry(self)
 
 
-def _resolve_unpack_inventory(serial_no, pmo):
+def cumulative_loss_wt(sibling_mwos):
+	"""The FG work order's process loss: every LOSS recorded on an operation of its siblings.
+
+	Every other header weight is a balance, so the latest operation carries it forward and
+	sync_mwo_weights reads it there. loss_wt is not a balance -- it is the change measured
+	on the one operation that was received (Employee IR writes received_gross_wt - gross_wt
+	on it), and the operation Employee IR creates next starts at 0. Summed over the latest
+	operations it was therefore always 0 (F14).
+
+	Only an operation with a SUBMITTED Employee IR receive counts. That is the only real
+	writer of loss_wt; every other value on an operation is a leftover: a cancelled receive
+	leaves its figure behind, Department IR's copy_doc carries no_copy fields forward (it zeroes
+	them only for a refined work order), and create_manufacturing_operation seeds a split
+	child's first operation from the header the split copied from its parent.
+
+	Only the negative values are losses. The field is "Loss / Increase Wt", and an increase
+	is material coming IN, not a process gain: the casting operation is issued at gross 0 and
+	received at the whole cast weight, and assembly receives the findings it attaches. On
+	kg-gk 2,153 of 2,183 positive Casting rows equal the entire cast weight. Netting them
+	against the losses gave PMO-KGJPL-NE05090-002-0001 a "loss" of +34.25 g for a piece that
+	lost 5.63 g. The per-operation reports read loss the same way (only negative loss_wt).
+
+	The result keeps the field's sign: negative, or 0 when nothing was lost. Reports that list
+	operations must not also list the FG work order, or the loss shows twice -- they filter
+	for_fg = 0.
+	"""
+	if not sibling_mwos:
+		return 0.0
+	operations = frappe.db.sql(
+		"""
+		SELECT name, loss_wt
+		FROM `tabManufacturing Operation`
+		WHERE manufacturing_work_order IN %s
+		""",
+		(tuple(sibling_mwos),),
+	)
+	if not operations:
+		return 0.0
+	received = {
+		row[0]
+		for row in frappe.db.sql(
+			"""
+			SELECT DISTINCT eiro.manufacturing_operation
+			FROM `tabEmployee IR Operation` eiro
+			INNER JOIN `tabEmployee IR` eir ON eir.name = eiro.parent
+			WHERE eir.type = 'Receive' AND eir.docstatus = 1
+				AND eiro.manufacturing_operation IN %s
+			""",
+			(tuple(name for name, _loss in operations),),
+		)
+	}
+	return flt(
+		sum(min(flt(loss), 0.0) for name, loss in operations if name in received), 3
+	)
+
+
+def _link_batches_to_rows(se):
+	"""Tie each batch the unpack minted to the Stock Entry row that receives it.
+
+	The batches are created before the entry exists, so they never got a reference to it.
+	The Batch Rate is stamped from the creating row
+	(``batch/doc_events/utils.update_inventory_dimentions``, found through
+	``reference_doctype`` + ``custom_voucher_detail_no``) when ERPNext re-saves the batch on
+	submit -- and ERPNext fills ``reference_doctype`` only after that re-save. Without the
+	link every unpacked batch kept a Batch Rate of 0.
+	"""
+	for row in se.items:
+		if row.get("t_warehouse") and row.get("batch_no") and row.get("name"):
+			frappe.db.set_value(
+				"Batch",
+				row.batch_no,
+				{
+					"reference_doctype": "Stock Entry",
+					"reference_name": se.name,
+					"custom_voucher_detail_no": row.name,
+				},
+				update_modified=False,
+			)
+
+
+def _resolve_unpack_inventory(serial_no):
 	"""Inventory context for the unpack SE.
 
 	`inventory_type` is a ledger-enforced Inventory Dimension, so the SOURCE row
 	must consume the serial under its ACTUAL inventory type (else the outward SLE
 	goes negative for the wrong dimension). The unpacked TARGET rows are booked as
-	Customer Goods per spec.
+	Regular Stock and need no owner.
 
-	Returns (source_inventory_type, source_customer, customer) where `customer` is
-	the owner assigned to the Customer-Goods target rows.
+	Returns (source_inventory_type, source_customer).
 	"""
 	source_inventory_type = "Regular Stock"
 	source_customer = None
@@ -975,10 +1162,7 @@ def _resolve_unpack_inventory(serial_no, pmo):
 			if source_inventory_type == "Customer Goods":
 				source_customer = batch_info.custom_customer
 
-	customer = source_customer or frappe.db.get_value(
-		"Parent Manufacturing Order", pmo, "customer"
-	)
-	return source_inventory_type, source_customer, customer
+	return source_inventory_type, source_customer
 
 
 def create_manufacturing_operation(doc):
@@ -1205,10 +1389,12 @@ def _validate_split_basics(docname):
 		docname,
 		[
 			"docstatus",
+			"status",
 			"has_split_mwo",
 			"department",
 			"gross_wt",
 			"manufacturing_operation",
+			"manufacturing_order",
 		],
 		as_dict=True,
 	)
@@ -1217,6 +1403,23 @@ def _validate_split_basics(docname):
 			_("Work Order {0} must be submitted before it can be split.").format(
 				docname
 			)
+		)
+
+	# A Close / Hold request waits for the work orders to come back, not for new ones.
+	if state := pmo_request_state(mwo.get("manufacturing_order")):
+		frappe.throw(
+			request_message(mwo.manufacturing_order, state)
+			+ " "
+			+ _(
+				"Work Order {0} cannot be split until the request is done or withdrawn."
+			).format(docname)
+		)
+
+	# Held or closed with its PMO: the split would close it and start new work orders under
+	# a PMO that takes none. (A split parent is Closed too, but has_split_mwo says so below.)
+	if mwo.status == "Hold" or (mwo.status == "Closed" and not cint(mwo.has_split_mwo)):
+		frappe.throw(
+			_("Work Order {0} is {1} and cannot be split.").format(docname, mwo.status)
 		)
 
 	# A split parent keeps its department and zero weight, and its pending operations are

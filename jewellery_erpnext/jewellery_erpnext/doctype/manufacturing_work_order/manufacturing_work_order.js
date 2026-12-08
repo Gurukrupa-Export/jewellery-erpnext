@@ -25,17 +25,29 @@ frappe.ui.form.on("Manufacturing Work Order", {
 									response.message.make_receive && response.message.make_receive.docname
 										? response.message.make_receive.docname
 										: __("Not created");
+								// Gold taken back from another work order that ran on it (a swap).
+								const swaps = (response.message.swaps || [])
+									.map((swap) =>
+										__("{0}: Material Receive {1}, Material Transfer {2}", [
+											swap.lender,
+											swap.make_receive || __("None"),
+											swap.transfer || __("None"),
+										])
+									)
+									.join("<br>");
 								frappe.msgprint({
 									title: __("SNC Created"),
 									indicator: "green",
-									message: __(
-										"Material Receive: {0}<br>Metal Conversion: {1}<br>Material Transfer: {2}",
-										[
-											make_receive,
-											(response.message.conversions || []).join(", ") || __("None"),
-											(response.message.transfers || []).join(", ") || __("None"),
-										]
-									),
+									message:
+										__(
+											"Material Receive: {0}<br>Metal Conversion: {1}<br>Material Transfer: {2}",
+											[
+												make_receive,
+												(response.message.conversions || []).join(", ") || __("None"),
+												(response.message.transfers || []).join(", ") || __("None"),
+											]
+										) +
+										(swaps ? "<br><br>" + __("Taken back from:") + "<br>" + swaps : ""),
 								});
 								frm.reload_doc();
 							},
@@ -53,10 +65,10 @@ frappe.ui.form.on("Manufacturing Work Order", {
 				frm.trigger("split_work_order");
 			});
 		}
-		// Single unpack button, Repair work orders only: unpacks the repaired serial
-		// into the linked Repair Order's BOM raw materials as Customer Goods. PMO type
-		// is not on the form, so resolve it before adding the button.
-		if (frm.doc.docstatus == 1 && frm.doc.serial_no) {
+		// Single unpack button, Repair work orders only (never a finding work order): unpacks
+		// the repaired serial into its own BOM's raw materials. PMO type is not on the form,
+		// so resolve it before adding the button.
+		if (frm.doc.docstatus == 1 && frm.doc.serial_no && !frm.doc.is_finding_mwo) {
 			frappe.db
 				.get_value("Parent Manufacturing Order", frm.doc.manufacturing_order, "type")
 				.then((r) => {
