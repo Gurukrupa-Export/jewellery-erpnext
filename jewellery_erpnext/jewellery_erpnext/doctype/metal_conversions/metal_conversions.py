@@ -11,6 +11,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, flt, nowtime
 
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.customer_gold_components import (
 	get_company_component_qty,
 )
@@ -26,9 +27,12 @@ from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.doc_events.ch
 from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.doc_events.chain_subcontracting import (
 	cancel_chain,
 	chain_issued,
+	employee_alloy_purities,
+	employee_alloy_qty,
 	get_department_chain_flags,
 	guard_trash,
 	is_chain,
+	issued_alloy_qty,
 	max_target_qty,
 	receive_split,
 	run_receive,
@@ -165,10 +169,14 @@ class MetalConversions(Document):
 		validate_chain(self)
 		validate_source_target_differ(self)
 		validate_finding_to_finding(self)
-		update_alloy_betch(self)
-		# Once Issue has moved the metal to the supplier the allocation is a record, not a
-		# plan: re-allocating against the department warehouse would find nothing there.
+		# Once Issue has moved the metal (and an employee's alloy) out, the allocation is a
+		# record, not a plan: re-allocating against the department warehouse would find
+		# nothing there.
 		if not chain_issued(self):
+			# A chain conversion's Alloy Qty is sized by the server; Source Alloy is checked at
+			# Issue (with a message naming the conversion), so a Draft saves without it.
+			if not (is_chain(self) and not self.source_alloy):
+				update_alloy_betch(self)
 			update_source_betch(self)
 		validate_customer_metal_target(self)
 		validate_customer_finding_source(self)
@@ -236,18 +244,29 @@ class MetalConversions(Document):
 	@frappe.whitelist()
 	def get_chain_receive_qtys(self):
 		"""Receive figures for the form: the Target Qty a subcontracted chain conversion
-		converts to (None when its items carry no purity -- then it is typed in) and the
-		Process Loss the current Target Qty books."""
+		converts to (None when its items carry no purity -- then it is typed in), the
+		Process Loss the current Target Qty books, and the alloy an employee conversion
+		needs. An employee making a lower Target Metal Purity gets Source Qty + that
+		alloy."""
 		if not is_chain(self):
-			return {"max_target_qty": None, "loss_qty": 0}
+			return {"max_target_qty": None, "loss_qty": 0, "alloy_qty": 0}
 		precision = _qty_precision()
-		fill = (
-			max_target_qty(self, flt(self.source_qty, precision))
-			if subcontracted_purities(self)
-			else None
-		)
+		source_qty = flt(self.source_qty, precision)
+		alloy_qty = 0
+		fill = None
+		if subcontracted_purities(self):
+			fill = max_target_qty(self, source_qty)
+		elif employee_alloy_purities(self):
+			# Draft: the alloy to issue; after Issue: what was issued.
+			alloy_qty = (
+				issued_alloy_qty(self)
+				if chain_issued(self)
+				else employee_alloy_qty(self, precision)
+			)
+			if alloy_qty:
+				fill = flt(source_qty + alloy_qty, precision)
 		loss_qty = receive_split(self, precision)[1] if flt(self.target_qty) else 0
-		return {"max_target_qty": fill, "loss_qty": loss_qty}
+		return {"max_target_qty": fill, "loss_qty": loss_qty, "alloy_qty": alloy_qty}
 
 	def validate_target_qty(self):
 		"""Target Qty must be what the purity masters make of Source Qty, to one posting unit.
@@ -278,10 +297,10 @@ class MetalConversions(Document):
 					"Target Qty {0} is not what {1} of {2} converts to at the configured purities ({3}). "
 					"Select the Target Item again to recalculate."
 				).format(
-					flt(self.target_qty, precision),
-					flt(self.source_qty, precision),
+					fmt3(self.target_qty),
+					fmt3(self.source_qty),
 					self.source_item,
-					flt(expected, precision),
+					fmt3(expected),
 				)
 			)
 
@@ -445,8 +464,11 @@ class MetalConversions(Document):
 		if source_item_purity:
 			if target_item_purity:
 				if target_item_purity != 0:
-					target_qty = float(
-						(self.source_qty * source_item_purity) / target_item_purity
+					target_qty = round(
+						float(
+							(self.source_qty * source_item_purity) / target_item_purity
+						),
+						3,
 					)
 					alloy_qty = round(float((target_qty - self.source_qty)), 3)
 				else:
@@ -498,7 +520,7 @@ class MetalConversions(Document):
 				if alloy_qty_bail:
 					if flt(_alloy_qty) > alloy_qty_bail:
 						frappe.throw(
-							f"Alloy <b>{_alloy}</b> Bailance qty is {alloy_qty_bail}</br>We need {_alloy_qty} Respective <b>{self.source_warehouse}</b> Warehouse."
+							f"Alloy <b>{_alloy}</b> Bailance qty is {fmt3(alloy_qty_bail)}</br>We need {fmt3(_alloy_qty)} Respective <b>{self.source_warehouse}</b> Warehouse."
 						)
 				else:
 					frappe.throw(
@@ -517,7 +539,7 @@ class MetalConversions(Document):
 				if actual_qty:
 					if self.alloy_qty > actual_qty:
 						frappe.throw(
-							f"Alloy <b>{self.alloy}</b> Bailance qty is {actual_qty}</br>We need {self.alloy_qty} Respective <b>{self.source_warehouse}</b> Warehouse."
+							f"Alloy <b>{self.alloy}</b> Bailance qty is {fmt3(actual_qty)}</br>We need {fmt3(self.alloy_qty)} Respective <b>{self.source_warehouse}</b> Warehouse."
 						)
 				else:
 					frappe.throw(
@@ -765,7 +787,7 @@ def make_metal_stock_entry(self):
 		frappe.throw(
 			_(
 				"Target Qty {0} does not match the {1} booked across conversion lanes. Please re-save the document."
-			).format(flt(self.target_qty, precision), booked_target)
+			).format(fmt3(self.target_qty), fmt3(booked_target))
 		)
 
 	se.save()
@@ -920,7 +942,7 @@ def _check_target_total(target_qty, booked_total, precision):
 			_(
 				"Target Qty {0} does not match the {1} that the source quantity and the stored alloy "
 				"quantity make. Recalculate the conversion and try again."
-			).format(flt(target_qty, precision), flt(booked_total, precision))
+			).format(fmt3(target_qty), fmt3(booked_total))
 		)
 
 
@@ -935,7 +957,7 @@ def _check_alloy_covered(alloy_item, rows, needs, precision):
 			_(
 				"Alloy {0}: the allocated batches cover {1} but this conversion needs {2}. "
 				"Please re-save the document."
-			).format(alloy_item, handed, needed)
+			).format(alloy_item, fmt3(handed), fmt3(needed))
 		)
 
 
@@ -1378,7 +1400,7 @@ def make_multiple_customer_metal_stock_entry(self, lane_map):
 			_(
 				"Target Qty {0} is not what the source rows convert to at the configured "
 				"purities ({1}). Press Calculate again."
-			).format(flt(self.m_target_qty, precision), flt(expected, precision))
+			).format(fmt3(self.m_target_qty), fmt3(expected))
 		)
 
 	needs = []
@@ -1451,7 +1473,7 @@ def make_multiple_customer_metal_stock_entry(self, lane_map):
 		frappe.throw(
 			_(
 				"Target Qty {0} does not match the {1} booked across conversion lanes. Please re-save the document."
-			).format(flt(self.m_target_qty, precision), booked_target)
+			).format(fmt3(self.m_target_qty), fmt3(booked_target))
 		)
 
 	se.save()

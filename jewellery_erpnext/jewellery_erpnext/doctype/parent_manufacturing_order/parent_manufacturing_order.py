@@ -1,6 +1,8 @@
 # Copyright (c) 2023, Nirali and contributors
 # For license information, please see license.txt
 
+import json
+
 import frappe
 from erpnext.controllers.item_variant import create_variant, get_variant
 from frappe import _
@@ -53,7 +55,12 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.utils import (
 	update_parent_details,
 )
-from jewellery_erpnext.utils import get_serial_bom, update_existing
+from jewellery_erpnext.utils import (
+	get_doc_values,
+	get_serial_bom,
+	is_purchase_order_repair,
+	update_existing,
+)
 
 _VARIANT_TO_ITEM_TYPE = {
 	"M": "metal_item",
@@ -132,6 +139,17 @@ def _get_raw_material_warehouse(department):
 		"Warehouse",
 		{"disabled": 0, "department": department, "warehouse_type": "Raw Material"},
 		"name",
+	)
+
+
+def get_item_product_size(item_code):
+	"""The Item's "Product Size" attribute (its Item Variant Attribute row), or None."""
+	if not item_code:
+		return None
+	return frappe.db.get_value(
+		"Item Variant Attribute",
+		{"parent": item_code, "parenttype": "Item", "attribute": "Product Size"},
+		"attribute_value",
 	)
 
 
@@ -461,6 +479,11 @@ class ParentManufacturingOrder(Document):
 		# always did) -- not whatever the quotation / plan row carried, which for a repair
 		# is usually the item's design BOM. The row's value is kept only when the serial
 		# has no BOM of its own.
+		# A repair from a customer's Purchase Order is the exception: that PO names the
+		# serial's BOM itself (translated to this site's BOM by make_quotation), so the value
+		# it carried is kept.
+		if self.serial_id_bom and is_purchase_order_repair(self.sales_order_item):
+			return
 		if serial_bom := get_serial_bom(self.serial_no):
 			if serial_bom != self.serial_id_bom:
 				self.db_set("serial_id_bom", serial_bom)
@@ -469,6 +492,13 @@ class ParentManufacturingOrder(Document):
 		# Kept ABOVE the is_new/ignore_validations early-return so the Mould List ID
 		# is populated on insert (independent re-derivation from this PMO's own item_code).
 		self.mould_id = get_current_mould_id(self.item_code)
+		# The design Item's StyleBio and Product Size, shown on the PMO.
+		self.stylebio = (
+			frappe.db.get_value("Item", self.item_code, "stylebio")
+			if self.item_code
+			else None
+		)
+		self.product_size = get_item_product_size(self.item_code)
 		# Also above it: the grade a PMO carries has to be legitimate from the moment it is
 		# created, and validate is the only hook frappe runs on both save and submit.
 		self._validate_diamond_grade_policy()
@@ -567,6 +597,15 @@ class ParentManufacturingOrder(Document):
 			and not pmo_blocking_state(self.name)
 			and tracking_bom_is_draft(self)
 			and can_create_pmo_material_request(),
+		)
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+			can_create_refinery_work_order,
+		)
+
+		# Shown only when the Manufacturer's Refinery Department holds one of its work orders.
+		self.set_onload(
+			"can_create_refinery_wo",
+			not pmo_blocking_state(self.name) and can_create_refinery_work_order(self),
 		)
 
 	def on_update_after_submit(self):
@@ -1504,7 +1543,9 @@ def set_metal_tolerance_table(self):
 	bom = self.custom_tracking_bom
 	if not bom:
 		frappe.throw(_("BOM is missing"))
-	bom_doc = frappe.get_doc("Tracking Bom", bom)
+	bom_doc = get_doc_values(
+		"Tracking Bom", bom, ["gross_weight", "metal_and_finding_weight"]
+	)
 
 	# Rebuilt from scratch on every run. The table carries no no_copy, so an amended PMO
 	# arrives holding the previous document's rows and would otherwise accumulate a
@@ -1906,6 +1947,67 @@ def hold_mop(self):
 			)
 
 
+def _remote_error_message(response):
+	"""Pull the readable message out of a Frappe error response."""
+	if response is None:
+		return ""
+	try:
+		body = response.json()
+	except ValueError:
+		return (response.text or "")[:500]
+	messages = []
+	if body.get("_server_messages"):
+		try:
+			for m in json.loads(body["_server_messages"]):
+				messages.append(json.loads(m).get("message", ""))
+		except (ValueError, AttributeError):
+			messages.append(body["_server_messages"])
+	if not messages and body.get("exception"):
+		messages.append(body["exception"])
+	return "<br>".join(m for m in messages if m)
+
+
+def _create_cad_mwo_on_remote_site(to_site, fg_doc):
+	from urllib.parse import urlparse
+
+	import requests
+
+	# Accept a pasted desk URL (e.g. http://host:8001/app/manufacturing-work-order)
+	parsed = urlparse(to_site if "://" in to_site else f"http://{to_site}")
+	to_site = f"{parsed.scheme}://{parsed.netloc}"
+
+	api_key = frappe.db.get_single_value("Data Migration in KGGK", "api_key")
+	# api_secret = frappe.db.get_single_value("Data Migration in KGGK", "api_secret")
+	migration_settings = frappe.get_single("Data Migration in KGGK")
+	api_secret = migration_settings.get_password("api_secret")
+	url = f"{to_site}/api/method/gke_customization.gke_order_forms.doc_events.manufacturing_work_order.create_cad_mwo"
+	payload = fg_doc.as_dict(convert_dates_to_str=True)
+	try:
+		response = requests.post(
+			url,
+			headers={"Authorization": f"token {api_key}:{api_secret}"},
+			json={"data": payload},
+			timeout=30,
+		)
+		response.raise_for_status()
+		result = response.json().get("message") or {}
+	except requests.exceptions.RequestException as e:
+		frappe.throw(
+			f"Failed to create CAD/CAM Manufacturing Work Order on {to_site}: {e}<br>"
+			f"{_remote_error_message(getattr(e, 'response', None))}"
+		)
+
+	if result.get("already_exists"):
+		frappe.msgprint(
+			f"Manufacturing Work Order for CAD/CAM Department is <b>already</b> created on {to_site}: <b>{result.get('name')}</b>"
+		)
+	else:
+		frappe.msgprint(
+			f"Manufacturing Work Order <b>{result.get('name')}</b> for CAD/CAM Department is created on {to_site}."
+		)
+	return result
+
+
 @frappe.whitelist()
 def create_mwo(pmo, doc, reason=None):
 	refuse_while_blocked(pmo, _("No new work order can be created for it."))
@@ -1934,6 +2036,7 @@ def create_mwo(pmo, doc, reason=None):
 		{"manufacturer": doc.manufacturer},
 		"default_cad_department",
 	)
+	# frappe.throw(f"{doc.manufacturer}")
 	fg_doc.metal_touch = doc.metal_touch
 	fg_doc.metal_type = doc.metal_type
 	fg_doc.metal_purity = doc.metal_purity
@@ -1942,6 +2045,10 @@ def create_mwo(pmo, doc, reason=None):
 	fg_doc.auto_created = 1
 	if reason:
 		fg_doc.reason = reason
+	mwo_to_site = frappe.db.get_single_value("Data Migration in KGGK", "mwo_to_site")
+	if mwo_to_site:
+		return _create_cad_mwo_on_remote_site(mwo_to_site, fg_doc)
+
 	fg_doc.save()
 	frappe.msgprint("Manufacturing Work Order for CAD/CAM Department is created.")
 

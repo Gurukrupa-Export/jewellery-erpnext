@@ -76,6 +76,53 @@ def _cached_run(cache, query):
 	return cache[key]
 
 
+def _get_customer_metal_purity(customer, row, row_s):
+	"""Purity the customer is billed at for this metal type/touch; throws if not set."""
+	purity = frappe.db.get_value(
+		"Metal Criteria",
+		{
+			"parent": customer,
+			"metal_type": row.metal_type,
+			"metal_touch": row.metal_touch,
+		},
+		"metal_purity",
+	)
+	if purity is None:
+		frappe.throw(
+			_(
+				"Item row {0}: Metal Criteria is not set for customer {1} ({2}, {3})"
+			).format(row_s.idx, customer, row.metal_type, row.metal_touch)
+		)
+	return purity
+
+
+def _labour_e_invoice_item(metal_touch):
+	"""(name, hsn_code, uom) of the labour E Invoice Item for a metal purity, or a clear error."""
+	item = frappe.db.get_value(
+		"E Invoice Item",
+		{"is_for_labour": 1, "metal_purity": metal_touch},
+		["name", "hsn_code", "uom"],
+	)
+	if not item:
+		frappe.throw(
+			_(
+				"Set up an E Invoice Item with 'Is For Labour' ticked for purity {0}."
+			).format(metal_touch)
+		)
+	return item
+
+
+def _bom_values(bom_name, fields):
+	"""Read only ``fields`` of a BOM (attribute access, like the document).
+
+	Same failure as ``frappe.get_doc`` when the BOM does not exist.
+	"""
+	values = frappe.db.get_value("BOM", bom_name, fields, as_dict=True)
+	if not values:
+		frappe.throw(_("BOM {0} not found").format(bom_name), frappe.DoesNotExistError)
+	return values
+
+
 def before_validate(self, method):
 	if self.is_return:
 		for row in self.get("invoice_item") or []:
@@ -86,14 +133,10 @@ def before_validate(self, method):
 			if flt(row.base_amount) > 0:
 				row.base_amount = -1 * flt(row.base_amount)
 		return
-	if self.sales_type == "Hybrid":
-		has_real_items = any(
-			row.item_code != "Subcontracting Charges" for row in self.items
-		)
-		if has_real_items:
-			self.items = [
-				row for row in self.items if row.item_code != "Subcontracting Charges"
-			]
+	# A Hybrid invoice keeps the "Subcontracting Charges" row it was mapped with (from the
+	# Sales Order or the Delivery Note). on_submit() only builds the separate outwork
+	# invoice when that row is missing, so stripping it here used to split every Hybrid
+	# invoice in two.
 	if self.sales_type != "Certification":
 		sales_order = _linked_sales_order(self)
 		if sales_order and _so_gold_rate_changed(self.gold_rate, sales_order):
@@ -150,10 +193,9 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						customer_metal_purity = _get_customer_metal_purity(
+							self.customer, row, row_s
+						)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -186,10 +228,9 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						customer_metal_purity = _get_customer_metal_purity(
+							self.customer, row, row_s
+						)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -251,7 +292,19 @@ def validate(self, method):
 		)
 		for row_s in self.items:
 			if row_s.bom:
-				bom_doc = frappe.get_doc("BOM", row_s.bom)
+				bom_doc = _bom_values(
+					row_s.bom,
+					[
+						"total_diamond_pcs",
+						"total_gemstone_pcs",
+						"total_other_weight",
+						"total_metal_weight",
+						"finding_weight",
+						"total_diamond_weight_in_gms",
+						"total_gemstone_weight_in_gms",
+						"gross_weight",
+					],
+				)
 				row_s.custom_diamond_pcs = bom_doc.total_diamond_pcs
 				row_s.custom_gemstone_pcs = bom_doc.total_gemstone_pcs
 				row_s.custom_other_weight = bom_doc.total_other_weight
@@ -305,9 +358,36 @@ def validate(self, method):
 		),
 		0,
 	)
+	# Only these totals are read from each BOM: fetch them for every row in one query
+	# rather than loading the full BOM (with all its child tables) per row.
+	bom_names = {row_s.bom for row_s in self.items if row_s.bom}
+	bom_totals = (
+		{
+			b.name: b
+			for b in frappe.get_all(
+				"BOM",
+				filters={"name": ["in", list(bom_names)]},
+				fields=[
+					"name",
+					"total_diamond_pcs",
+					"total_gemstone_pcs",
+					"total_other_weight",
+					"total_metal_weight",
+					"finding_weight",
+					"total_diamond_weight_in_gms",
+					"total_gemstone_weight_in_gms",
+					"gross_weight",
+				],
+			)
+		}
+		if bom_names
+		else {}
+	)
 	for row_s in self.items:
 		if row_s.bom:
-			bom_doc = get_bom(row_s.bom)
+			# Fallback keeps get_doc's behaviour (DoesNotExistError) for a BOM the
+			# bulk read did not return.
+			bom_doc = bom_totals.get(row_s.bom) or get_bom(row_s.bom)
 			row_s.custom_diamond_pcs = bom_doc.total_diamond_pcs
 			row_s.custom_gemstone_pcs = bom_doc.total_gemstone_pcs
 			row_s.custom_other_weight = bom_doc.total_other_weight
@@ -415,7 +495,7 @@ def on_submit(self, method):
 			if row.item_code == "Subcontracting Charges":
 				return
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += round(bom_doc.making_charge, 2)
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -452,11 +532,7 @@ def on_submit(self, method):
 				"custom_is_subcontracting_charge_row": 1,
 			},
 		)
-		custom_item, hsn_code, uom = frappe.db.get_value(
-			"E Invoice Item",
-			{"is_for_labour": 1, "metal_purity": bom_doc.metal_touch},
-			["name", "hsn_code", "uom"],
-		)
+		custom_item, hsn_code, uom = _labour_e_invoice_item(bom_doc.metal_touch)
 		new_si.append(
 			"invoice_item",
 			{
@@ -491,15 +567,17 @@ def on_submit(self, method):
 			{"status": "Active", "warehouse": "Product Allocation FG - KGJPL"},
 		)
 		return
-	if self.sales_type == "Hybrid":
+	# An invoice that already carries its "Subcontracting Charges" row needs no separate
+	# outwork invoice, but must still reach the hallmarking / certification block below.
+	if self.sales_type == "Hybrid" and not any(
+		row.item_code == "Subcontracting Charges" for row in self.items
+	):
 		# _template = SALES_TYPE_ITEM_TAX_TEMPLATE["Outwork"].get(self.company)
 
 		total_making_charge = 0
 		for row in self.items:
-			if row.item_code == "Subcontracting Charges":
-				return
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += bom_doc.making_charge
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -536,11 +614,7 @@ def on_submit(self, method):
 				"custom_is_subcontracting_charge_row": 1,
 			},
 		)
-		custom_item, hsn_code, uom = frappe.db.get_value(
-			"E Invoice Item",
-			{"is_for_labour": 1, "metal_purity": bom_doc.metal_touch},
-			["name", "hsn_code", "uom"],
-		)
+		custom_item, hsn_code, uom = _labour_e_invoice_item(bom_doc.metal_touch)
 		new_si.append(
 			"invoice_item",
 			{
@@ -579,7 +653,7 @@ def on_submit(self, method):
 		for row in self.items:
 			if not row.bom:
 				continue
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["certification_amount"])
 			if bom_doc.certification_amount and separate_hallmarking_invoice:
 				custom_item, hsn_code, uom = frappe.db.get_value(
 					"E Invoice Item",
@@ -747,11 +821,50 @@ def set_gst_details(self):
 				"cost_center": t.cost_center,
 			},
 		)
+	# A Hybrid invoice keeps its "Subcontracting Charges" row next to the real rows. That row
+	# is the customer-supplied (job-work) part, so it takes the Outwork (5%) template while
+	# the real rows keep the Outright (3%) one chosen above.
+	outwork_template = outwork_rates = None
+	if self.sales_type == "Hybrid" and template_key == "Outright":
+		outwork_template = item_template_map["Outwork"].get(self.company)
+		if outwork_template:
+			outwork_rates = {"cgst": 0.0, "sgst": 0.0, "igst": 0.0}
+			for r in frappe.get_all(
+				"Item Tax Template Detail",
+				filters={"parent": outwork_template},
+				fields=["tax_type", "tax_rate"],
+			):
+				tax_type = r.tax_type or ""
+				# The 5% template also lists "... Refund" / RCM lines with negative rates.
+				if (
+					"Output" not in tax_type
+					or "RCM" in tax_type
+					or "Refund" in tax_type
+				):
+					continue
+				for key in ("CGST", "SGST", "IGST"):
+					if key in tax_type:
+						outwork_rates[key.lower()] = flt(r.tax_rate)
+
 	for item in self.items:
 		if not item.item_code:
 			continue
 
-		item.item_tax_template = item_tax_template
+		row_template, row_cgst, row_sgst, row_igst = (
+			item_tax_template,
+			cgst_rate,
+			sgst_rate,
+			igst_rate,
+		)
+		if outwork_rates and item.item_code == "Subcontracting Charges":
+			row_template = outwork_template
+			row_cgst, row_sgst, row_igst = (
+				outwork_rates["cgst"],
+				outwork_rates["sgst"],
+				outwork_rates["igst"],
+			)
+
+		item.item_tax_template = row_template
 		item.gst_treatment = "Taxable"
 		item.cgst_rate = 0.0
 		item.sgst_rate = 0.0
@@ -760,15 +873,21 @@ def set_gst_details(self):
 		item.sgst_amount = 0.0
 		item.igst_amount = 0.0
 
-		taxable_value = self.total
+		# A Hybrid invoice has several rows at different rates, so each row's GST amount
+		# is taken on that row's own value, not on the invoice total.
+		taxable_value = (
+			flt(item.get("net_amount")) or flt(item.get("amount"))
+			if self.sales_type == "Hybrid"
+			else self.total
+		)
 		if self.tax_category == "In-State":
-			item.cgst_rate = cgst_rate
-			item.sgst_rate = sgst_rate
-			item.cgst_amount = flt(taxable_value * cgst_rate / 100, 2)
-			item.sgst_amount = flt(taxable_value * sgst_rate / 100, 2)
+			item.cgst_rate = row_cgst
+			item.sgst_rate = row_sgst
+			item.cgst_amount = flt(taxable_value * row_cgst / 100, 2)
+			item.sgst_amount = flt(taxable_value * row_sgst / 100, 2)
 		else:
-			item.igst_rate = igst_rate
-			item.igst_amount = flt(taxable_value * igst_rate / 100, 2)
+			item.igst_rate = row_igst
+			item.igst_amount = flt(taxable_value * row_igst / 100, 2)
 
 
 @frappe.whitelist()
@@ -1141,12 +1260,19 @@ def update_si_data(self):
 					}
 
 			if bom_doc.certification_amount and not separate_hallmarking_invoice:
-				custom_item, hsn_code, uom = _cached_get_value(
+				certification_item = _cached_get_value(
 					cache,
 					"E Invoice Item",
 					{"is_for_certification": 1},
 					["name", "hsn_code", "uom"],
 				)
+				if not certification_item:
+					frappe.throw(
+						_(
+							"Set up an E Invoice Item with 'Is For Certification' ticked."
+						)
+					)
+				custom_item, hsn_code, uom = certification_item
 				if invoice_data.get(custom_item):
 					invoice_data[custom_item]["qty"] += 1
 					invoice_data[custom_item]["amount"] += bom_doc.certification_amount
@@ -1266,7 +1392,69 @@ def update_si_data(self):
 					3,
 				)
 				row.amount = row.qty * row.rate
+	_add_hybrid_outwork_einvoice_line(self, payment_terms_data, cache)
 	return payment_terms_data
+
+
+def _add_hybrid_outwork_einvoice_line(self, payment_terms_data, cache=None):
+	"""Hybrid: the labour e-invoice line for the "Subcontracting Charges" row.
+
+	update_bom_details() leaves the making / labour line out of a Hybrid invoice on purpose
+	(the job-work value lives on the "Subcontracting Charges" row), and on_submit() used to
+	add it on the separate outwork invoice. That invoice is no longer split off, so the
+	line is added here, to the same invoice that carries the row.
+	"""
+	if self.sales_type != "Hybrid" or self.get("item_same_as_above"):
+		return
+	outwork_rows = [
+		row for row in self.items if row.item_code == "Subcontracting Charges"
+	]
+	outwork_amount = sum(flt(row.amount) for row in outwork_rows)
+	if not outwork_amount:
+		return
+	# A return mirrors the invoice: same line, negative qty and amount.
+	sign = -1 if self.is_return else 1
+	outwork_amount = sign * abs(outwork_amount)
+	metal_touch = next(
+		(
+			_cached_get_value(cache, "BOM", row.bom, "metal_touch")
+			for row in self.items
+			if row.item_code != "Subcontracting Charges" and row.bom
+		),
+		None,
+	)
+	if not metal_touch:
+		return
+	custom_item, hsn_code, uom = _cached_get_value(
+		cache,
+		"E Invoice Item",
+		{"is_for_labour": 1, "metal_purity": metal_touch},
+		["name", "hsn_code", "uom"],
+	) or (None, None, None)
+	if not custom_item or any(
+		line.item_code == custom_item for line in self.get("invoice_item") or []
+	):
+		return
+	self.append(
+		"invoice_item",
+		{
+			"item_code": custom_item,
+			"item_name": custom_item,
+			"uom": uom or "Nos",
+			"gst_hsn_code": hsn_code,
+			"conversion_factor": 1,
+			"qty": sign,
+			"rate": abs(outwork_amount),
+			"base_rate": abs(outwork_amount),
+			"amount": outwork_amount,
+			"base_amount": outwork_amount,
+			"income_account": outwork_rows[0].income_account,
+			"cost_center": outwork_rows[0].cost_center,
+		},
+	)
+	payment_terms_data[custom_item] = payment_terms_data.get(custom_item, 0) + abs(
+		outwork_amount
+	)
 
 
 _EINVOICE_ITEM_FLAG_FIELDS = [

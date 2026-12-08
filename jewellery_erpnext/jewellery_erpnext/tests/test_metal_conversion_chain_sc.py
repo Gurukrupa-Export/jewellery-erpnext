@@ -20,7 +20,9 @@ import frappe
 from frappe import _
 from frappe.exceptions import ValidationError
 from frappe.tests import IntegrationTestCase
+from frappe.utils.number_format import NumberFormat
 
+from jewellery_erpnext.customer_subcontracting import cg_format
 from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions import (
 	metal_conversions as mc,
 )
@@ -36,24 +38,45 @@ from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.doc_events im
 from jewellery_erpnext.patches import add_metal_conversion_chain_sc as chain_sc_patch
 from jewellery_erpnext.patches import add_metal_conversion_workflow as workflow_patch
 from jewellery_erpnext.patches import (
+	metal_conversion_receive_submits_directly as receive_patch,
+)
+from jewellery_erpnext.patches import (
 	remove_unused_chain_sc_stock_entry_type as cleanup_patch,
 )
 from jewellery_erpnext.patches import seed_stock_entry_types as seed_patch
 
 _REAL_GET_ALL = frappe.get_all
+# _ChainCase stubs it; kept to test the real lookup.
+_REAL_GET_EMPLOYEE_WAREHOUSE = cs.get_employee_warehouse
 
 _LOCK_ORDER = "jewellery_erpnext.jewellery_erpnext.lock_order"
 _SCRAP_WAREHOUSE = "jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.gemstone_conversion.get_scrap_warehouse"
 
-EMPLOYEE_DEPT = {"EMP-1": "Chain - GK", "EMP-2": "Polish - GK", "EMP-X": None}
+EMPLOYEE_DEPT = {
+	"EMP-1": "Chain - GK",
+	# To Employees: Artists of the conversion's department, except where named.
+	"EMP-2": "Chain - GK",
+	"EMP-X": "Chain - GK",  # an Artist with no Raw Material warehouse
+	"EMP-P": "Polish - GK",  # an Artist of another department
+	"EMP-N": "Chain - GK",  # not an Artist
+}
+EMPLOYEE_DESIGNATION = {
+	"EMP-2": "Artist",
+	"EMP-X": "Artist",
+	"EMP-P": "Artist",
+	"EMP-N": "Goldsmith",
+}
 DEPT_RM = {"Chain - GK": "Chain RM - GK", "Polish - GK": "Polish RM - GK"}
 SUPPLIER_RM = {"SUP-1": "SUP-1 MSL WH - GK"}
-EMPLOYEE_WH = {"EMP-2": "EMP-2 MFG WH - GK"}
+EMPLOYEE_WH = {"EMP-2": "EMP-2 RM WH - GK"}
 
 #: 24KT 99.9 is mastered at 100%: what the supplier is given to alloy down to 22KT 91.75.
 FINE_24KT = "M-G-24KT-99.9-Y"
 ALLOYED_DOWN = {FINE_24KT: 100.0, "CH-22KT": 91.75}
 SAME_PURITY = {"M-G-22KT-91.6-Y": 91.6, "CH-22KT": 91.6}
+#: Metal Purity attribute values: Purity Percentage, and the Metal Touch each belongs to.
+ATTRIBUTE_PURITY = {"91.75": 91.75, "91.6": 91.6, "75.4": 75.4}
+PURITY_TOUCH = {"91.75": "22KT", "91.6": "22KT", "75.4": "18KT"}
 
 
 def _det_flt(value, precision=None, rounding_method=None):
@@ -116,6 +139,9 @@ EMPLOYEE_MODE = {
 	"chain_supplier": None,
 	"to_employee": "EMP-2",
 }
+#: The Target Metal Touch / Purity an employee chooses before Issue.
+ALLOYED_TOUCH = {"chain_metal_touch": "22KT", "chain_metal_purity": "91.75"}
+SAME_TOUCH = {"chain_metal_touch": "22KT", "chain_metal_purity": "91.6"}
 
 
 def _employee_doc(**fields):
@@ -127,8 +153,14 @@ def _get_value(doctype, name=None, fieldname=None, *args, **kwargs):
 	"""Keyed answers for the master reads the chain module makes."""
 	if doctype == "Employee" and fieldname == "department":
 		return EMPLOYEE_DEPT.get(name)
+	if doctype == "Employee" and fieldname == ["department", "designation"]:
+		if name not in EMPLOYEE_DEPT:
+			return None
+		return EMPLOYEE_DEPT[name], EMPLOYEE_DESIGNATION.get(name)
 	if doctype == "Department" and fieldname == "manufacturer":
 		return "Shubh"
+	if doctype == "Attribute Value" and fieldname == "metal_touch":
+		return PURITY_TOUCH.get(name)
 	raise AssertionError(f"unexpected get_value({doctype!r}, {name!r}, {fieldname!r})")
 
 
@@ -144,10 +176,23 @@ class _ChainCase(IntegrationTestCase):
 		self._patches = [
 			patch.object(cs, "flt", _det_flt),
 			patch.object(lanes_mod, "flt", _det_flt),
+			# The refusals print their figures through ``fmt3``: the same shim, and a fixed
+			# number format -- reading the site's would go through the get_value stub below.
+			patch.object(cg_format, "flt", _det_flt),
+			patch.object(
+				cg_format,
+				"get_number_format",
+				return_value=NumberFormat.from_string("#,###.##"),
+			),
 			patch.object(cs, "_precision", return_value=3),
 			patch.object(cs.frappe.db, "get_value", side_effect=_get_value),
 			patch.object(
 				cs, "_metal_purity", side_effect=lambda item: self.purity.get(item)
+			),
+			patch.object(
+				cs,
+				"_purity_percentage",
+				side_effect=lambda value: ATTRIBUTE_PURITY.get(value),
 			),
 			patch.object(
 				cs, "get_department_rm_warehouse", side_effect=lambda d: DEPT_RM.get(d)
@@ -203,13 +248,13 @@ class TestValidateChain(_ChainCase):
 		doc = _employee_doc(source_warehouse="Hand Picked WH")
 		cs.validate_chain(doc)
 		self.assertEqual(doc.source_warehouse, "Chain RM - GK")
-		self.assertEqual(doc.to_department, "Polish - GK")
-		self.assertEqual(doc.to_warehouse, "EMP-2 MFG WH - GK")
-		self.assertEqual(cs.work_warehouse(doc), "EMP-2 MFG WH - GK")
+		self.assertEqual(doc.to_department, "Chain - GK")
+		self.assertEqual(doc.to_warehouse, "EMP-2 RM WH - GK")
+		self.assertEqual(cs.work_warehouse(doc), "EMP-2 RM WH - GK")
 
 	def test_one_party_only(self):
 		# Ticked: a supplier, and any To Employee is dropped.
-		doc = _chain_doc(to_employee="EMP-2", to_warehouse="EMP-2 MFG WH - GK")
+		doc = _chain_doc(to_employee="EMP-2", to_warehouse="EMP-2 RM WH - GK")
 		cs.validate_chain(doc)
 		for field in cs.EMPLOYEE_FIELDS:
 			self.assertIsNone(doc.get(field), field)
@@ -259,8 +304,41 @@ class TestValidateChain(_ChainCase):
 	def test_missing_warehouses_are_named(self):
 		with self.assertRaisesRegex(ValidationError, "Raw Material"):
 			cs.validate_chain(_chain_doc(chain_supplier="SUP-NO-WH"))
-		with self.assertRaisesRegex(ValidationError, "Manufacturing"):
+		with self.assertRaisesRegex(ValidationError, "No Raw Material warehouse"):
 			cs.validate_chain(_employee_doc(to_employee="EMP-X"))
+
+	def test_to_employee_is_an_artist_of_the_department(self):
+		for employee in ("EMP-N", "EMP-P", "EMP-UNKNOWN"):
+			with self.assertRaisesRegex(
+				ValidationError, "must be an Artist", msg=employee
+			):
+				cs.validate_chain(_employee_doc(to_employee=employee))
+
+	def test_the_employee_warehouse_is_raw_material(self):
+		"""Issue hands the metal to the To Employee's Raw Material warehouse, not Manufacturing."""
+		reads = []
+
+		def get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			if doctype == "Warehouse":
+				reads.append(name)
+				return "EMP-2 RM WH - GK"
+			return _get_value(doctype, name, fieldname, *args, **kwargs)
+
+		with patch.object(cs.frappe.db, "get_value", side_effect=get_value):
+			warehouse = _REAL_GET_EMPLOYEE_WAREHOUSE("EMP-2", "KG GK")
+		self.assertEqual(warehouse, "EMP-2 RM WH - GK")
+		self.assertEqual(
+			reads,
+			[
+				{
+					"disabled": 0,
+					"is_group": 0,
+					"employee": "EMP-2",
+					"warehouse_type": "Raw Material",
+					"company": "KG GK",
+				}
+			],
+		)
 
 
 class TestFrozenAfterIssue(_ChainCase):
@@ -303,13 +381,25 @@ class TestFrozenAfterIssue(_ChainCase):
 			[("B-1", 6.0), ("B-2", 4.0)],
 		)
 
+	def test_issued_to_employee_is_not_rejudged(self):
+		"""An Issue made to an employee who is no longer an Artist here still receives."""
+		fields = dict(
+			chain_issue_stock_entry="SE-ISSUE-1",
+			to_employee="EMP-P",
+			to_department="Polish - GK",
+			to_warehouse="EMP-P MFG WH - GK",
+		)
+		doc = _employee_doc(**fields, _before=_employee_doc(**fields))
+		cs.validate_chain(doc)
+		self.assertEqual(doc.to_warehouse, "EMP-P MFG WH - GK")
+
 	def test_the_to_employee_cannot_change_after_issue(self):
 		before = _employee_doc(
-			chain_issue_stock_entry="SE-ISSUE-1", to_warehouse="EMP-2 MFG WH - GK"
+			chain_issue_stock_entry="SE-ISSUE-1", to_warehouse="EMP-2 RM WH - GK"
 		)
 		doc = _employee_doc(
 			chain_issue_stock_entry="SE-ISSUE-1",
-			to_warehouse="EMP-2 MFG WH - GK",
+			to_warehouse="EMP-2 RM WH - GK",
 			_before=before,
 		)
 		doc.to_employee = "EMP-9"
@@ -445,7 +535,7 @@ class TestValidateIssue(_ChainCase):
 	def test_employee_mode_passes_without_a_po_item(self):
 		# No supplier, so no Purchase Order and no service item to check.
 		self.po_uom = (None, 0)
-		cs.validate_issue(self._ready(**EMPLOYEE_MODE))
+		cs.validate_issue(self._ready(**EMPLOYEE_MODE, **SAME_TOUCH))
 
 	def test_employee_mode_needs_the_to_employee(self):
 		doc = self._ready(**EMPLOYEE_MODE)
@@ -485,7 +575,7 @@ class TestValidateReceive(_ChainCase):
 	def _received(self, **fields):
 		# An issued document keeps the supplier warehouse Issue resolved; it is frozen.
 		doc = _chain_doc(
-			workflow_state="Receive",
+			workflow_state="Submitted",
 			chain_issue_stock_entry="SE-ISSUE-1",
 			chain_supplier_warehouse="SUP-1 MSL WH - GK",
 			target_item="CH-22KT",
@@ -499,10 +589,10 @@ class TestValidateReceive(_ChainCase):
 		cs.validate_receive(self._received())
 
 	def test_only_the_receive_action_submits(self):
-		# Draft -> .submit() lands on "Submitted" (first docstatus-1 state): refused.
-		for state in ("Draft", "Issue", "Submitted"):
-			with self.assertRaises(ValidationError, msg=state):
-				cs.validate_receive(self._received(workflow_state=state))
+		# Receive lands on Submitted, as a plain .submit() does: what tells them apart is
+		# the Issue, which only the Issue state -- whose one submit is Receive -- carries.
+		with self.assertRaisesRegex(ValidationError, "submitted by its Receive action"):
+			cs.validate_receive(self._received(chain_issue_stock_entry=None))
 
 	def test_issue_must_be_submitted(self):
 		self.issue_status = 2
@@ -555,10 +645,22 @@ class TestValidateReceive(_ChainCase):
 			)
 
 	def test_an_employee_return_keeps_the_weight_rule(self):
-		self.purity = dict(ALLOYED_DOWN)
+		# Same purity: no alloy, so an employee returns at most the weight issued.
 		with self.assertRaisesRegex(ValidationError, "greater than Source Qty"):
 			cs.validate_receive(
-				self._received_from_employee(source_item=FINE_24KT, target_qty=10.5)
+				self._received_from_employee(
+					source_item="M-G-22KT-91.6-Y", target_qty=10.5
+				)
+			)
+
+	def test_an_employee_lower_purity_target_needs_the_alloy_issued(self):
+		# 24KT -> 22KT 91.75 chosen only after Issue: the 0.899 of alloy never went out.
+		self.purity = dict(ALLOYED_DOWN)
+		with self.assertRaisesRegex(
+			ValidationError, "needs 0.899 of alloy, which was not issued"
+		):
+			cs.validate_receive(
+				self._received_from_employee(source_item=FINE_24KT, target_qty=9.5)
 			)
 
 	def test_a_supplier_receive_needs_both_purities(self):
@@ -588,9 +690,9 @@ class TestValidateReceive(_ChainCase):
 	def _received_from_employee(self, **fields):
 		# An issued document keeps the To Employee's warehouse Issue resolved; it is frozen.
 		doc = _employee_doc(
-			workflow_state="Receive",
+			workflow_state="Submitted",
 			chain_issue_stock_entry="SE-ISSUE-1",
-			to_warehouse="EMP-2 MFG WH - GK",
+			to_warehouse="EMP-2 RM WH - GK",
 			target_item="CH-22KT",
 			target_qty=9.5,
 		)
@@ -602,14 +704,14 @@ class TestValidateReceive(_ChainCase):
 		cs.validate_receive(self._received_from_employee())
 
 	def test_an_employee_receive_needs_their_warehouse(self):
-		with self.assertRaisesRegex(ValidationError, "Manufacturing warehouse"):
+		with self.assertRaisesRegex(ValidationError, "Raw Material warehouse"):
 			cs.validate_receive(self._received_from_employee(to_warehouse=None))
 
 
 class TestRunReceive(_ChainCase):
 	def _run(self, target_qty, doc=None):
 		doc = doc or _chain_doc(
-			workflow_state="Receive",
+			workflow_state="Submitted",
 			chain_issue_stock_entry="SE-ISSUE-1",
 			chain_supplier_warehouse="SUP-1 MSL WH - GK",
 			target_item="CH-22KT",
@@ -664,7 +766,7 @@ class TestRunReceive(_ChainCase):
 	def _alloyed_down(self, target_qty):
 		self.purity = dict(ALLOYED_DOWN)
 		return _chain_doc(
-			workflow_state="Receive",
+			workflow_state="Submitted",
 			chain_issue_stock_entry="SE-ISSUE-1",
 			chain_supplier_warehouse="SUP-1 MSL WH - GK",
 			source_item=FINE_24KT,
@@ -693,14 +795,14 @@ class TestRunReceive(_ChainCase):
 
 	def test_an_employee_loss_comes_from_their_warehouse(self):
 		doc = _employee_doc(
-			workflow_state="Receive",
+			workflow_state="Submitted",
 			chain_issue_stock_entry="SE-ISSUE-1",
-			to_warehouse="EMP-2 MFG WH - GK",
+			to_warehouse="EMP-2 RM WH - GK",
 			target_item="CH-22KT",
 			target_qty=9.5,
 		)
 		_doc, _repack, loss, _transfer = self._run(9.5, doc=doc)
-		self.assertEqual(loss.call_args.kwargs["source_wh"], "EMP-2 MFG WH - GK")
+		self.assertEqual(loss.call_args.kwargs["source_wh"], "EMP-2 RM WH - GK")
 
 
 class TestReceiveLockOrder(_ChainCase):
@@ -709,7 +811,7 @@ class TestReceiveLockOrder(_ChainCase):
 	def _run(self, target_qty, doc=None):
 		events = []
 		doc = doc or _chain_doc(
-			workflow_state="Receive",
+			workflow_state="Submitted",
 			chain_issue_stock_entry="SE-ISSUE-1",
 			chain_supplier_warehouse="SUP-1 MSL WH - GK",
 			target_item="CH-22KT",
@@ -800,9 +902,9 @@ class TestReceiveLockOrder(_ChainCase):
 
 	def test_an_employee_receive_locks_their_warehouse(self):
 		doc = _employee_doc(
-			workflow_state="Receive",
+			workflow_state="Submitted",
 			chain_issue_stock_entry="SE-ISSUE-1",
-			to_warehouse="EMP-2 MFG WH - GK",
+			to_warehouse="EMP-2 RM WH - GK",
 			target_item="CH-22KT",
 			target_qty=10.0,
 		)
@@ -812,8 +914,8 @@ class TestReceiveLockOrder(_ChainCase):
 			(
 				"bins",
 				{
-					("M-G-22KT-91.6-Y", "EMP-2 MFG WH - GK"),
-					("CH-22KT", "EMP-2 MFG WH - GK"),
+					("M-G-22KT-91.6-Y", "EMP-2 RM WH - GK"),
+					("CH-22KT", "EMP-2 RM WH - GK"),
 					("CH-22KT", "Chain RM - GK"),
 				},
 			),
@@ -875,7 +977,7 @@ class _BuilderCase(_ChainCase):
 
 	def _employee(self, **fields):
 		return _employee_doc(
-			to_warehouse="EMP-2 MFG WH - GK",
+			to_warehouse="EMP-2 RM WH - GK",
 			target_item="CH-22KT",
 			target_qty=9.5,
 			**fields,
@@ -913,7 +1015,7 @@ class TestStockEntryBuilders(_BuilderCase):
 		self.assertNotIn("subcontractor", se.payload)
 		for row in se.items:
 			self.assertEqual(row["s_warehouse"], "Chain RM - GK")
-			self.assertEqual(row["t_warehouse"], "EMP-2 MFG WH - GK")
+			self.assertEqual(row["t_warehouse"], "EMP-2 RM WH - GK")
 
 	def test_repack_stays_inside_the_supplier_warehouse(self):
 		with patch.object(
@@ -960,9 +1062,9 @@ class TestStockEntryBuilders(_BuilderCase):
 			cs, "_produced_batches", return_value=[{"batch": "TB-1", "qty": 9.5}]
 		) as produced:
 			cs.make_final_transfer(self._employee(), "SE-REPACK-1", 9.5)
-		produced.assert_called_once_with("SE-REPACK-1", "CH-22KT", "EMP-2 MFG WH - GK")
+		produced.assert_called_once_with("SE-REPACK-1", "CH-22KT", "EMP-2 RM WH - GK")
 		row = self.captured[-1].items[0]
-		self.assertEqual(row["s_warehouse"], "EMP-2 MFG WH - GK")
+		self.assertEqual(row["s_warehouse"], "EMP-2 RM WH - GK")
 		self.assertEqual(row["t_warehouse"], "Chain RM - GK")
 
 	def test_final_transfer_refuses_a_short_repack(self):
@@ -1293,12 +1395,417 @@ class TestChainReceiveQtys(_ChainCase):
 		doc.target_qty = 2.15
 		self.assertEqual(self._qtys(doc)["loss_qty"], 0.027)
 
-	def test_no_fill_without_purity_or_for_an_employee(self):
+	def test_no_fill_without_purity_or_for_an_employee_needing_no_alloy(self):
 		doc = _chain_doc(source_item=FINE_24KT, target_item="CH-22KT")
 		self.assertIsNone(self._qtys(doc)["max_target_qty"])
+		self.purity = dict(SAME_PURITY)
+		doc = _employee_doc(**SAME_TOUCH)
+		qtys = self._qtys(doc)
+		self.assertIsNone(qtys["max_target_qty"])
+		self.assertEqual(qtys["alloy_qty"], 0)
+
+	def test_an_employee_making_a_lower_purity_gets_source_plus_alloy(self):
 		self.purity = dict(ALLOYED_DOWN)
-		doc = _employee_doc(source_item=FINE_24KT, target_item="CH-22KT")
-		self.assertIsNone(self._qtys(doc)["max_target_qty"])
+		# Draft: no Target Item yet; the chosen purity sizes the alloy.
+		doc = _employee_doc(source_item=FINE_24KT, source_qty=2.0, **ALLOYED_TOUCH)
+		with patch.object(mc, "chain_issued", return_value=False):
+			qtys = self._qtys(doc)
+		self.assertEqual(qtys["alloy_qty"], 0.18)
+		self.assertEqual(qtys["max_target_qty"], 2.18)
+
+		# After Issue: what was issued, not a recomputation.
+		doc.update(
+			chain_issue_stock_entry="SE-ISSUE-1",
+			target_item="CH-22KT",
+			source_alloy="ALLOY-1",
+			source_alloy_qty="0.180",
+		)
+		qtys = self._qtys(doc)
+		self.assertEqual(qtys["alloy_qty"], 0.18)
+		self.assertEqual(qtys["max_target_qty"], 2.18)
+
+
+#: 10 g of 24KT (100%) to 22KT 91.75 needs 10 x 100 / 91.75 - 10 = 0.899 of alloy.
+EMPLOYEE_ALLOY = 0.899
+EMPLOYEE_TARGET = 10.899
+
+
+class TestEmployeeAlloy(_ChainCase):
+	"""An employee making a lower purity is given our alloy with the metal (item 4)."""
+
+	def setUp(self):
+		super().setUp()
+		self.purity = dict(ALLOYED_DOWN)
+		self.batch_item = {"B-1": FINE_24KT, "B-2": FINE_24KT, "AB-1": "ALLOY-1"}
+		self.stock = {"B-1": 6.0, "B-2": 4.0, "AB-1": 5.0}
+		self.issue_status = 1
+		# The Target Item's Metal Touch / Purity attributes, checked at Receive.
+		self.attributes = {"CH-22KT": {"Metal Touch": "22KT", "Metal Purity": "91.75"}}
+
+		def _get_all(doctype, *args, **kwargs):
+			if doctype == "Batch":
+				return [[name, item] for name, item in self.batch_item.items()]
+			if doctype == "Item Variant Attribute":
+				item = kwargs["filters"]["parent"]
+				return [list(pair) for pair in self.attributes.get(item, {}).items()]
+			return _REAL_GET_ALL(doctype, *args, **kwargs)
+
+		def _alloy_get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			if doctype == "Stock Entry" and fieldname == "docstatus":
+				return self.issue_status
+			return _get_value(doctype, name, fieldname, *args, **kwargs)
+
+		for p in (
+			patch.object(cs.frappe, "get_all", side_effect=_get_all),
+			patch.object(cs.frappe.db, "get_value", side_effect=_alloy_get_value),
+			patch.object(
+				cs,
+				"get_batch_qty",
+				side_effect=lambda batch_no, warehouse: self.stock[batch_no],
+			),
+		):
+			p.start()
+			self._patches.append(p)
+
+	def _draft(self, **fields):
+		# No Target Item before Issue: the chosen touch and purity size the alloy.
+		doc = _employee_doc(**{"source_item": FINE_24KT, **ALLOYED_TOUCH, **fields})
+		cs.validate_chain(doc)
+		return doc
+
+	def _issued(self, **fields):
+		doc = _employee_doc(
+			workflow_state="Submitted",
+			chain_issue_stock_entry="SE-ISSUE-1",
+			to_warehouse="EMP-2 RM WH - GK",
+			source_item=FINE_24KT,
+			target_item="CH-22KT",
+			target_qty=EMPLOYEE_TARGET,
+			source_alloy_check=1,
+			source_alloy="ALLOY-1",
+			source_alloy_qty=str(EMPLOYEE_ALLOY),
+			alloy_batch_details=[_row("AB-1", EMPLOYEE_ALLOY)],
+			**ALLOYED_TOUCH,
+		)
+		doc.update(fields)
+		return doc
+
+	# -- Draft ---------------------------------------------------------------------------
+
+	def test_draft_sizes_the_alloy_as_the_normal_conversion(self):
+		doc = self._draft(source_alloy="ALLOY-1", source_alloy_qty="5")
+		self.assertIsNone(doc.target_item)
+		self.assertEqual(doc.source_alloy_check, 1)
+		self.assertEqual(doc.source_alloy_qty, EMPLOYEE_ALLOY)
+		self.assertEqual(doc.source_alloy, "ALLOY-1")
+		self.assertEqual(doc.target_alloy_qty, 0)
+
+	def test_draft_without_source_alloy_drops_stale_alloy_batches(self):
+		# Source Alloy is checked at Issue; until then no alloy item means no alloy batches.
+		doc = self._draft(alloy_batch_details=[_row("AB-1", EMPLOYEE_ALLOY)])
+		self.assertEqual(doc.source_alloy_qty, EMPLOYEE_ALLOY)
+		self.assertEqual(doc.alloy_batch_details, [])
+
+	def test_draft_leaves_the_target_qty_to_receive(self):
+		self.assertFalse(self._draft().target_qty)
+		self.assertEqual(self._draft(target_qty=3).target_qty, 3)
+
+	def test_draft_ignores_a_target_item_without_a_chosen_purity(self):
+		# The Target Item is picked at Receive; before Issue only the purity sizes alloy.
+		doc = self._draft(
+			chain_metal_touch=None,
+			chain_metal_purity=None,
+			target_item="CH-22KT",
+			source_alloy="ALLOY-1",
+			source_alloy_qty="0.899",
+		)
+		self.assertIsNone(doc.source_alloy)
+		self.assertIsNone(doc.source_alloy_qty)
+
+	def test_a_supplier_or_a_same_purity_employee_carries_no_alloy(self):
+		doc = _chain_doc(
+			source_item=FINE_24KT,
+			target_item="CH-22KT",
+			source_alloy="ALLOY-1",
+			source_alloy_qty="0.899",
+			**ALLOYED_TOUCH,
+		)
+		cs.validate_chain(doc)
+		self.assertIsNone(doc.source_alloy)
+		self.assertIsNone(doc.source_alloy_qty)
+		# A supplier never chooses a touch / purity: the fields are cleared.
+		self.assertIsNone(doc.chain_metal_touch)
+		self.assertIsNone(doc.chain_metal_purity)
+
+		self.purity = dict(SAME_PURITY)
+		doc = _employee_doc(source_alloy="ALLOY-1", source_alloy_qty="1", **SAME_TOUCH)
+		cs.validate_chain(doc)
+		self.assertIsNone(doc.source_alloy)
+		self.assertIsNone(doc.source_alloy_qty)
+
+	# -- Issue ---------------------------------------------------------------------------
+
+	def test_issue_needs_the_touch_and_purity(self):
+		with self.assertRaisesRegex(
+			ValidationError,
+			"Target Metal Touch and Target Metal Purity are mandatory",
+		):
+			cs.validate_issue(self._draft(chain_metal_purity=None))
+		with self.assertRaisesRegex(
+			ValidationError, "91.75.*belongs to Metal Touch .*22KT.*, not .*18KT"
+		):
+			cs.validate_issue(self._draft(chain_metal_touch="18KT"))
+
+	def test_issue_needs_the_source_alloy(self):
+		with self.assertRaisesRegex(ValidationError, "Source Alloy is mandatory"):
+			cs.validate_issue(self._draft())
+
+	def test_issue_passes_with_the_alloy_allocated(self):
+		cs.validate_issue(
+			self._draft(
+				source_alloy="ALLOY-1",
+				alloy_batch_details=[_row("AB-1", EMPLOYEE_ALLOY)],
+			)
+		)
+
+	def test_issue_refuses_short_or_foreign_alloy_batches(self):
+		with self.assertRaisesRegex(
+			ValidationError, "hold 0.500, not the Alloy Qty 0.899"
+		):
+			cs.validate_issue(
+				self._draft(
+					source_alloy="ALLOY-1", alloy_batch_details=[_row("AB-1", 0.5)]
+				)
+			)
+		self.stock["AB-1"] = 0.4
+		with self.assertRaisesRegex(ValidationError, "AB-1.*has only 0.4"):
+			cs.validate_issue(
+				self._draft(
+					source_alloy="ALLOY-1",
+					alloy_batch_details=[_row("AB-1", EMPLOYEE_ALLOY)],
+				)
+			)
+		self.batch_item["AB-1"] = "ALLOY-2"
+		with self.assertRaisesRegex(ValidationError, "does not belong to Source Alloy"):
+			cs.validate_issue(
+				self._draft(
+					source_alloy="ALLOY-1",
+					alloy_batch_details=[_row("AB-1", EMPLOYEE_ALLOY)],
+				)
+			)
+
+	# -- Receive -------------------------------------------------------------------------
+
+	def test_receive_may_bring_back_source_plus_alloy(self):
+		cs.validate_receive(self._issued())
+		cs.validate_receive(self._issued(target_qty=10.5))
+		with self.assertRaisesRegex(
+			ValidationError,
+			"Target Qty 10.901 cannot be greater than 10.899: the 10.000 of .* and 0.899 of "
+			"ALLOY-1 issued to EMP-2",
+		):
+			cs.validate_receive(self._issued(target_qty=10.901))
+
+	def test_receive_needs_a_target_of_the_chosen_purity(self):
+		self.attributes["CH-22KT"]["Metal Purity"] = "91.6"
+		with self.assertRaisesRegex(
+			ValidationError,
+			"CH-22KT.* is 22KT 91.6, but the metal was issued to make 22KT 91.75",
+		):
+			cs.validate_receive(self._issued())
+
+	def test_receive_accepts_a_target_without_purity_attributes(self):
+		# Nothing to compare: the weight issued (source + alloy) still bounds it.
+		self.attributes = {}
+		self.purity = {FINE_24KT: 100.0}
+		cs.validate_receive(self._issued())
+		with self.assertRaisesRegex(ValidationError, "cannot be greater than 10.899"):
+			cs.validate_receive(self._issued(target_qty=10.95))
+
+	def test_receive_refuses_a_lower_purity_issued_without_alloy(self):
+		# Issued before the touch / purity existed: no alloy went with the metal.
+		doc = self._issued(
+			chain_metal_touch=None,
+			chain_metal_purity=None,
+			source_alloy_check=0,
+			source_alloy=None,
+			source_alloy_qty=None,
+			alloy_batch_details=[],
+			target_qty=10.0,
+		)
+		with self.assertRaisesRegex(
+			ValidationError,
+			"needs 0.899 of alloy, which was not issued .*Cancel Issue, set the Target Metal "
+			"Touch",
+		):
+			cs.validate_receive(doc)
+
+	def test_receive_needs_the_alloy_in_the_employee_warehouse(self):
+		self.stock["AB-1"] = 0.5
+		with self.assertRaisesRegex(ValidationError, "AB-1.*has only 0.500 of ALLOY-1"):
+			cs.validate_receive(self._issued())
+
+	def test_receive_split_loses_the_fine_shortfall_of_source(self):
+		# 10.8 g of 22KT 91.75 holds 9.909 g fine: that much 24KT is repacked with all the
+		# alloy, and the 0.091 g of 24KT not returned is the loss.
+		self.assertEqual(
+			cs.receive_split(self._issued(target_qty=10.8), 3), (9.909, 0.091)
+		)
+		self.assertEqual(cs.receive_split(self._issued(), 3), (10.0, 0.0))
+
+	def test_run_receive_repacks_the_fine_metal(self):
+		with (
+			patch.object(cs, "_lock_receive"),
+			patch.object(
+				cs, "make_repack_stock_entry", return_value="SE-REPACK-1"
+			) as repack,
+			patch.object(
+				melting_loss, "make_process_loss_entry", return_value="SE-LOSS-1"
+			) as loss,
+			patch.object(cs, "make_final_transfer", return_value="SE-TRANSFER-1"),
+		):
+			cs.run_receive(self._issued(target_qty=10.8))
+		self.assertAlmostEqual(sum(r["qty"] for r in repack.call_args.args[1]), 9.909)
+		self.assertEqual(repack.call_args.args[2], 10.8)
+		self.assertEqual(loss.call_args.kwargs["loss_qty"], 0.091)
+		self.assertEqual(loss.call_args.kwargs["source_wh"], "EMP-2 RM WH - GK")
+
+	def test_receive_locks_the_alloy_bin(self):
+		with (
+			patch(f"{_LOCK_ORDER}.lock_bins") as lock_bins,
+			patch(f"{_LOCK_ORDER}.preallocate_series_for_docs"),
+			patch(f"{_LOCK_ORDER}.series_stubs", return_value=[]),
+		):
+			cs._lock_receive(self._issued(), 0)
+		self.assertIn(("ALLOY-1", "EMP-2 RM WH - GK"), lock_bins.call_args.args[0])
+
+	# -- Cancel Issue / frozen -------------------------------------------------------------
+
+	def test_alloy_touch_and_purity_are_frozen_after_issue(self):
+		before = self._issued(workflow_state="Issue", target_qty=EMPLOYEE_TARGET)
+		for changes in (
+			{"source_alloy": "ALLOY-2"},
+			{"source_alloy_qty": "0.5"},
+			{"chain_metal_touch": "18KT"},
+			{"chain_metal_purity": "91.6"},
+		):
+			doc = self._issued(workflow_state="Issue", _before=before)
+			doc.update(changes)
+			with self.assertRaises(ValidationError, msg=str(changes)):
+				cs.validate_chain(doc)
+
+		doc = self._issued(
+			workflow_state="Issue", _before=before, alloy_batch_details=[]
+		)
+		cs.validate_chain(doc)
+		self.assertEqual(
+			[(row["batch"], row["qty"]) for row in doc.alloy_batch_details],
+			[("AB-1", EMPLOYEE_ALLOY)],
+		)
+
+	def test_the_target_item_is_still_picked_at_receive(self):
+		before = self._issued(workflow_state="Issue", target_item=None)
+		doc = self._issued(workflow_state="Issue", _before=before)
+		cs.validate_chain(doc)
+		self.assertEqual(doc.target_item, "CH-22KT")
+
+	def test_a_target_without_alloy_issued_may_still_change(self):
+		# The weight rule's flow: no alloy went out, so the target is picked at Receive.
+		self.purity = dict(SAME_PURITY)
+		before = _employee_doc(chain_issue_stock_entry="SE-ISSUE-1")
+		doc = _employee_doc(
+			chain_issue_stock_entry="SE-ISSUE-1", _before=before, target_item="CH-22KT"
+		)
+		cs.validate_chain(doc)
+
+	def test_cancel_issue_clears_the_alloy(self):
+		doc = self._issued(workflow_state="Draft", chain_purchase_order=None)
+		with patch.object(cs, "_cancel_stock_entry") as cancelled:
+			cs.run_cancel_issue(doc)
+		cancelled.assert_called_once_with("SE-ISSUE-1")
+		self.assertIsNone(doc.source_alloy)
+		self.assertIsNone(doc.source_alloy_qty)
+		self.assertEqual(doc.alloy_batch_details, [])
+
+
+class TestEmployeeAlloyEntries(_BuilderCase):
+	def setUp(self):
+		super().setUp()
+		self.purity = dict(ALLOYED_DOWN)
+
+	def _issued(self, **fields):
+		doc = self._employee(
+			source_item=FINE_24KT,
+			source_alloy_check=1,
+			source_alloy="ALLOY-1",
+			source_alloy_qty=str(EMPLOYEE_ALLOY),
+			alloy_batch_details=[_row("AB-1", EMPLOYEE_ALLOY)],
+			**ALLOYED_TOUCH,
+		)
+		doc.update(fields)
+		return doc
+
+	def test_issue_moves_the_alloy_with_the_metal(self):
+		cs.make_issue_stock_entry(self._issued())
+		se = self.captured[-1]
+		self.assertEqual(
+			[(r["item_code"], r["batch_no"], r["qty"]) for r in se.items],
+			[
+				(FINE_24KT, "B-1", 6.0),
+				(FINE_24KT, "B-2", 4.0),
+				("ALLOY-1", "AB-1", EMPLOYEE_ALLOY),
+			],
+		)
+		for row in se.items:
+			self.assertEqual(row["s_warehouse"], "Chain RM - GK")
+			self.assertEqual(row["t_warehouse"], "EMP-2 RM WH - GK")
+
+	def test_issue_without_alloy_moves_only_the_metal(self):
+		self.purity = dict(SAME_PURITY)
+		cs.make_issue_stock_entry(self._employee())
+		self.assertEqual(
+			{r["item_code"] for r in self.captured[-1].items}, {"M-G-22KT-91.6-Y"}
+		)
+
+	def test_repack_consumes_all_the_alloy(self):
+		with patch.object(
+			cs,
+			"get_batch_lane_map",
+			return_value={
+				"B-1": ("Regular Stock", None),
+				"B-2": ("Regular Stock", None),
+			},
+		), patch.object(mc, "flt", _det_flt):
+			cs.make_repack_stock_entry(
+				self._issued(target_qty=10.8),
+				[{"batch": "B-1", "qty": 6.0}, {"batch": "B-2", "qty": 3.909}],
+				10.8,
+			)
+		se = self.captured[-1]
+		consume = [r for r in se.items if r.get("s_warehouse")]
+		alloy = [r for r in consume if r["item_code"] == "ALLOY-1"]
+		self.assertEqual([(r["batch_no"], r["qty"]) for r in alloy], [("AB-1", 0.899)])
+		self.assertEqual({r["s_warehouse"] for r in consume}, {"EMP-2 RM WH - GK"})
+		produce = [r for r in se.items if r.get("t_warehouse")]
+		self.assertEqual(
+			[(r["item_code"], r["qty"]) for r in produce], [("CH-22KT", 10.8)]
+		)
+
+	def test_repack_refuses_an_alloy_allocation_short_of_the_issue(self):
+		with patch.object(
+			cs,
+			"get_batch_lane_map",
+			return_value={
+				"B-1": ("Regular Stock", None),
+				"B-2": ("Regular Stock", None),
+			},
+		), patch.object(mc, "flt", _det_flt):
+			with self.assertRaisesRegex(ValidationError, "alloy batches cover 0.5"):
+				cs.make_repack_stock_entry(
+					self._issued(alloy_batch_details=[_row("AB-1", 0.5)]),
+					[{"batch": "B-1", "qty": 6.0}, {"batch": "B-2", "qty": 4.0}],
+					10.899,
+				)
 
 
 class TestControllerRouting(IntegrationTestCase):
@@ -1307,7 +1814,7 @@ class TestControllerRouting(IntegrationTestCase):
 		_("warm")
 
 	def test_chain_submit_goes_to_receive_only(self):
-		doc = _chain_doc(workflow_state="Receive")
+		doc = _chain_doc(workflow_state="Submitted")
 		with (
 			patch.object(mc, "validate_receive") as validate_receive,
 			patch.object(mc, "run_receive") as run_receive,
@@ -1324,6 +1831,44 @@ class TestControllerRouting(IntegrationTestCase):
 		with patch.object(mc, "validate_receive") as validate_receive:
 			mc.MetalConversions.before_submit(doc)
 		validate_receive.assert_not_called()
+
+	def _validate(self, doc):
+		names = (
+			"validate_melting_loss",
+			"validate_chain",
+			"validate_source_target_differ",
+			"validate_finding_to_finding",
+			"update_alloy_betch",
+			"update_source_betch",
+			"validate_customer_metal_target",
+			"validate_customer_finding_source",
+			"after_chain_validate",
+		)
+		mocks = {}
+		patches = [patch.object(mc, name) for name in names]
+		for name, p in zip(names, patches, strict=True):
+			mocks[name] = p.start()
+		try:
+			doc.set_remarks = lambda: None
+			mc.MetalConversions.validate(doc)
+		finally:
+			for p in reversed(patches):
+				p.stop()
+		return mocks
+
+	def test_a_chain_draft_saves_before_source_alloy_is_picked(self):
+		# The employee's Alloy Qty is set, Source Alloy not yet: Issue reports it, not save.
+		doc = _employee_doc(source_alloy_qty=0.45, source_alloy=None)
+		mocks = self._validate(doc)
+		mocks["update_alloy_betch"].assert_not_called()
+		mocks["update_source_betch"].assert_called_once_with(doc)
+
+		doc = _employee_doc(source_alloy_qty=0.45, source_alloy="ALLOY-1")
+		self._validate(doc)["update_alloy_betch"].assert_called_once_with(doc)
+
+	def test_a_regular_conversion_still_needs_its_alloy_on_save(self):
+		doc = _chain_doc(is_chain_manufacturing="No", source_alloy=None)
+		self._validate(doc)["update_alloy_betch"].assert_called_once_with(doc)
 
 	def test_chain_cancel_goes_through_cancel_chain(self):
 		doc = _chain_doc()
@@ -1372,10 +1917,25 @@ class TestWorkflowPatch(IntegrationTestCase):
 			]
 			self.assertEqual(offered, [expected], value)
 
-	def test_issue_is_a_save_and_receive_a_submit(self):
+	def test_issue_is_a_save_and_receive_submits_directly(self):
 		status = dict(workflow_patch.STATES)
 		self.assertEqual(status[workflow_patch.ISSUE], "0")
-		self.assertEqual(status[workflow_patch.RECEIVE], "1")
+		self.assertNotIn("Receive", status)
+		on_receive = [
+			row[2]
+			for row in workflow_patch.TRANSITIONS
+			if row[:2] == (workflow_patch.ISSUE, workflow_patch.RECEIVE_ACTION)
+		]
+		self.assertEqual(on_receive, [workflow_patch.SUBMITTED])
+		self.assertEqual(status[workflow_patch.SUBMITTED], "1")
+		# Submitted is the end: no second, stock-less Submit after Receive.
+		self.assertFalse(
+			[
+				row
+				for row in workflow_patch.TRANSITIONS
+				if row[0] == workflow_patch.SUBMITTED
+			]
+		)
 
 	def test_cancel_issue_is_system_manager_only(self):
 		self.assertIn(
@@ -1485,6 +2045,129 @@ class TestWorkflowPatch(IntegrationTestCase):
 				workflow_patch.execute()
 			self.assertEqual(add_missing.call_count, add_calls, exists)
 			self.assertEqual(create_workflow.call_count, create_calls, exists)
+
+
+class TestReceiveSubmitsDirectlyPatch(IntegrationTestCase):
+	"""Existing sites move from Issue -> Receive -> Submit -> Submitted to Issue -> Submitted."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	LEGACY = [
+		("Draft", "Submit", "Submitted"),
+		("Draft", "Issue", "Issue"),
+		("Issue", "Receive", "Receive"),
+		("Issue", "Cancel Issue", "Draft"),
+		("Receive", "Submit", "Submitted"),
+	]
+
+	def _workflow(self, transitions, states=("Draft", "Issue", "Submitted", "Receive")):
+		return SimpleNamespace(
+			name="Metal Conversions",
+			states=[frappe._dict(state=s, idx=i) for i, s in enumerate(states, 1)],
+			transitions=[
+				frappe._dict(state=a, action=b, next_state=c, idx=i)
+				for i, (a, b, c) in enumerate(transitions, 1)
+			],
+		)
+
+	def _run(self, workflow, in_receive=2):
+		real_count, real_set_value = frappe.db.count, frappe.db.set_value
+		moved = []
+
+		def count(doctype, *args, **kwargs):
+			if doctype == receive_patch.DOCTYPE:
+				return in_receive
+			return real_count(doctype, *args, **kwargs)
+
+		def set_value(doctype, *args, **kwargs):
+			if doctype == receive_patch.DOCTYPE:
+				moved.append(args)
+				return None
+			return real_set_value(doctype, *args, **kwargs)
+
+		with (
+			patch.object(receive_patch.frappe.db, "count", side_effect=count),
+			patch.object(receive_patch.frappe.db, "set_value", side_effect=set_value),
+		):
+			changes = receive_patch.submit_on_receive(workflow)
+		return changes, moved
+
+	def _shape(self, workflow):
+		return (
+			[row.state for row in workflow.states],
+			[(r.state, r.action, r.next_state) for r in workflow.transitions],
+		)
+
+	def test_legacy_workflow_moves_to_the_new_shape(self):
+		workflow = self._workflow(self.LEGACY)
+		changes, moved = self._run(workflow)
+		self.assertTrue(changes)
+		self.assertEqual(
+			self._shape(workflow),
+			(
+				["Draft", "Issue", "Submitted"],
+				[
+					("Draft", "Submit", "Submitted"),
+					("Draft", "Issue", "Issue"),
+					("Issue", "Receive", "Submitted"),
+					("Issue", "Cancel Issue", "Draft"),
+				],
+			),
+		)
+		self.assertEqual([r.idx for r in workflow.transitions], [1, 2, 3, 4])
+		# The submitted conversions waiting in Receive are moved, not stranded.
+		self.assertEqual(
+			moved,
+			[
+				(
+					{"workflow_state": "Receive", "docstatus": 1},
+					"workflow_state",
+					"Submitted",
+				)
+			],
+		)
+
+	def test_the_new_shape_matches_what_a_fresh_site_gets(self):
+		workflow = self._workflow(self.LEGACY)
+		self._run(workflow)
+		fresh = (
+			[state for state, _status in workflow_patch.STATES],
+			[row[:3] for row in workflow_patch.TRANSITIONS],
+		)
+		self.assertEqual(self._shape(workflow), fresh)
+
+	def test_a_second_run_changes_nothing(self):
+		workflow = self._workflow(self.LEGACY)
+		self._run(workflow)
+		changes, moved = self._run(workflow)
+		self.assertEqual((changes, moved), ([], []))
+
+	def test_receive_kept_while_an_administrator_routes_through_it(self):
+		"""A transition of their own still uses Receive: the state and its docs stay."""
+		workflow = self._workflow(self.LEGACY + [("Receive", "Close", "Submitted")])
+		_changes, moved = self._run(workflow)
+		self.assertIn("Receive", [row.state for row in workflow.states])
+		self.assertEqual(moved, [])
+
+	def test_execute_saves_only_when_something_changed(self):
+		for transitions, saves in ((self.LEGACY, 1), (workflow_patch.TRANSITIONS, 0)):
+			workflow = self._workflow(
+				[row[:3] for row in transitions],
+				states=[s for s, _ in workflow_patch.STATES]
+				if saves == 0
+				else ("Draft", "Issue", "Submitted", "Receive"),
+			)
+			workflow.save = MagicMock()
+			with (
+				patch.object(receive_patch.frappe.db, "exists", return_value=True),
+				patch.object(receive_patch.frappe, "get_doc", return_value=workflow),
+				patch.object(receive_patch.frappe, "logger"),
+				patch.object(receive_patch.frappe.db, "count", return_value=0),
+			):
+				receive_patch.execute()
+			self.assertEqual(workflow.save.call_count, saves)
 
 
 class _FakeWorkflow(SimpleNamespace):

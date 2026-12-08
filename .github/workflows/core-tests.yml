@@ -61,6 +61,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_clear_kggk_source
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_keep_last_7_days_of_error_log
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_restore_missing_perf_indexes
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_default_manufacturer
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_employee_ir_loss_baseline
           # Added 2026-09-29 (EMP-IR-Labh-2026-14111): the receive's Process Loss child batch,
           # and the customer-loss timeline note after a successful submit (no dialog on save or submit).
@@ -80,6 +81,8 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_process_enforcement
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_process_e2e
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_warehouse_stock_entry
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_msl_tracking_refresh
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_msl_refresh_lock_isolation
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_ownership_priority
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_bom_field_configuration
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_repair_and_fg_bom
@@ -87,6 +90,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_loss_row_ownership
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_supplier_allowed_items
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_purchase_order
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_repair_bom_carry_forward
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_purchase_invoice
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_sales_invoice
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bulk_map
@@ -97,7 +101,9 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bom_item_rebuild
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bom_item_rebuild_db
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bom_item_lifecycle
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bom_do_not_explode
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_not_allowed_attribute_values
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_data_export
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_foreign_attachments
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_log_table_maintenance
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_ensure_read_path_indexes

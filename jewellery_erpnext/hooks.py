@@ -17,9 +17,18 @@ app_include_js = "/assets/jewellery_erpnext/js/override/custom_multi_select_dial
 # layout and gke's fixture import then resets the two anchors it owns. migrate.py runs
 # after_migrate at the end of post_schema_updates, after sync_fixtures, so it is the only
 # hook that sees the finished site. Idempotent, and swallows its own errors.
-after_migrate = (
-	"jewellery_erpnext.patches.add_material_request_total_pcs_field.after_migrate"
-)
+after_migrate = [
+	"jewellery_erpnext.patches.add_material_request_total_pcs_field.after_migrate",
+	# Refining Stock Entry naming series: option + counter row. A no-op unless
+	# site_config sets refining_se_naming_series (see refining/stock_entry_naming.py).
+	"jewellery_erpnext.refining.stock_entry_naming.after_migrate",
+	# MOP Log / Serial and Batch read indexes of the locked stock-posting path. The patch
+	# restore_missing_perf_indexes builds them once; this re-check also runs on sites where that
+	# patch was only marked done, retries a build that gave up on a metadata lock ("busy"),
+	# and renames the app's sbb_/sbe_voucher_no_idx to ERPNext's voucher_no_voucher_type_index.
+	# Idempotent (no DDL once present), non-fatal, printed as well as logged.
+	"jewellery_erpnext.patches.ensure_read_path_indexes.after_migrate",
+]
 
 # Provisions this app's custom fields, BEFORE fixtures import (installer.py:360 vs :367).
 # That direction is required: a fixture's Dynamic Link record needs its target Link field to
@@ -61,6 +70,7 @@ doctype_js = {
 	"Purchase Receipt": "public/js/doctype_js/purchase_receipt.js",
 	"Purchase Invoice": "public/js/doctype_js/purchase_invoice.js",
 	"Supplier Quotation": "public/js/doctype_js/supplier_quotation.js",
+	"Stock Reconciliation": "public/js/doctype_js/stock_reconciliation.js",
 	"Payment Entry": "public/js/doctype_js/payment_entry.js",
 	"Warehouse": "public/js/doctype_js/warehouse.js",
 }
@@ -124,7 +134,11 @@ doc_events = {
 		# the job's, the worker holds that exact operation, the acting user has access. Plain
 		# reads on save; locking reads at submit / cancel, which also mark this document as
 		# checked for the Stock Entries it makes in the same request.
-		"validate": "jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_employee_ir",
+		"validate": [
+			# The stored Process is always the Operation's (the form may choose a Process first).
+			"jewellery_erpnext.jewellery_erpnext.doc_events.process_control.set_employee_ir_process",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_employee_ir",
+		],
 		"before_save": [_EOD_LOCK_VALIDATOR, _RECON_WINDOW_MOVEMENT_VALIDATOR],
 		"before_submit": [
 			_EOD_LOCK_VALIDATOR,
@@ -152,6 +166,8 @@ doc_events = {
 			"jewellery_erpnext.jewellery_erpnext.doctype.department_ir.doc_events.product_tolerance.validate_product_tolerance",
 			# An Issue into a process-controlled department names its destination process.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.process_control.validate_department_ir_destination",
+			# A Receive shows each work order's process before the Issue (display only).
+			"jewellery_erpnext.jewellery_erpnext.doc_events.process_control.fill_department_ir_receive_processes",
 			# Source side out of a controlled department; receiving authority into one.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_department_ir",
 		],
@@ -293,6 +309,11 @@ doc_events = {
 		"on_cancel": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.release_allocation",
 	},
 	"Stock Entry": {
+		# lock_order RULE F (C-01): a Stock Entry minted by an Employee IR / Serial Number
+		# Creator / Product Certification cascade whose naming counter that cascade did not
+		# pre-lock takes it NOWAIT, after the Bins, instead of waiting. Inert for every other
+		# Stock Entry: no plan is recorded for it.
+		"before_naming": "jewellery_erpnext.jewellery_erpnext.lock_order.guard_unplanned_stock_entry_counter",
 		"validate": [
 			# No stock moves for a PMO on Hold or Closed. First, so nothing else runs for an
 			# entry that is refused anyway; validate never sees a cancel, so a Close's cancels
@@ -317,10 +338,15 @@ doc_events = {
 			# sees the header operation set_manufacturing_refs fills in before_validate and the rows
 			# update_batches rebuilds. See doc_events/mwo_mop_link.py.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.validate_mwo_mop_consistency",
+			# A Refinery Work Order's material never goes to an employee, main slip or
+			# subcontractor, nor out of its refinery department, whichever flow made the entry.
+			"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo.validate_refinery_stock_entry",
 			# A WORK ORDER transfer row may put material in a worker's warehouse only for an operation
 			# issued to that worker. At `validate`, after the operation/work-order pairing above, so it
 			# judges the rows update_batches rebuilt and validate_warehouse filled, and again at submit.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.validate_work_order_transfer_destination",
+			# Manual WORK ORDER transfer: department RM source and status-driven target are fixed.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.wo_transfer_warehouse.validate_transfer_warehouses",
 			# F5: a consuming row must draw the owner's material its PMO was placed on. At
 			# `validate` because before_validate's update_batches has by then allocated the
 			# batches this reads, and because the original on_submit wiring only complained
@@ -351,9 +377,17 @@ doc_events = {
 			"jewellery_erpnext.customer_subcontracting.customer_gold_return.prepare_return_entry",
 		],
 		"before_submit": [
+			# An EOD "Unresolved" draft is diagnostic evidence: submitting it moves stock
+			# without relocating reservations or syncing MOP Logs. First, before any lock.
+			"jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.mop_eod_sync.refuse_unresolved_eod_draft_submit",
 			_EOD_LOCK_VALIDATOR,
 			_RECON_WINDOW_MOVEMENT_VALIDATOR,
+			# Supplier pure metal limit, part 1: lock the limited suppliers' rows (the canonical
+			# "parent control row" slot, before Series / Bin) and hand prelock_bins their metal Bins.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit.lock_supplier_limits",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.prelock_bins",
+			# Supplier pure metal limit, part 2: after prelock_bins, reads the supplier's Bins it holds.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit.validate_supplier_metal_limit",
 			# After prelock_bins, so the Bin it reads is already held: a manual entry may not take
 			# metal open Tree Numbers are still owed out of their MSL warehouse.
 			"jewellery_erpnext.jewellery_erpnext.doctype.tree_number.doc_events.tree_pool_guard.guard_tree_pool",
@@ -361,6 +395,8 @@ doc_events = {
 			# matching lock_order (Tree -> Series -> Bin -> MOP -> MWO).
 			"jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_stock_entry",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.before_submit",
+			# Cell department: the user's process must match the operation's (blocks submit).
+			"jewellery_erpnext.jewellery_erpnext.doc_events.wo_transfer_warehouse.validate_cell_process",
 			"jewellery_erpnext.customer_subcontracting.batch_rename.create_parent_batches",
 			"jewellery_erpnext.customer_subcontracting.batch_rename.create_child_batches",
 			# MUST stay after the two batch creators: a Customer Gold receipt carries no
@@ -369,6 +405,10 @@ doc_events = {
 			# Last, after prelock_bins: the receipt-level recheck of a Customer Gold return, under a
 			# lock on the receipt rows so two concurrent returns cannot both pass.
 			"jewellery_erpnext.customer_subcontracting.customer_gold_return.lock_return_entitlement",
+			# After the batch creators and the return linking: writes the customer / receipt /
+			# batch breakup of a Customer Gold receipt or return into `remarks`, which erpnext
+			# copies to every GL line at on_submit. No-op for any other entry.
+			"jewellery_erpnext.customer_subcontracting.customer_gold_narration.apply_stock_entry_narration",
 		],
 		"on_submit": [
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.onsubmit",
@@ -404,6 +444,9 @@ doc_events = {
 			"jewellery_erpnext.jewellery_erpnext.doctype.tree_number.doc_events.tree_pool_guard.guard_tree_pool_on_cancel",
 			# A Customer Gold receipt with live returns or deliveries against it cannot be cancelled.
 			"jewellery_erpnext.customer_subcontracting.customer_gold_return.block_receipt_cancel_with_dispositions",
+			# A diamond / gemstone loss booked from a Manufacturing Operation cancels only while its
+			# operation is current and its reservations are restorable. Last: it reads, locks nothing.
+			"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.dg_loss_booking.guard_loss_entry_cancel",
 		],
 		"on_cancel": [
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.on_cancel",
@@ -412,6 +455,11 @@ doc_events = {
 			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_receipt",
 			# Central cancelling a Refining Entry's hand-back takes the entry back to Completed.
 			"jewellery_erpnext.refining.doc_events.stock_entry.on_cancel",
+			# A diamond / gemstone loss booked from a Manufacturing Operation gives the loss back to
+			# the work order's reservations. After stock_entry.on_cancel, which flags its MOP Logs.
+			"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.dg_loss_booking.restore_loss_entry_reservations",
+			# A cancelled transfer into a Refinery Work Order frees its source work order again.
+			"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo.release_cancelled_refinery_transfer",
 		],
 		"on_trash": "jewellery_erpnext.refining.doc_events.stock_entry.on_trash",
 		"before_update_after_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.guard_warehouse_change",
@@ -536,11 +584,16 @@ doc_events = {
 		"before_validate": [
 			# A Material Request of a PMO on Hold or Closed cannot be saved or moved on.
 			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.refuse_material_request_while_blocked",
-			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_validate",
+			# Ahead of before_validate, which back-fills row warehouses and pure qty: the guard
+			# must compare only what the caller sent.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.guard_non_system_manager_field_edits",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_validate",
 		],
 		"before_update_after_submit": [
 			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.refuse_material_request_while_blocked",
+			# Covers the allow_on_submit item fields (Required By, BOM No ...); Frappe itself
+			# refuses every other field once submitted.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.guard_non_system_manager_field_edits",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.material_request.before_update_after_submit",
 		],
 		"validate": "jewellery_erpnext.jewellery_erpnext.doc_events.material_request.create_stock_entry",
@@ -568,9 +621,16 @@ doc_events = {
 		"validate": [
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_department",
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_transit_warehouse_empty",
+			# Item Group summary, pure weight, signed Stock Comparison difference and its totals.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_reconciliation_summaries",
 		],
 		"before_save": [_EOD_LOCK_VALIDATOR, _RECON_WINDOW_RECON_VALIDATOR],
-		"before_submit": [_EOD_LOCK_VALIDATOR, _RECON_WINDOW_RECON_VALIDATOR],
+		"before_submit": [
+			_EOD_LOCK_VALIDATOR,
+			_RECON_WINDOW_RECON_VALIDATOR,
+			# Refuse while a transit transfer from / into one of its departments awaits receipt.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_pending_transit",
+		],
 		"before_cancel": _EOD_LOCK_VALIDATOR,
 		# Reverses the custody event a Customer Gold revaluation wrote. ERPNext already
 		# reverses the stock value and the GL on cancel; without this the ledger kept the
@@ -617,6 +677,16 @@ override_whitelisted_methods = {
 	# Single Variant "Create": reject Attribute Value "Not Allowed" combinations
 	# before the dialog closes, instead of only when the new item is saved.
 	"erpnext.controllers.item_variant.get_variant": "jewellery_erpnext.jewellery_erpnext.doc_events.item.get_variant",
+}
+
+# Connections tab: the Customer Gold breakup (Customer Gold Allocation) on the documents it
+# links -- receipt, settlement JE, Delivery Note and Sales Invoice. Same effect as
+# Customize Form > Links, but on every site.
+override_doctype_dashboards = {
+	"Stock Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.stock_entry",
+	"Journal Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.journal_entry",
+	"Delivery Note": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.delivery_note",
+	"Sales Invoice": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.sales_invoice",
 }
 
 override_doctype_class = {

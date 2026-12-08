@@ -53,7 +53,7 @@ Precisely which "without them" means, because it differs by fieldtype and an ear
 of this docstring said "left NULL" for both, which is true of only one:
 
 * ``cg_currency`` is a Data/Link column, genuinely nullable, and really is NULL.
-* ``cg_carrying_value_delta`` is Currency, which Frappe renders ``decimal(21,4) NOT NULL
+* ``cg_carrying_value_delta`` is Currency, which Frappe renders ``decimal(21,3) NOT NULL
   DEFAULT 0``. It reads **0.0**, not NULL.
 
 So ``cg_currency`` -- not the amount -- is the discriminator between "valued at zero" and
@@ -632,7 +632,7 @@ def _share_of_components(doc, components, customer, moved_qty, valued, basis_of)
 			(source, source_qty * fraction, source_qty * fraction * flt(rate))
 		)
 
-	share.value = flt(total, 2)
+	share.value = flt(total, 3)
 	return share
 
 
@@ -937,9 +937,9 @@ def quantity_basis(item_code, gross_qty, company):
 
 	Every numeric column on this doctype is ``NOT NULL DEFAULT 0``::
 
-	    cg_fine_gold_delta      decimal(21,6)  Null=NO  Default=0.000000
-	    cg_reference_qty_delta  decimal(21,6)  Null=NO  Default=0.000000
-	    cg_reference_purity     decimal(21,6)  Null=NO  Default=0.000000
+	    cg_fine_gold_delta      decimal(21,3)  Null=NO  Default=0.000
+	    cg_reference_qty_delta  decimal(21,3)  Null=NO  Default=0.000
+	    cg_reference_purity     decimal(21,3)  Null=NO  Default=0.000
 
 	and ``base_document.get_valid_dict()`` sends float-like values through ``flt()``, where
 	``flt(None)`` is ``0.0``. So a ``None`` here was stored as a zero indistinguishable from a
@@ -1889,7 +1889,9 @@ def _pin_to_original_value(share, original, returned_qty, nominal):
 		share.value = None
 		share.reason = "the original delivery recorded no value"
 		return share
-	share.value = flt(abs(flt(released)) * fraction, 2)
+	# At the 3 decimals the delivery's share was priced at (``_share_of_components``): at 2 a
+	# full return of a 1,234.567 delivery restored 1,234.57 and left 0.003 open for ever.
+	share.value = flt(abs(flt(released)) * fraction, 3)
 	share.reason = None
 	return share
 
@@ -2283,7 +2285,7 @@ def settle_customer_gold_liability(doc, event_names):
 		return
 
 	precision = (
-		frappe.get_precision("Journal Entry Account", "debit_in_account_currency") or 2
+		frappe.get_precision("Journal Entry Account", "debit_in_account_currency") or 3
 	)
 
 	# Grouped by customer so each debit line carries its own party. One document, one JE --
@@ -2307,6 +2309,17 @@ def settle_customer_gold_liability(doc, event_names):
 
 	accounts = get_customer_gold_company_settings(doc.company)
 	settled = [row for row in rows if flt(row.cg_carrying_value_delta)]
+
+	from jewellery_erpnext.customer_subcontracting.customer_gold_allocations import (
+		reconcile_to_settlement,
+		stamp_settlement_voucher,
+	)
+
+	# BEFORE the JE, not after: the JE now carries one liability line per receipt row, read from
+	# these allocations, so they must already tie to the customer's total to the paisa. It needs
+	# only ``per_customer``, never the JE's name, and it runs in the same transaction -- a JE that
+	# fails to post rolls this back with it.
+	reconcile_to_settlement([row.name for row in settled], per_customer, precision)
 	je = _build_settlement_entry(doc, accounts, per_customer, total, precision, settled)
 
 	# Claim only the events this JE actually settled. An event whose value could not be
@@ -2319,13 +2332,7 @@ def settle_customer_gold_liability(doc, event_names):
 			LEDGER_DOCTYPE, row.name, "cg_settlement_voucher", je, update_modified=False
 		)
 
-	from jewellery_erpnext.customer_subcontracting.customer_gold_allocations import (
-		reconcile_to_settlement,
-		stamp_settlement_voucher,
-	)
-
 	stamp_settlement_voucher([row.name for row in settled], je)
-	reconcile_to_settlement([row.name for row in settled], per_customer, precision)
 	return je
 
 
@@ -2383,10 +2390,30 @@ def _build_settlement_entry(doc, accounts, per_customer, total, precision, event
 		or "-",
 	)
 
-	for customer, amount in per_customer.items():
-		amount = flt(amount, precision)
-		if not amount:
-			continue
+	# THE NARRATION IS WHAT LETS ACCOUNTS TALLY THIS JE. erpnext builds each GL line's remark
+	# from that line's ``user_remark`` plus the header ``remark`` (``build_gl_map``), and keeps a
+	# typed ``remark`` only under ``custom_remark`` -- the header ``user_remark`` above never
+	# reaches the GL, which is why every settlement JE on kggk-uat had an empty GL remark.
+	from jewellery_erpnext.customer_subcontracting.customer_gold_narration import (
+		lines_as_posted,
+		merges_similar_account_heads,
+		settlement_lines,
+		settlement_summary,
+	)
+
+	lines = settlement_lines(doc, [e.name for e in events], per_customer, precision)
+	je.custom_remark = 1
+	je.remark = settlement_summary(doc, lines)
+
+	# One liability line per receipt row the delivery drew on, so the GL shows the breakup line
+	# by line. Per customer they add up to the same amount the single line used to carry; what
+	# no receipt explains is its own line, labelled so (``settlement_lines``). When erpnext merges
+	# similar account heads, those lines would become one GL row carrying only the first line's
+	# remark, so they are folded first into one line whose remark lists every receipt.
+	if merges_similar_account_heads():
+		lines = lines_as_posted(lines, party_required, precision)
+	for entry in lines:
+		amount = flt(entry.amount, precision)
 		# NO ``reference_type``/``reference_name`` on the line. ``Journal Entry Account``
 		# restricts that Select to invoice-like doctypes and rejects "Delivery Note" outright
 		# -- the integration suite is what surfaced it. The link that matters is the ledger's
@@ -2396,10 +2423,11 @@ def _build_settlement_entry(doc, accounts, per_customer, total, precision, event
 			"cost_center": cost_center,
 			"debit_in_account_currency": amount if amount > 0 else 0,
 			"credit_in_account_currency": -amount if amount < 0 else 0,
+			"user_remark": entry.remark,
 		}
 		if party_required:
 			line["party_type"] = "Customer"
-			line["party"] = customer
+			line["party"] = entry.customer
 		je.append("accounts", line)
 
 	je.append(

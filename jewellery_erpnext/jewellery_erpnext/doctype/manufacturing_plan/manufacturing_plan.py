@@ -221,7 +221,8 @@ class ManufacturingPlan(Document):
 		roles = get_manufacture_order_roles().get(self.select_manufacture_order)
 		if not roles:
 			frappe.throw(
-				_(
+				get_manufacture_order_setup_gap()
+				or _(
 					"No role may create a {0} plan yet. Ask a System Manager to set its roles in Manufacturing Setting."
 				).format(frappe.bold(self.select_manufacture_order)),
 				frappe.PermissionError,
@@ -370,14 +371,11 @@ class ManufacturingPlan(Document):
 
 	def validate_qty_with_bom_creation(self):
 		total = 0
+		tracking_boms = set()
 		for row in self.manufacturing_plan_table:
 			# Validate Qty
 			if row.custom_tracking_bom:
-				frappe.db.set_value(
-					"Tracking Bom",
-					row.custom_tracking_bom,
-					{"reference_doctype": self.doctype, "reference_docname": self.name},
-				)
+				tracking_boms.add(row.custom_tracking_bom)
 			if not row.subcontracting:
 				row.subcontracting_qty = 0
 				row.supplier = None
@@ -394,6 +392,15 @@ class ManufacturingPlan(Document):
 			if not row.manufacturing_bom:
 				row.manufacturing_bom = row.bom
 		self.total_planned_qty = total
+
+		# One UPDATE for every row's Tracking BOM instead of one per row (a plan carries
+		# up to ~200 rows); written once every row has passed the checks above.
+		if tracking_boms:
+			frappe.db.set_value(
+				"Tracking Bom",
+				{"name": ["in", list(tracking_boms)]},
+				{"reference_doctype": self.doctype, "reference_docname": self.name},
+			)
 
 	def get_manufacturing_plan_data(self):
 		so_items = set()
@@ -436,6 +443,9 @@ class ManufacturingPlan(Document):
 				# per-row query. See create_manufacturing_order().
 				"order_form_type",
 				"order_form_id",
+				# Set on rows that came from a customer's Purchase Order; a repair from one
+				# is manufactured on its Copy BOM. See _resolve_repair_master_bom().
+				"custom_po_details",
 			],
 		)
 
@@ -632,10 +642,10 @@ class ManufacturingPlan(Document):
 				item_code = item_row["item_code"]
 				frappe.throw(
 					_(
-						f"Copy BOM Not Found for <b>{item_code}</b>.</br>"
+						"Copy BOM Not Found for <b>{0}</b>.</br>"
 						"Set Copy BOM on the Purchase Order the Quotation was raised against, "
 						"then recreate the Quotation and Sales Order."
-					)
+					).format(item_code)
 				)
 
 		for row in mwo_data:
@@ -898,6 +908,22 @@ def get_manufacture_order_roles():
 	return option_roles
 
 
+def get_manufacture_order_setup_gap():
+	"""Why get_manufacture_order_roles() found no roles before reaching the role fields: the user
+	has no Default Manufacturer, or that manufacturer has no Manufacturing Setting. None when
+	both are in place, i.e. the roles themselves are what is missing."""
+	manufacturer = frappe.defaults.get_user_default("manufacturer")
+	if not manufacturer:
+		return _(
+			"Set a Default Manufacturer in Session Defaults (avatar menu) before choosing Select Manufacture Order."
+		)
+	if not frappe.db.exists("Manufacturing Setting", {"manufacturer": manufacturer}):
+		return _("No Manufacturing Setting exists for Manufacturer {0}.").format(
+			frappe.bold(manufacturer)
+		)
+	return None
+
+
 @frappe.whitelist()
 def get_allowed_manufacture_orders():
 	"""The Select Manufacture Order options the session user may pick: those whose roles in
@@ -974,7 +1000,15 @@ def _resolve_repair_master_bom(row, so_det):
 	   (Copy BOM, else serial_id_bom). Previously a repair row that had a Copy BOM but no
 	   serial_id_bom produced master_bom=None, i.e. a PMO -- and every MWO under it --
 	   with no BOM at all. This last fallback closes that hole.
+
+	A repair that came from a customer's Purchase Order (``custom_po_details`` on the Sales
+	Order Item) is different: the PO sends two BOMs. Its Copy BOM (``row.bom`` /
+	``row.manufacturing_bom``) is what the repair is manufactured on, so it is the master BOM;
+	the serial's own BOM stays on ``serial_id_bom``, which is what Unpack Serial No books.
 	"""
+	if so_det.get("custom_po_details") and (row.manufacturing_bom or row.bom):
+		return row.manufacturing_bom or row.bom
+
 	return (
 		get_repair_order_design_bom(
 			so_det.get("order_form_type"), so_det.get("order_form_id")
@@ -1020,7 +1054,7 @@ def create_manufacturing_order(doc, row, cache_data=None):
 		if row.mwo:
 			fields.append("master_bom")
 		else:
-			fields += ["order_form_type", "order_form_id"]
+			fields += ["order_form_type", "order_form_id", "custom_po_details"]
 
 		fetched_val = frappe.get_value(doc_type, docname, fields, as_dict=1)
 		if fetched_val:

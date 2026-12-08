@@ -141,6 +141,36 @@ def _bom(**overrides):
 	return SimpleNamespace(**fields)
 
 
+_real_get_all = frappe.get_all
+
+
+def _bom_get_all(boms_by_name):
+	"""frappe.get_all side-effect for the return path's bulk BOM-totals read: answers
+	"BOM" from boms_by_name (name -> _bom()) and passes every other call through
+	unchanged, since Frappe reads translations and metadata through get_all too."""
+
+	def _get_all(*args, **kwargs):
+		doctype = args[0] if args else kwargs.get("doctype")
+		if doctype != "BOM":
+			return _real_get_all(*args, **kwargs)
+		return [
+			frappe._dict(
+				{
+					f: name if f == "name" else getattr(boms_by_name[name], f)
+					for f in kwargs["fields"]
+				}
+			)
+			for name in kwargs["filters"]["name"][1]
+			if name in boms_by_name
+		]
+
+	return _get_all
+
+
+def _bom_get_all_calls(mock_get_all):
+	return [c for c in mock_get_all.call_args_list if c.args[:1] == ("BOM",)]
+
+
 def _qb_chain_mock(run_rows):
 	"""Mock for frappe.qb.DocType().from_(...).select().distinct().where().run()."""
 	mock_qb = MagicMock()
@@ -366,7 +396,7 @@ class TestSalesInvoiceBeforeValidate(_SIBase):
 		)
 		self.assertEqual(si.invoice_item, None)
 
-	def test_hybrid_purges_subcontracting_charges_when_real_items_exist(self):
+	def test_hybrid_keeps_subcontracting_charges_when_real_items_exist(self):
 		si = DummySalesInvoice(
 			company=KG_COMPANY,
 			sales_type="Hybrid",
@@ -378,8 +408,10 @@ class TestSalesInvoiceBeforeValidate(_SIBase):
 		_run_with_patches(
 			si, si_events.before_validate, *_std_before_validate_patches(get_value={})
 		)
-		self.assertEqual(len(si.items), 1)
-		self.assertEqual(si.items[0].item_code, "Gold Ring")
+		# The row is kept so on_submit() does not split off a second invoice.
+		self.assertEqual(
+			[row.item_code for row in si.items], ["Gold Ring", "Subcontracting Charges"]
+		)
 
 	def test_hybrid_keeps_all_rows_when_only_subcontracting_charges(self):
 		si = DummySalesInvoice(
@@ -516,9 +548,16 @@ class TestSalesInvoiceValidate(_SIBase):
 		)
 		si.calculate_taxes_and_totals = MagicMock()
 		mocks = _run_with_patches(
-			si, si_events.validate, *_std_validate_patches(include_income_account=False)
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=[patch(f"{SI}._bom_values", return_value=_bom())],
+			),
 		)
-		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		mocks._bom_values.assert_called_once()
+		self.assertEqual(mocks._bom_values.call_args.args[0], "BOM-1")
+		mocks.get_doc.assert_not_called()
 		self._assert_bom_header_sums(si)
 		mocks.set_gst_details.assert_called_once_with(si)
 		mocks.update_si_data.assert_called_once_with(si)
@@ -535,9 +574,19 @@ class TestSalesInvoiceValidate(_SIBase):
 		mocks = _run_with_patches(
 			si,
 			si_events.validate,
-			*_std_validate_patches(get_value={"return_value": None}),
+			*_std_validate_patches(
+				get_value={"return_value": None},
+				extra=[
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					)
+				],
+			),
 		)
-		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		# The totals come from the one bulk read; no full BOM document is loaded.
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
 		self._assert_bom_header_sums(si)
 		mocks.update_income_account.assert_called_once_with(si)
 		mocks.set_gst_details.assert_called_once_with(si)
@@ -553,9 +602,17 @@ class TestSalesInvoiceValidate(_SIBase):
 			si_events.validate,
 			*_std_validate_patches(
 				get_value={"side_effect": [2, "External"]},
-				extra=[patch(f"{SI}.update_making_charges")],
+				extra=[
+					patch(f"{SI}.update_making_charges"),
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					),
+				],
 			),
 		)
+		# Totals from the bulk read; the full BOM is loaded once, for its child tables.
+		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
 		self.assertEqual(si.items[0].rate, 115.0)
 		self.assertEqual(si.items[0].amount, 115.0)
 		self.assertEqual(si.total, 115.0)
@@ -573,12 +630,71 @@ class TestSalesInvoiceValidate(_SIBase):
 		mocks = _run_with_patches(
 			si,
 			si_events.validate,
-			*_std_validate_patches(get_value={"side_effect": [2, "Internal"]}),
+			*_std_validate_patches(
+				get_value={"side_effect": [2, "Internal"]},
+				extra=[
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					)
+				],
+			),
 		)
 		self.assertEqual(si.items[0].rate, 999)
 		self.assertEqual(si.items[0].amount, 999)
 		self.assertEqual(si.total, 999)
+		# The header totals come from the bulk read and there is no total recompute, so
+		# no full BOM document is loaded.
+		mocks.get_doc.assert_not_called()
+
+	def test_non_return_reads_every_row_bom_in_one_query(self):
+		si = DummySalesInvoice(
+			company=KG_COMPANY,
+			is_return=0,
+			items=[
+				StubItemRow(bom="BOM-1"),
+				StubItemRow(bom="BOM-2"),
+				StubItemRow(bom="BOM-1"),
+			],
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				get_value={"return_value": None},
+				extra=[
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all(
+							{"BOM-1": _bom(), "BOM-2": _bom(gross_weight=4.0)}
+						),
+					)
+				],
+			),
+		)
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
+		self.assertEqual(si.custom_gross_weight, 6.0 + 4.0 + 6.0)
+
+	def test_non_return_falls_back_to_get_doc_for_a_bom_the_bulk_read_misses(self):
+		"""A BOM the bulk read does not return is loaded with get_doc, as before."""
+		si = DummySalesInvoice(
+			company=KG_COMPANY,
+			is_return=0,
+			items=[StubItemRow(bom="BOM-1"), StubItemRow()],
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				get_value={"return_value": None},
+				extra=[patch(f"{SI}.frappe.get_all", side_effect=_bom_get_all({}))],
+			),
+		)
 		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		self._assert_bom_header_sums(si)
 
 
 class TestOnSubmit(_SIBase):
@@ -617,8 +733,8 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
 			patch(
-				f"{SI}.frappe.get_doc",
-				side_effect=lambda dt, name: {
+				f"{SI}._bom_values",
+				side_effect=lambda name, fields: {
 					"BOM-1": _bom(making_charge=10.5),
 					"BOM-2": _bom(making_charge=20.25),
 				}[name],
@@ -666,7 +782,7 @@ class TestOnSubmit(_SIBase):
 		)
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
@@ -710,7 +826,7 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		new_si.insert = MagicMock(side_effect=Exception("boom"))
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
@@ -988,6 +1104,47 @@ class TestSetGstDetails(_SIBase):
 				self.assertEqual(si.taxes_and_charges, "TAX_TMPL")
 				self.assertEqual(si.items[0].item_tax_template, expected_template)
 
+	def test_hybrid_rows_get_gst_on_their_own_amount(self):
+		# Two rows at different rates: each row's GST amount is on its own value, not on
+		# the invoice total (which would give 3,000 x 1.5% and 3,000 x 2.5% = 45 / 75).
+		si = DummySalesInvoice(
+			sales_type="Hybrid",
+			company=KG_COMPANY,
+			total=3000.0,
+			items=[
+				StubItemRow(item_code="Gold Ring", amount=2800.0),
+				StubItemRow(item_code="Subcontracting Charges", amount=200.0),
+			],
+		)
+		rates = {
+			"GST 3% - KGJPL": [
+				frappe._dict(tax_type="Output Tax CGST - KGJPL", tax_rate=1.5),
+				frappe._dict(tax_type="Output Tax SGST - KGJPL", tax_rate=1.5),
+			],
+			"GST 5% - KGJPL": [
+				frappe._dict(tax_type="Output Tax CGST - KGJPL", tax_rate=2.5),
+				frappe._dict(tax_type="Output Tax SGST - KGJPL", tax_rate=2.5),
+				frappe._dict(tax_type="Output Tax CGST Refund - KGJPL", tax_rate=-2.5),
+			],
+		}
+
+		def get_all(doctype, filters=None, **kwargs):
+			if doctype == "Item Tax Template Detail":
+				return rates[filters["parent"]]
+			return []
+
+		with (
+			patch(f"{SI}.frappe.db.get_value", side_effect=["GJ", "GJ", "STC-TMPL"]),
+			patch(f"{SI}.frappe.get_all", side_effect=get_all),
+		):
+			si_events.set_gst_details(si)
+		ring, charge = si.items
+		self.assertEqual(ring.item_tax_template, "GST 3% - KGJPL")
+		self.assertEqual((ring.cgst_rate, ring.cgst_amount), (1.5, 42.0))
+		self.assertEqual(charge.item_tax_template, "GST 5% - KGJPL")
+		# The negative "Refund" line must not overwrite the 2.5% rate.
+		self.assertEqual((charge.cgst_rate, charge.cgst_amount), (2.5, 5.0))
+
 	def test_out_state_populates_igst_rates(self):
 		si = DummySalesInvoice(
 			sales_type="Outright",
@@ -1261,6 +1418,8 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 				# Two different reads: customer_group gates the pricing block,
 				# custom_precision_variable is handed to round() and must be an int.
 				return 2 if fields == "custom_precision_variable" else "External"
+			if doctype == "Metal Criteria":
+				return self.CUSTOMER_PURITY
 			return None
 
 		def _fake_making_charges(row_s, bom, bom_row, gold_rate):
@@ -1272,10 +1431,7 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 		with (
 			patch(f"{SI}.frappe.db.get_value", side_effect=_get_value),
 			patch(f"{SI}.frappe.get_doc", return_value=bom_doc),
-			patch(
-				f"{SI}.frappe.db.get_single_value", return_value=self.GST
-			),
-			patch(f"{SI}.frappe.db.sql", return_value=[{"metal_purity": self.CUSTOMER_PURITY}]),
+			patch(f"{SI}.frappe.db.get_single_value", return_value=self.GST),
 			patch(f"{SI}.update_making_charges", side_effect=_fake_making_charges),
 			patch(f"{SI}.update_income_account"),
 			patch(f"{SI}.update_si_data"),
@@ -1315,9 +1471,7 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 		self._run([company_row])
 
 		self.assertEqual(company_row.rate, self._full_rate())
-		self.assertEqual(
-			company_row.amount, round(self._full_rate() * 10.0, 2)
-		)
+		self.assertEqual(company_row.amount, round(self._full_rate() * 10.0, 2))
 
 	def test_total_metal_amount_excludes_the_customers_metal(self):
 		"""The figure that gets persisted, and the one a later recompute would read."""
@@ -1330,3 +1484,37 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 			round(self._full_rate() * 4.0, 2),
 			msg="total_metal_amount included metal the customer supplied",
 		)
+
+
+class TestGetCustomerMetalPurity(IntegrationTestCase):
+	"""The Metal Criteria lookup is a bound filter, and a missing row names the item row."""
+
+	def _row(self):
+		return SimpleNamespace(metal_type="Gold", metal_touch="18K")
+
+	def test_returns_purity_and_filters_by_customer_type_and_touch(self):
+		with patch(f"{SI}.frappe.db.get_value", return_value=75.0) as get_value:
+			purity = si_events._get_customer_metal_purity(
+				"CUST-1", self._row(), SimpleNamespace(idx=3)
+			)
+
+		self.assertEqual(purity, 75.0)
+		get_value.assert_called_once_with(
+			"Metal Criteria",
+			{"parent": "CUST-1", "metal_type": "Gold", "metal_touch": "18K"},
+			"metal_purity",
+		)
+
+	def test_missing_criteria_throws_naming_the_row(self):
+		with (
+			patch(f"{SI}.frappe.db.get_value", return_value=None),
+			patch(f"{SI}.frappe.throw", side_effect=frappe.ValidationError) as throw,
+		):
+			with self.assertRaises(frappe.ValidationError):
+				si_events._get_customer_metal_purity(
+					"CUST-1", self._row(), SimpleNamespace(idx=3)
+				)
+
+		message = throw.call_args[0][0]
+		self.assertIn("3", message)
+		self.assertIn("CUST-1", message)

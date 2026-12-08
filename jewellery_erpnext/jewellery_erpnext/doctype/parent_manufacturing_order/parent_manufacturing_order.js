@@ -127,6 +127,27 @@ frappe.ui.form.on("Parent Manufacturing Order", {
 				);
 			});
 		}
+		// Set by the server's onload: the Manufacturer's Refinery Department holds one of this
+		// PMO's work orders. The server checks it again.
+		if (frm.doc.docstatus == 1 && frm.doc.__onload?.can_create_refinery_wo) {
+			frm.add_custom_button(__("Create Refinery Work Order"), () => {
+				frappe.confirm(
+					__("Create a Refinery Work Order for {0}?", [frm.doc.name]),
+					() =>
+						frappe.call({
+							method: "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo.create_refinery_work_order",
+							args: { pmo: frm.doc.name },
+							freeze: true,
+							freeze_message: __("Creating Refinery Work Order"),
+							callback: (r) => {
+								if (r.message) {
+									frappe.set_route("Form", "Manufacturing Work Order", r.message);
+								}
+							},
+						})
+				);
+			});
+		}
 		// Hiding the item is cosmetic; the server methods call frappe.only_for("System Manager").
 		if (frm.doc.docstatus == 1 && frappe.user.has_role("System Manager")) {
 			frm.page.add_menu_item(__("Hybrid Cancel"), () => confirm_cancel_all_linked(frm));
@@ -525,9 +546,13 @@ function request_message(detail) {
 	const destination = departments.length
 		? frappe.utils.comma_or(departments)
 		: `<b>${__("a Close / Hold Request Department")}</b>`;
+	// MOP Settings > Close Department (Manufacturing Plan & Management when it is empty).
+	const close_department = `<b>${frappe.utils.escape_html(
+		(detail && detail.close_department) || __("the Close Department")
+	)}</b>`;
 	return __(
-		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or Manufacturing Plan & Management (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in Manufacturing Plan & Management with no metal.",
-		[destination]
+		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or {1} (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in {1} with no metal.",
+		[destination, close_department]
 	);
 }
 
@@ -645,6 +670,12 @@ function ask_close_with_stock(frm, plan, reject) {
 	const stopped = (plan.stopped || []).length
 		? `<p>${__("The Stopped Material Requests {0} are re-opened first.", [plan.stopped.join(", ")])}</p>`
 		: "";
+	const issued = (plan.issued || []).length
+		? `<p>${__(
+				"Material Requests {0} issued stock to work orders, which has already come back by their own entries: their Stock Entries are left as they are and they are only closed.",
+				[plan.issued.join(", ")]
+		  )}</p>`
+		: "";
 	const dialog = new frappe.ui.Dialog({
 		title: __("Close: cancel Stock Entries first"),
 		fields: [
@@ -659,6 +690,7 @@ function ask_close_with_stock(frm, plan, reject) {
 						"Date"
 					)}</th></tr></thead><tbody>${rows}</tbody></table>` +
 					stopped +
+					issued +
 					`<p>${__(
 						"It is on Hold until then. If a cancel fails it stays on Hold with what was done, and Close carries on from there."
 					)}</p>`,

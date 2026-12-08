@@ -87,7 +87,7 @@
    "dt": "Warehouse",
    "fieldname": "custom_msl_tracking_section",
    "fieldtype": "Section Break",
-   "insert_after": "warehouse_type",
+   "insert_after": "default_in_transit_warehouse",
    "label": "MSL Tracking",
    "module": "Jewellery Erpnext"
   },

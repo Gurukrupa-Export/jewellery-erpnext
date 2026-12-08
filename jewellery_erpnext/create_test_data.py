@@ -3037,6 +3037,18 @@ def create_test_data():
 
 			_ensure_supplier_allowed_item_group_field()
 
+			from jewellery_erpnext.patches.add_supplier_metal_weight_limit import (
+				execute as _ensure_supplier_metal_weight_limit_field,
+			)
+
+			_ensure_supplier_metal_weight_limit_field()
+
+			from jewellery_erpnext.patches.add_stock_reconciliation_summary_fields import (
+				execute as _ensure_stock_reconciliation_summary_fields,
+			)
+
+			_ensure_stock_reconciliation_summary_fields()
+
 			from jewellery_erpnext.patches.add_mr_is_free_item_field import (
 				execute as _ensure_mr_is_free_item_field,
 			)
@@ -3072,6 +3084,14 @@ def create_test_data():
 			)
 
 			_add_mr_department_to_mop_transition()
+
+			# Same as the workflow patches above: only the Workflow State master on a site
+			# with no Material Request workflow.
+			from jewellery_erpnext.patches.add_mr_transfer_in_progress_state import (
+				execute as _add_mr_transfer_in_progress_state,
+			)
+
+			_add_mr_transfer_in_progress_state()
 
 			from jewellery_erpnext.patches.seed_stock_entry_types import (
 				execute as _seed_stock_entry_types,
@@ -3143,6 +3163,18 @@ def create_test_data():
 
 			refinery_flow_fields()
 
+			from jewellery_erpnext.patches.add_gk_refining_receipt_fields import (
+				execute as gk_refining_receipt_fields,
+			)
+
+			gk_refining_receipt_fields()
+
+			from jewellery_erpnext.patches.add_refinery_work_order_fields import (
+				execute as refinery_work_order_fields,
+			)
+
+			refinery_work_order_fields()
+
 			# Serial No.custom_order_type is NOT in the git_action_v16 fixtures, so — like
 			# the other custom-field patches above — it must be provisioned here for
 			# test_site, else create_manufacturing_entry's set_value raises
@@ -3171,6 +3203,14 @@ def create_test_data():
 			)
 
 			_ensure_design_type_fields()
+
+			# Purchase Order Item.custom_serial_id_bom is patch-only for the same reason;
+			# make_subcontracting_order and make_quotation carry a repair's serial BOM on it.
+			from jewellery_erpnext.patches.add_purchase_order_item_serial_id_bom_field import (
+				execute as _ensure_purchase_order_item_serial_id_bom_field,
+			)
+
+			_ensure_purchase_order_item_serial_id_bom_field()
 
 			# Serial No.custom_reference_doctype / custom_reference_docname are NOT in the
 			# git_action_v16 fixtures either — same reasoning as custom_order_type above.

@@ -48,6 +48,7 @@ from jewellery_erpnext.refining.constants import BATCH_TYPE_UNUSED
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	clamp_negative_balance,
+	get_doc_values,
 	set_values_in_bulk,
 	update_existing,
 )
@@ -591,6 +592,12 @@ class ManufacturingOperation(Document):
 
 	@frappe.whitelist()
 	def create_fg(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+			refuse_refinery_mwo,
+		)
+
+		# A Refinery Work Order carries refinery material, never a finished good.
+		refuse_refinery_mwo(self.manufacturing_work_order, _("Finished Goods"))
 		se_name, _fg_serial = create_manufacturing_entry(self)
 		pmo = frappe.db.get_value(
 			"Manufacturing Work Order",
@@ -1032,8 +1039,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 	if not pmo_det.qty:
 		frappe.throw(f"{pmo_det.name} : Have {pmo_det.qty} Cannot Create Stock Entry")
 
-	get_item_doc = frappe.get_doc("Item", pmo_det.item_code)
-	if get_item_doc.has_serial_no == 0:
+	# A missing Item reads as falsy, so it still fails here as it did under get_doc.
+	if not frappe.get_cached_value("Item", pmo_det.item_code, "has_serial_no"):
 		frappe.throw(
 			f"The Item {pmo_det.name} does not have Serial No plese check item master"
 		)
@@ -2063,6 +2070,10 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 		"gross_weight",
 		"making_charge",
 		"total_bom_amount",
+		# Charges of the copied BOM's sale (repairs copy the sold piece's BOM); a sale
+		# re-derives them from the buyer's Customer Certification Price.
+		"certification_amount",
+		"hallmarking_amount",
 	]:
 		if hasattr(new_bom, field):
 			setattr(new_bom, field, 0)
@@ -2167,6 +2178,7 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	if new_bom.customer and not gemstone_price_list_type:
 		frappe.throw(_("Gemstone Price list type not mentioned into customer"))
 
+	se_qty_pcs_totals = {}
 	for item in data:
 		item_row = frappe.get_doc("Item", item["item_code"])
 		# Robust category detection consistent with PMO and SNC
@@ -2215,15 +2227,20 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 					if attribute.attribute_value.startswith("+"):
 						row["weight_per_pcs"] = weight_per_pcs
 					elif "MM" in attribute.attribute_value:
-						stock_entry_details = frappe.db.sql(
-							"""
-							SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
-							FROM `tabStock Entry Detail`
-							WHERE parent = %s
-						""",
-							(item.get("parent")),
-							as_dict=True,
-						)
+						# Every diamond row of the same Stock Entry needs the same totals: sum
+						# them once per parent instead of once per row.
+						se_parent = item.get("parent")
+						if se_parent not in se_qty_pcs_totals:
+							se_qty_pcs_totals[se_parent] = frappe.db.sql(
+								"""
+								SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
+								FROM `tabStock Entry Detail`
+								WHERE parent = %s
+							""",
+								(se_parent),
+								as_dict=True,
+							)
+						stock_entry_details = se_qty_pcs_totals[se_parent]
 						# SQL SUM() returns NULL (-> None) when no detail rows match; flt() keeps
 						# the division operands numeric so None/None can't raise TypeError.
 						row["total_qty"] = (
@@ -3978,9 +3995,13 @@ def finish_other_tagging_operations(doc, pmo):
 		)
 	).run(as_dict=True)  # name
 
-	for mop in mop_data:
+	# One UPDATE for all of them instead of one per operation.
+	if mop_data:
 		frappe.db.set_value(
-			"Manufacturing Operation", mop.manufacturing_operation, "status", "Finished"
+			"Manufacturing Operation",
+			{"name": ["in", [mop.manufacturing_operation for mop in mop_data]]},
+			"status",
+			"Finished",
 		)
 
 
@@ -4235,7 +4256,11 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	available_to_receive_qty = sre_remaining; ``create_mr_wo_stock_entry``
 	already silences the MOP cap when ``mop_data_present`` is False.
 	"""
-	mo = frappe.get_doc("Manufacturing Operation", manufacturing_operation)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		manufacturing_operation,
+		["department", "manufacturing_work_order"],
+	)
 
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
@@ -4747,7 +4772,9 @@ def _receive_tolerance(precision=None):
 	intentional.
 	"""
 	if precision is None:
-		precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
+		precision = cint(
+			frappe.db.get_single_value("System Settings", "float_precision")
+		)
 	return 0.5 * 10**-precision if precision else 0.0001
 
 
@@ -4919,7 +4946,17 @@ def create_mr_wo_stock_entry(
 	if not mo_name:
 		frappe.throw(_("Manufacturing Operation is required"))
 
-	mo = frappe.get_doc("Manufacturing Operation", mo_name)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		mo_name,
+		[
+			"name",
+			"status",
+			"department",
+			"manufacturing_order",
+			"manufacturing_work_order",
+		],
+	)
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
 	if mo.status == "Finished":
@@ -5467,6 +5504,26 @@ def create_scrap_wo_stock_entry(se_data, request_id=None):
 	# resolution against the SE's ACTUAL rows and blocks there if a target is missing.
 	if not _existing_receive_se(se_data.get("manufacturing_operation"), request_id):
 		_preflight_unused_loose_targets(se_data)
+
+	# Take both naming counters this action mints, the receive's and the Repack's, before
+	# the receive cancels its reservations and locks its Bins. Left to the inserts, the
+	# Repack's rule row came last, after MAT-STE- and the receive's Bins, while Employee IR,
+	# Serial Number Creator and Product Certification take it first (rule row, then
+	# MAT-STE-, then Bins). Opposite orders on the same rows can deadlock.
+	mop = se_data.get("manufacturing_operation")
+	if mop:
+		from jewellery_erpnext.jewellery_erpnext.lock_order import (
+			preallocate_series_for_docs,
+			series_stubs,
+		)
+
+		preallocate_series_for_docs(
+			*series_stubs(
+				frappe.db.get_value("Manufacturing Operation", mop, "company"),
+				"Material Receive (WORK ORDER)",
+				"Repack",
+			)
+		)
 
 	frappe.db.savepoint("receive_unused_loose")
 	try:

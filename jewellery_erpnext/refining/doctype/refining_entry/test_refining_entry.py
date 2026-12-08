@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import frappe
 from frappe.model.workflow import apply_workflow
-from frappe.tests import IntegrationTestCase
+from frappe.tests import IntegrationTestCase, UnitTestCase
 from frappe.utils import flt, today
 
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
@@ -1166,6 +1166,8 @@ class TestRefiningEntry(IntegrationTestCase):
 		self.assertEqual(po.items[0].rate, 750)
 		self.assertEqual(po.items[0].amount, 750)
 		self.assertEqual(po.items[0].custom_gross_wt, 5.0)
+		# Every line is priced, so the PO is submitted for the refiner to receive against.
+		self.assertEqual(po.docstatus, 1)
 		self.assertIsNotNone(re.material_transfer_se)
 
 		# Category pricing: a Scrap-type external entry defaults its Pricing Category
@@ -1267,6 +1269,10 @@ class TestRefiningEntry(IntegrationTestCase):
 		repack.reload()
 		self.assertEqual(se1.docstatus, 2)
 		self.assertEqual(repack.docstatus, 2)
+		# ...and the submitted service PO is cancelled with it.
+		self.assertEqual(
+			frappe.db.get_value("Purchase Order", po.name, "docstatus"), 2
+		)
 
 	def test_external_refining_po_one_line_per_price_list(self):
 		"""External scrap consignment mixing a metal-loss item (covered by no price list of
@@ -1337,6 +1343,7 @@ class TestRefiningEntry(IntegrationTestCase):
 
 		po = frappe.get_doc("Purchase Order", re.refining_entry_po)
 		self.assertEqual(len(po.items), 3)
+		self.assertEqual(po.docstatus, 1)
 
 		# Match lines by their price-list back-link (the parent Refinery Price List doc),
 		# not by index, since dict-insertion order is an implementation detail.
@@ -1418,6 +1425,8 @@ class TestRefiningEntry(IntegrationTestCase):
 
 		po = frappe.get_doc("Purchase Order", re.refining_entry_po)
 		self.assertEqual(len(po.items), 2)
+		# A rate-0 line keeps the PO a draft for the buyer to price.
+		self.assertEqual(po.docstatus, 0)
 		lines = {row.custom_refining_price_list: row for row in po.items}
 
 		md = lines[
@@ -2982,6 +2991,11 @@ class TestDustShortfallFloatResidue(IntegrationTestCase):
 			],
 			_stamp_batch_ownership=lambda se: None,
 		)
+		# kggk_uat: the transfer's pre-lock also asks whether consolidate_refinery_batches will
+		# run (the real gate, on this stand-in).
+		entry._consolidates_batches = lambda target_warehouse: (
+			RefiningEntry._consolidates_batches(entry, target_warehouse)
+		)
 		real_get_value = frappe.db.get_value
 
 		def _get_value(doctype, *args, **kwargs):
@@ -2993,6 +3007,12 @@ class TestDustShortfallFloatResidue(IntegrationTestCase):
 		with (
 			patch("frappe.new_doc", return_value=se),
 			patch.object(frappe.db, "get_value", side_effect=_get_value),
+			# The naming-counter pre-lock (tests/test_multi_counter_prelock.py) would
+			# otherwise build its stubs from the patched new_doc and lock tabSeries.
+			patch(
+				"jewellery_erpnext.jewellery_erpnext.lock_order.preallocate_series_for_docs"
+			),
+			patch("jewellery_erpnext.jewellery_erpnext.lock_order.series_stubs"),
 		):
 			RefiningEntry.create_material_transfer_se(entry)
 		return entry._dust_shortfalls, se
@@ -3763,6 +3783,13 @@ class TestExternalReceiveValuation(IntegrationTestCase):
 			),
 			patch.object(RefiningEntry, "_assert_no_loss_output"),
 			patch.object(RefiningEntry, "set_dust_receipt_difference_account"),
+			# The naming-counter pre-lock before the receipt's insert
+			# (tests/test_multi_counter_prelock.py) would otherwise build its stubs from the
+			# patched new_doc and lock tabSeries.
+			patch(
+				"jewellery_erpnext.jewellery_erpnext.lock_order.preallocate_series_for_docs"
+			),
+			patch("jewellery_erpnext.jewellery_erpnext.lock_order.series_stubs"),
 			patch("frappe.model.document.Document.insert", side_effect=_Built),
 		):
 			with self.assertRaises(_Built):
@@ -4216,3 +4243,364 @@ class TestRefineryFlow(IntegrationTestCase):
 			self.assertEqual(len(sources), 3)
 			self.assertEqual(flt(sum(sources), 3), flt(loss, 3))
 			self.assertTrue(all(v >= 0 for v in sources))
+
+
+class TestMwoMaterialStockValidation(IntegrationTestCase):
+	"""Submit stops with one clear message when Work Order material has moved away from
+	the warehouses in Material Items (RFN-MWO-26-00008: the EOD sync moved it to Central
+	WO after the draft was saved). DB-free: Bin and batch lookups are patched."""
+
+	@classmethod
+	def setUpClass(cls):
+		return
+
+	def _entry(self, **extra):
+		entry = frappe.new_doc("Refining Entry")
+		entry.refining_type = REFINING_TYPE_WORK_ORDER
+		entry.warehouse = "Central WO - T"
+		for warehouse, batch_no, qty in (
+			("Final Polish WIP - T", "BATCH-A", 8.888),
+			("Central WO - T", "BATCH-B", 5.772),
+		):
+			entry.append(
+				"material_items",
+				{
+					"item_code": "M-G-22KT-91.75-Y",
+					"batch_no": batch_no,
+					"warehouse": warehouse,
+					"qty": qty,
+					"source_type": "MWO",
+				},
+			)
+		entry.update(extra)
+		return entry
+
+	def _validate(self, entry, bins):
+		def bin_qty(doctype, filters, field, *args, **kwargs):
+			return bins.get((filters["item_code"], filters["warehouse"]), 0.0)
+
+		batch_rows = [frappe._dict(warehouse="Central WO - T", qty=8.888)]
+		with (
+			patch.object(frappe.db, "get_value", side_effect=bin_qty),
+			patch(
+				"erpnext.stock.doctype.batch.batch.get_batch_qty", return_value=batch_rows
+			),
+		):
+			entry.validate_mwo_material_stock()
+
+	def test_moved_material_is_reported_with_its_new_warehouse(self):
+		bins = {("M-G-22KT-91.75-Y", "Central WO - T"): 20.0}
+
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._validate(self._entry(), bins)
+
+		message = str(ctx.exception)
+		self.assertIn("Final Polish WIP - T", message)
+		self.assertIn("BATCH-A: Central WO - T (8.888)", message)
+
+	def test_stock_in_place_passes(self):
+		bins = {
+			("M-G-22KT-91.75-Y", "Final Polish WIP - T"): 8.888,
+			("M-G-22KT-91.75-Y", "Central WO - T"): 5.772,
+		}
+		self._validate(self._entry(), bins)
+
+	def test_processing_duplicate_is_skipped(self):
+		self._validate(self._entry(parent_refining_entry="RFN-MWO-1"), {})
+
+
+class TestBulkBatchOwnershipLookups(UnitTestCase):
+	"""The bulk ownership helpers used on submit must answer exactly what the per-batch
+	methods they replaced would, batch for batch: a refining transfer filters thousands of
+	batches, so it reads them in one query instead of one or two per batch."""
+
+	BATCHES = {
+		"B-OWN": ("Regular Stock", None),
+		"B-CG": ("Customer Goods", "C-OK"),
+		"B-CS": ("Customer Stock", "C-BLOCK"),
+		"B-REG-CUST": ("Regular Stock", "C-OK"),
+		"B-NOINV-BLOCK": (None, "C-BLOCK"),
+	}
+	CUSTOMERS = {"C-OK": 0, "C-BLOCK": 1}
+
+	def _fakes(self):
+		batches, customers = self.BATCHES, self.CUSTOMERS
+
+		def get_value(doctype, name=None, fieldname=None, *args, **kwargs):
+			if doctype == "Batch":
+				if name not in batches:
+					return None
+				inv, cust = batches[name]
+				if fieldname == "custom_customer":
+					return cust
+				return (inv, cust)
+			if doctype == "Customer":
+				return customers.get(name)
+			raise AssertionError(f"unexpected get_value({doctype})")
+
+		def bulk_map(doctype, names, fields):
+			names = {n for n in names if n}
+			if doctype == "Batch":
+				return {
+					n: frappe._dict(
+						name=n,
+						custom_inventory_type=batches[n][0],
+						custom_customer=batches[n][1],
+					)
+					for n in names
+					if n in batches
+				}
+			if doctype == "Customer":
+				return {
+					n: frappe._dict(name=n, custom_block_refining=customers[n])
+					for n in names
+					if n in customers
+				}
+			raise AssertionError(f"unexpected bulk_map({doctype})")
+
+		return get_value, bulk_map
+
+	def test_bulk_helpers_match_per_batch_methods(self):
+		from jewellery_erpnext.refining.doctype.refining_entry import (
+			refining_entry as re_module,
+		)
+
+		get_value, bulk_map = self._fakes()
+		re = frappe.new_doc("Refining Entry")
+		batch_nos = [*self.BATCHES, "B-MISSING", None]
+		with (
+			patch.object(re_module.frappe.db, "get_value", side_effect=get_value),
+			patch.object(re_module, "bulk_map", side_effect=bulk_map),
+		):
+			per_batch_blocked = {
+				b for b in batch_nos if re._is_blocked_customer_batch(b)
+			}
+			per_batch_owners = {
+				b: re._batch_customer_owner(b)[1]
+				for b in batch_nos
+				if re._batch_is_customer_owned(b)
+			}
+			self.assertEqual(re._blocked_customer_batches(batch_nos), per_batch_blocked)
+			self.assertEqual(re._customer_owners(batch_nos), per_batch_owners)
+
+		self.assertEqual(per_batch_blocked, {"B-CS", "B-NOINV-BLOCK"})
+		self.assertEqual(per_batch_owners, {"B-CG": "C-OK", "B-CS": "C-BLOCK"})
+
+
+class TestWorkOrderMaterialOwnedGuard(IntegrationTestCase):
+	"""RFN-MWO-26-00008: a Work Order batch row must be the scanned MWOs' own stock.
+
+	The material table groups rows across MWOs and resolved its source warehouse from
+	GROSS batch stock, so the 5.014 ct row at Central WO was really four MWOs' demand while
+	-03's 1.071 ct still sat in Hammer WIP WH 28 (its EOD transfer was held).
+	"""
+
+	ITEM = "D-NT-RO-6B-+7-7.5"
+	BATCH = "KG2F093-DNTROX6G00G05-216XA"
+	CENTRAL = "Central WO - KGJPL"
+	HAMMER = "Hammer WIP WH 28 - KGJPL"
+	MWO = "MWO-KGJPL-MU02087-002-4-91.75-Y-0{0}"
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _entry(self, rows, refining_type="Work Order Refining"):
+		re = frappe.new_doc("Refining Entry")
+		re.refining_type = refining_type
+		re.warehouse = self.CENTRAL
+		for n in (3, 4, 5, 6):
+			re.append("mwo_details", {"manufacturing_work_order": self.MWO.format(n)})
+		for row in rows:
+			re.append(
+				"material_items",
+				{
+					"item_code": self.ITEM,
+					"batch_no": self.BATCH,
+					"source_type": "MWO",
+					**row,
+				},
+			)
+		return re
+
+	def _check(self, re, owned, physical, unsynced=None):
+		module = type(re).__module__
+		with patch.object(
+			type(re), "_owned_batch_reservations", return_value=owned
+		), patch(
+			f"{module}._unsynced_mop_log_counts", return_value=unsynced or {}
+		), patch(
+			"erpnext.stock.doctype.batch.batch.get_batch_qty",
+			side_effect=lambda batch_no, warehouse, item_code, **kw: physical.get(
+				warehouse, 0.0
+			),
+		):
+			re._validate_work_order_material_owned()
+
+	def _incident_owned(self, minus_03_at=None):
+		owned = {
+			self.CENTRAL: {
+				self.MWO.format(4): 1.298,
+				self.MWO.format(5): 1.311,
+				self.MWO.format(6): 1.334,
+			}
+		}
+		owned.setdefault(minus_03_at or self.CENTRAL, {})[self.MWO.format(3)] = 1.071
+		return {(self.ITEM, self.BATCH): owned}
+
+	def test_incident_row_is_refused_naming_the_pending_mwo(self):
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}])
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._check(
+				re, self._incident_owned(minus_03_at=self.HAMMER), {self.CENTRAL: 3.943}
+			)
+		msg = str(ctx.exception)
+		for part in ("5.014", "3.943", self.MWO.format(3), self.HAMMER, "EOD"):
+			self.assertIn(part, msg)
+
+	def test_pending_share_points_at_eod(self):
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}])
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._check(
+				re,
+				self._incident_owned(minus_03_at=self.HAMMER),
+				{self.CENTRAL: 3.943},
+				unsynced={self.MWO.format(3): 4},
+			)
+		self.assertIn("EOD pending: 4 unsynced MOP Logs", str(ctx.exception))
+
+	def test_share_skipped_by_an_earlier_eod_is_not_sent_to_eod(self):
+		# Logs all synced: a selective EOD finds nothing to move, so the message must say
+		# the transfer needs a repair instead of "run EOD".
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}])
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._check(
+				re, self._incident_owned(minus_03_at=self.HAMMER), {self.CENTRAL: 3.943}
+			)
+		msg = str(ctx.exception)
+		self.assertIn("MOP Logs all synced: an earlier EOD skipped this transfer", msg)
+		self.assertNotIn("EOD pending:", msg)
+
+	def test_sub_precision_residue_is_not_a_shortfall(self):
+		re = self._entry([{"qty": 5.0144, "warehouse": self.CENTRAL}])
+		self._check(re, self._incident_owned(), {self.CENTRAL: 5.014})
+
+	def test_after_eod_the_same_row_passes(self):
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}])
+		self._check(re, self._incident_owned(), {self.CENTRAL: 5.014})
+
+	def test_stale_warehouse_after_eod_asks_for_a_refetch(self):
+		re = self._entry([{"qty": 1.071, "warehouse": self.HAMMER}])
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._check(re, self._incident_owned(), {self.CENTRAL: 5.014})
+		self.assertIn("re-fetch", str(ctx.exception))
+
+	def test_rows_sharing_a_batch_are_checked_as_one_total(self):
+		re = self._entry(
+			[
+				{"qty": 3.0, "warehouse": self.CENTRAL},
+				{"qty": 2.014, "warehouse": self.CENTRAL},
+			]
+		)
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._check(
+				re, self._incident_owned(minus_03_at=self.HAMMER), {self.CENTRAL: 9.0}
+			)
+		self.assertIn("Row 1, 2", str(ctx.exception))
+
+	def test_physical_stock_caps_the_reservation(self):
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}])
+		with self.assertRaises(frappe.ValidationError):
+			self._check(re, self._incident_owned(), {self.CENTRAL: 4.382 - 0.439})
+
+	def test_batch_no_scanned_mwo_reserves_is_left_to_existing_checks(self):
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}])
+		self._check(re, {}, {})
+
+	def test_other_refining_types_are_untouched(self):
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}], "Scrap Refining")
+		with patch.object(type(re), "_owned_batch_reservations") as owned:
+			re._validate_work_order_material_owned()
+		owned.assert_not_called()
+
+	def test_refused_before_any_reservation_is_released(self):
+		re = self._entry([{"qty": 5.014, "warehouse": self.CENTRAL}])
+		with patch.object(
+			type(re),
+			"_owned_batch_reservations",
+			return_value=self._incident_owned(self.HAMMER),
+		), patch(
+			"erpnext.stock.doctype.batch.batch.get_batch_qty", return_value=3.943
+		), patch(
+			f"{type(re).__module__}._unsynced_mop_log_counts", return_value={}
+		), patch.object(
+			type(re), "_cancel_source_mwo_sres", autospec=True
+		) as cancel, patch("frappe.new_doc", wraps=frappe.new_doc) as new_doc:
+			self.assertRaises(frappe.ValidationError, re.create_material_transfer_se)
+		cancel.assert_not_called()
+		self.assertNotIn("Stock Entry", [c.args[0] for c in new_doc.call_args_list])
+
+	def test_owned_reservations_cap_by_child_and_header(self):
+		re = self._entry([])
+		sres = [
+			(
+				self.MWO.format(3),
+				frappe._dict(
+					name="S1",
+					item_code=self.ITEM,
+					warehouse=self.HAMMER,
+					has_batch_no=1,
+					reservation_based_on="Serial and Batch",
+				),
+			),
+			(
+				self.MWO.format(4),
+				frappe._dict(
+					name="S2",
+					item_code=self.ITEM,
+					warehouse=self.CENTRAL,
+					has_batch_no=1,
+					reservation_based_on="Serial and Batch",
+				),
+			),
+			(
+				self.MWO.format(5),
+				frappe._dict(
+					name="S3",
+					item_code=self.ITEM,
+					warehouse=self.CENTRAL,
+					has_batch_no=1,
+					reservation_based_on="Qty",
+				),
+			),
+		]
+
+		def fake_get_all(doctype, **kwargs):
+			if doctype == "Stock Reservation Entry":
+				return [
+					frappe._dict(name="S1", reserved_qty=1.071, delivered_qty=0),
+					frappe._dict(name="S2", reserved_qty=1.298, delivered_qty=0.298),
+				]
+			return [
+				frappe._dict(
+					parent="S1", batch_no=self.BATCH, qty=1.071, delivered_qty=0
+				),
+				frappe._dict(
+					parent="S2", batch_no=self.BATCH, qty=1.298, delivered_qty=0
+				),
+			]
+
+		module = type(re).__module__
+		with patch.object(type(re), "_source_mwo_sre_rows", return_value=sres), patch(
+			f"{module}.frappe.get_all", side_effect=fake_get_all
+		):
+			owned = re._owned_batch_reservations({(self.ITEM, self.BATCH)})
+		self.assertEqual(
+			owned,
+			{
+				(self.ITEM, self.BATCH): {
+					self.HAMMER: {self.MWO.format(3): 1.071},
+					self.CENTRAL: {self.MWO.format(4): 1.0},
+				}
+			},
+		)

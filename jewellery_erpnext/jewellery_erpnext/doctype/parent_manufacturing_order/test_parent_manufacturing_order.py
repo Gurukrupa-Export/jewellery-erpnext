@@ -2,6 +2,7 @@
 # See license.txt
 
 import re
+import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,9 @@ from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_plan.test_manufac
 	create_sales_order,
 	manufacturing_plan_creation,
 	open_manufacture_orders,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order import (
+	parent_manufacturing_order as _pmo_module,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
 	custom_override_grades,
@@ -55,6 +59,21 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	validate_material_request_items,
 	validate_mfg_date,
 )
+
+
+def setUpModule():
+	"""The code under test reads a few header fields through ``get_doc_values()`` instead
+	of a full ``frappe.get_doc()``. These tests stub ``frappe.get_doc`` per case, so route
+	the helper through that stub: every case keeps exactly the document it set up."""
+
+	def _via_get_doc(doctype, name, fields):
+		doc = _pmo_module.frappe.get_doc(doctype, name)
+		return frappe._dict({field: getattr(doc, field, None) for field in fields})
+
+	patcher = patch.object(_pmo_module, "get_doc_values", side_effect=_via_get_doc)
+	patcher.start()
+	unittest.addModuleCleanup(patcher.stop)
+
 
 PMO_MODULE = "jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order"
 PMO_UTILS = "jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.utils"
@@ -2601,6 +2620,111 @@ class TestCancelAllLinked(UnitTestCase):
 			["TB-CANCELLED", "TB-SHARED-ACTIVE"],
 		)
 
+	def _clear_other_quotation_boms(self, rows, holders):
+		from jewellery_erpnext.jewellery_erpnext.doc_events import quotation
+
+		doc = SimpleNamespace(name="QTN-COPY", items=rows)
+		with (
+			patch.object(quotation.frappe, "get_all", return_value=holders) as get_all,
+			patch.object(quotation.frappe, "msgprint") as msgprint,
+		):
+			quotation.clear_tracking_boms_of_other_quotations(doc)
+		return get_all, msgprint
+
+	def test_duplicated_quotation_drops_tracking_boms_of_the_original(self):
+		# QTN-00465 was a Duplicate of QTN-00454 and carried its Tracking BOMs; its Sales Order
+		# then took them over and left the original order's PMOs on a cancelled Sales Order.
+		rows = [
+			frappe._dict(
+				idx=1, custom_tracking_bom="TB-ORIG", creation="2026-11-26 11:51:36"
+			),
+			frappe._dict(
+				idx=2, custom_tracking_bom="TB-OWN", creation="2026-11-26 11:51:36"
+			),
+			frappe._dict(idx=3, custom_tracking_bom="TB-ORIG-2", creation=None),
+		]
+		holders = [
+			frappe._dict(
+				parent="QTN-ORIG",
+				custom_tracking_bom="TB-ORIG",
+				creation="2026-11-23 11:40:21",
+			),
+			frappe._dict(
+				parent="QTN-ORIG",
+				custom_tracking_bom="TB-ORIG-2",
+				creation="2026-11-23 11:40:21",
+			),
+		]
+		get_all, msgprint = self._clear_other_quotation_boms(rows, holders)
+
+		self.assertEqual([r.custom_tracking_bom for r in rows], [None, "TB-OWN", None])
+		filters = get_all.call_args.kwargs["filters"]
+		self.assertEqual(filters["parent"], ["!=", "QTN-COPY"])
+		self.assertEqual(filters["docstatus"], ["!=", 2])
+		self.assertIn("QTN-ORIG", msgprint.call_args.args[0])
+
+	def test_oldest_quotation_keeps_its_tracking_bom(self):
+		# The original saved again must not lose its Tracking BOM to the newer copy.
+		rows = [
+			frappe._dict(
+				idx=1, custom_tracking_bom="TB-ORIG", creation="2026-11-23 11:40:21"
+			)
+		]
+		holders = [
+			frappe._dict(
+				parent="QTN-COPY-2",
+				custom_tracking_bom="TB-ORIG",
+				creation="2026-11-26 11:51:36",
+			)
+		]
+		_get_all, msgprint = self._clear_other_quotation_boms(rows, holders)
+
+		self.assertEqual(rows[0].custom_tracking_bom, "TB-ORIG")
+		msgprint.assert_not_called()
+
+	def test_sales_order_refuses_tracking_bom_of_a_submitted_order(self):
+		from jewellery_erpnext.jewellery_erpnext.doc_events import sales_order
+
+		rows = [
+			frappe._dict(idx=1, custom_tracking_bom="TB-SHARED"),
+			frappe._dict(idx=2, custom_tracking_bom="TB-SHARED"),
+			frappe._dict(idx=3, custom_tracking_bom="TB-OWN"),
+		]
+		doc = SimpleNamespace(name="SO-COPY", items=rows)
+		with patch.object(
+			sales_order.frappe,
+			"get_all",
+			return_value=[
+				frappe._dict(parent="SO-ORIG", custom_tracking_bom="TB-SHARED")
+			],
+		) as get_all:
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				sales_order.validate_tracking_bom_not_shared(doc)
+
+		message = str(ctx.exception)
+		self.assertIn("Row #1", message)
+		self.assertIn("Row #2", message)
+		self.assertNotIn("Row #3", message)
+		self.assertIn("SO-ORIG", message)
+		filters = get_all.call_args.kwargs["filters"]
+		# A draft made from the same Quotation and left behind must not block its replacement.
+		self.assertEqual(filters["docstatus"], 1)
+		self.assertEqual(filters["parent"], ["!=", "SO-COPY"])
+
+	def test_sales_order_with_its_own_tracking_boms_passes(self):
+		from jewellery_erpnext.jewellery_erpnext.doc_events import sales_order
+
+		doc = SimpleNamespace(
+			name="SO-1",
+			items=[
+				frappe._dict(idx=1, custom_tracking_bom="TB-1"),
+				frappe._dict(idx=2, custom_tracking_bom="TB-1"),
+				frappe._dict(idx=3, custom_tracking_bom=None),
+			],
+		)
+		with patch.object(sales_order.frappe, "get_all", return_value=[]):
+			sales_order.validate_tracking_bom_not_shared(doc)
+
 	def test_ir_rows_on_reverted_operations_are_refused(self):
 		from jewellery_erpnext import utils
 
@@ -4968,11 +5092,16 @@ class TestPMOMaterialRequestRole(UnitTestCase):
 			patch(
 				f"{PMO_MODULE}.tracking_bom_is_draft", return_value=tracking_bom_draft
 			),
+			# onload also offers Create Refinery Work Order, which reads the Manufacturer.
+			patch(
+				"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo.can_create_refinery_work_order",
+				return_value=False,
+			),
 		):
 			ParentManufacturingOrder.onload(pmo)
-		key, value = pmo.set_onload.call_args.args
-		self.assertEqual(key, "can_create_material_request")
-		return value
+		values = dict(call.args for call in pmo.set_onload.call_args_list)
+		self.assertIn("can_create_material_request", values)
+		return values["can_create_material_request"]
 
 	def test_form_shows_the_button_on_a_submitted_pmo_to_an_allowed_user(self):
 		self.assertTrue(self._onload(docstatus=1, allowed=True))
@@ -5617,4 +5746,108 @@ class TestPMOMaterialRequestEdgeCases(UnitTestCase):
 		self.assertIn("pmo_material_request_roles", doctype["field_order"])
 		self.assertEqual(
 			fields["pmo_material_request_section"]["fieldtype"], "Section Break"
+		)
+
+
+class TestPmoItemFields(UnitTestCase):
+	"""StyleBio and Product Size come from the PMO's design Item (item_code)."""
+
+	def test_product_size_is_the_items_product_size_attribute(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order import (
+			get_item_product_size,
+		)
+
+		with patch(f"{PMO_MODULE}.frappe.db.get_value", return_value="13") as get_value:
+			self.assertEqual(get_item_product_size("RI06716-006"), "13")
+		get_value.assert_called_once_with(
+			"Item Variant Attribute",
+			{
+				"parent": "RI06716-006",
+				"parenttype": "Item",
+				"attribute": "Product Size",
+			},
+			"attribute_value",
+		)
+		with patch(f"{PMO_MODULE}.frappe.db.get_value") as get_value:
+			self.assertIsNone(get_item_product_size(None))
+		get_value.assert_not_called()
+
+	def _validate(self, item_code):
+		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order import (
+			ParentManufacturingOrder,
+		)
+
+		doc = frappe._dict(
+			item_code=item_code,
+			flags=frappe._dict(),
+			_validate_diamond_grade_policy=lambda: None,
+			metal_details=lambda: None,
+			is_new=lambda: True,
+		)
+		real_get_value = frappe.db.get_value
+
+		def _get_value(*args, **kwargs):
+			if args[:3] == ("Item", "RI06716-006", "stylebio"):
+				return "YGFRI12052"
+			return real_get_value(*args, **kwargs)
+
+		with (
+			patch(f"{PMO_MODULE}.get_current_mould_id", return_value=None),
+			patch(f"{PMO_MODULE}.frappe.db.get_value", side_effect=_get_value),
+			patch(f"{PMO_MODULE}.get_item_product_size", return_value="13") as size,
+		):
+			ParentManufacturingOrder.validate(doc)
+		return doc, size
+
+	def test_validate_sets_both_from_the_item(self):
+		doc, size = self._validate("RI06716-006")
+		self.assertEqual(doc.stylebio, "YGFRI12052")
+		self.assertEqual(doc.product_size, "13")
+		size.assert_called_once_with("RI06716-006")
+
+	def test_no_item_leaves_stylebio_blank(self):
+		doc, _size = self._validate(None)
+		self.assertIsNone(doc.stylebio)
+
+	def test_the_backfill_patch_fills_only_blanks(self):
+		from jewellery_erpnext.patches import (
+			set_pmo_stylebio_product_size as patch_module,
+		)
+
+		with (
+			patch("frappe.db.has_column", return_value=True),
+			patch("frappe.db.sql") as sql,
+		):
+			patch_module.execute()
+		stylebio_sql, size_sql = (
+			" ".join(c.args[0].split()) for c in sql.call_args_list
+		)
+		self.assertIn("SET pmo.stylebio = item.stylebio", stylebio_sql)
+		self.assertIn("IFNULL(pmo.stylebio, '') = ''", stylebio_sql)
+		self.assertIn("attr.attribute = 'Product Size'", size_sql)
+		self.assertIn("IFNULL(pmo.product_size, '') = ''", size_sql)
+		with (
+			patch("frappe.db.has_column", return_value=False),
+			patch("frappe.db.sql") as sql,
+		):
+			patch_module.execute()
+		sql.assert_not_called()
+
+	def test_the_fields_are_on_the_pmo(self):
+		import json
+		import os
+
+		path = os.path.join(
+			os.path.dirname(__file__), "parent_manufacturing_order.json"
+		)
+		with open(path) as f:
+			doctype = json.load(f)
+		fields = {d["fieldname"]: d for d in doctype["fields"]}
+		self.assertEqual(fields["stylebio"]["fetch_from"], "item_code.stylebio")
+		self.assertTrue(fields["stylebio"]["read_only"])
+		self.assertTrue(fields["product_size"]["read_only"])
+		order = doctype["field_order"]
+		self.assertEqual(
+			order[order.index("mould_id") : order.index("mould_id") + 3],
+			["mould_id", "stylebio", "product_size"],
 		)

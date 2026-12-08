@@ -151,6 +151,37 @@ def _db_get_value(doctype, name, fieldname=None, as_dict=False):
 	return None
 
 
+# validate_customer_gold_batches reads every row's Batch in one frappe.get_all. Answer those
+# from the same fixtures as _db_get_value and pass every other call through UNCHANGED:
+# Frappe loads translations through frappe.get_all, and a bulk Batch read left to the real
+# get_all resolves its meta through the patched frappe.db.get_value on a cold cache.
+_real_get_all = frappe.get_all
+
+
+def _get_all(*args, **kwargs):
+	doctype = args[0] if args else kwargs.get("doctype")
+	if doctype != "Batch":
+		return _real_get_all(*args, **kwargs)
+	rows = []
+	for name in kwargs["filters"]["name"][1]:
+		batch = _db_get_value("Batch", name)
+		if batch:
+			rows.append(
+				frappe._dict(
+					{f: name if f == "name" else batch.get(f) for f in kwargs["fields"]}
+				)
+			)
+	return rows
+
+
+def _batch_get_value_calls():
+	return [c for c in frappe.db.get_value.call_args_list if c.args[:1] == ("Batch",)]
+
+
+def _batch_get_all_calls():
+	return [c for c in frappe.get_all.call_args_list if c.args[:1] == ("Batch",)]
+
+
 # -- Item masters: the flag, and the booking gates ---------------------------------------------
 #: A gold purity that is NOT the rate reference. Flagged on kg-gk, and the one row the retired
 #: Settings list held there.
@@ -244,6 +275,7 @@ def with_item_masters(cls):
 
 
 @with_item_masters
+@patch(f"{MOD}.frappe.get_all", side_effect=_get_all)
 @patch(f"{MOD}.resolve_customer_gold_rate_for_date", return_value=RATE)
 @patch(f"{MOD}.frappe.db.get_value", side_effect=_db_get_value)
 @patch(f"{MOD}.get_customer_gold_settings", return_value=SETTINGS)
@@ -415,6 +447,22 @@ class TestCustomerGoldReceiptRules(IntegrationTestCase):
 		doc = _entry(items=[_item_row(batch_no=BATCH)])
 		validate_customer_gold_batches(doc)
 
+	def test_batches_are_read_in_one_query(self, *_mocks):
+		"""Every row's batch comes from ONE bulk read, never a per-row lookup."""
+		doc = _entry(items=[_item_row(idx=i) for i in range(1, 6)])
+		validate_customer_gold_batches(doc)
+		self.assertEqual(len(_batch_get_all_calls()), 1)
+		self.assertEqual(_batch_get_value_calls(), [])
+
+	def test_batch_missing_from_bulk_read_falls_back_and_blocks(self, *_mocks):
+		"""A batch the bulk read does not return is looked up singly, as before."""
+		doc = _entry(items=[_item_row(), _item_row(idx=2, batch_no="NO-SUCH-BATCH")])
+		with self.assertRaisesRegex(frappe.ValidationError, "NO-SUCH-BATCH"):
+			validate_customer_gold_batches(doc)
+		self.assertEqual(
+			[c.args[1] for c in _batch_get_value_calls()], ["NO-SUCH-BATCH"]
+		)
+
 	def test_other_stock_entry_type_is_untouched(self, *_mocks):
 		"""A different Stock Entry Type must not be validated, even with the flag on."""
 		doc = _entry(stock_entry_type="Material Transfer (WORK ORDER)", _customer=None)
@@ -422,6 +470,7 @@ class TestCustomerGoldReceiptRules(IntegrationTestCase):
 		validate_customer_gold_batches(doc)
 
 
+@patch(f"{MOD}.frappe.get_all", side_effect=_get_all)
 @patch(f"{MOD}.resolve_customer_gold_rate_for_date", return_value=RATE)
 @patch(f"{MOD}.frappe.db.get_value", side_effect=_db_get_value)
 @patch(f"{MOD}.get_customer_gold_settings", return_value=SETTINGS)
@@ -479,6 +528,7 @@ NEW_RATE = frappe._dict(
 )
 
 
+@patch(f"{MOD}.frappe.get_all", side_effect=_get_all)
 @patch(f"{MOD}.resolve_customer_gold_rate_for_date", return_value=RATE)
 @patch(f"{MOD}.frappe.db.get_value", side_effect=_db_get_value)
 @patch(f"{MOD}.get_customer_gold_settings", return_value=SETTINGS)

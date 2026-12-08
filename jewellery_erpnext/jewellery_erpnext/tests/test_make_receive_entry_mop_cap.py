@@ -23,6 +23,7 @@ overwrites the earlier one. These tests instead install a single
 dispatcher on `frappe.db.get_all` that switches on doctype.
 """
 
+import unittest
 from unittest.mock import MagicMock, patch
 
 import frappe
@@ -30,6 +31,9 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import random_string
 
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import MWOMOPLinkError
+from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
+	manufacturing_operation as _mo_module,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	_build_replacement_sre,
 	_existing_receive_se,
@@ -45,6 +49,20 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	get_mop_transfer_pcs_rows,
 	get_mwo_balance_rows,
 )
+
+
+def setUpModule():
+	"""The code under test reads a few header fields through ``get_doc_values()`` instead
+	of a full ``frappe.get_doc()``. These tests stub ``frappe.get_doc`` per case, so route
+	the helper through that stub: every case keeps exactly the document it set up."""
+
+	def _via_get_doc(doctype, name, fields):
+		doc = _mo_module.frappe.get_doc(doctype, name)
+		return frappe._dict({field: getattr(doc, field, None) for field in fields})
+
+	patcher = patch.object(_mo_module, "get_doc_values", side_effect=_via_get_doc)
+	patcher.start()
+	unittest.addModuleCleanup(patcher.stop)
 
 
 def _make_mo(name="MOP-1", mwo="MWO-1", department="DEPT-1", status="WIP"):
@@ -3969,7 +3987,9 @@ class TestReceiveOneUnitQty(IntegrationTestCase):
 	def test_popup_lists_batch_based_f_item_with_0_001_remaining(self):
 		self._patch_batch_popup(
 			sre_rows=[_batch_sre("SRE-F", self.ITEM_F)],
-			mop_rows=[_balance_row(self.ITEM_F, self.BATCH, qty_batch=0.001, pcs_batch=0)],
+			mop_rows=[
+				_balance_row(self.ITEM_F, self.BATCH, qty_batch=0.001, pcs_batch=0)
+			],
 			sb_rows=[_sb_entry("SB1", "SRE-F", self.BATCH, 0.001)],
 		)
 		rows = get_make_receive_entry_rows("MOP-1")["rows"]
