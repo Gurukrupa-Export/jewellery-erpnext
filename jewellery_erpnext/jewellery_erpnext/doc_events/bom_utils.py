@@ -4,6 +4,9 @@ from frappe.query_builder.custom import ConstantColumn
 from frappe.query_builder.functions import Count
 from frappe.utils import flt
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	filters_key,
 	run_cached,
@@ -130,7 +133,9 @@ def warn_missing_fg_purchase_rate(self):
 		for row in self.get(fieldname) or []:
 			if not flt(row.get("fg_purchase_rate")):
 				missing.append(
-					_("{0} Row #{1}: no FG Purchase Rate - check {2} for customer {3}").format(
+					_(
+						"{0} Row #{1}: no FG Purchase Rate - check {2} for customer {3}"
+					).format(
 						label, row.idx, price_master, self.customer or _("(not set)")
 					)
 				)
@@ -179,13 +184,16 @@ def refetch_fg_purchase_rate(bom_names, quiet=False):
 		except Exception:
 			frappe.db.rollback(save_point=save_point)
 			frappe.log_error(
-				title=f"FG Purchase Rate fetch failed: {bom_name}", message=frappe.get_traceback()
+				title=f"FG Purchase Rate fetch failed: {bom_name}",
+				message=frappe.get_traceback(),
 			)
 			failed.append(bom_name)
 
 	if failed and not quiet:
 		frappe.msgprint(
-			_("Could not fetch FG Purchase Rate for BOM: {0}").format(", ".join(failed)),
+			_("Could not fetch FG Purchase Rate for BOM: {0}").format(
+				", ".join(failed)
+			),
 			title=_("FG Purchase Rate"),
 			indicator="orange",
 		)
@@ -255,30 +263,33 @@ def get_gold_rate(self):
 		)
 		# frappe.msgprint(f"{mc}")
 		if not mc:
-			frappe.throw(
-				f"""Create a valid Making Charge Price for Customer: {filters["customer"] }, Metal Type:{item.metal_touch}  """
+			if not is_demo_customer(self.customer):
+				frappe.throw(
+					f"""Create a valid Making Charge Price for Customer: {filters["customer"] }, Metal Type:{item.metal_touch}  """
+				)
+			# Demo customer: no Making Charge Price needed. TrackingBom.calculate_rates zeroes every
+			# value of a demo customer's BOM once pricing is done.
+			sub = []
+		else:
+			mc_name = mc[0]["name"]
+			sub = run_cached(
+				("gold_making_charge_subcategory", mc_name, self.item_subcategory),
+				lambda: frappe.db.get_all(
+					"Making Charge Price Item Subcategory",
+					filters={"parent": mc_name, "subcategory": self.item_subcategory},
+					fields=[
+						"rate_per_gm",
+						"rate_per_pc",
+						"supplier_fg_purchase_rate",
+						"wastage",
+						"subcontracting_rate",
+						"subcontracting_wastage",
+						"rate_per_gm_threshold",
+						"to_diamond",
+						"from_diamond",
+					],
+				),
 			)
-		# frappe.throw("hii")
-		mc_name = mc[0]["name"]
-		# frappe.throw(f"{mc_name},")
-		sub = run_cached(
-			("gold_making_charge_subcategory", mc_name, self.item_subcategory),
-			lambda: frappe.db.get_all(
-				"Making Charge Price Item Subcategory",
-				filters={"parent": mc_name, "subcategory": self.item_subcategory},
-				fields=[
-					"rate_per_gm",
-					"rate_per_pc",
-					"supplier_fg_purchase_rate",
-					"wastage",
-					"subcontracting_rate",
-					"subcontracting_wastage",
-					"rate_per_gm_threshold",
-					"to_diamond",
-					"from_diamond",
-				],
-			),
-		)
 		# frappe.throw(f"hii{sub}")
 		if sub:
 			sub_info = sub[0]

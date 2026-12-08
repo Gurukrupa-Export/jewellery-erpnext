@@ -1,6 +1,10 @@
 import frappe
 from frappe.utils import flt
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	zero_sales_document,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice import (
 	get_allowed_item_types,
 	set_gst_details,
@@ -48,6 +52,9 @@ def validate(self, method):
 	# left stale amounts behind. Rebuild both from whatever items are
 	# currently on this Delivery Note instead.
 	update_dn_einvoice_items(self, bom_cache)
+	if is_demo_customer(self.customer):
+		# Demo customer: delivered at 0, and the piece's 0 stock value is expected.
+		zero_sales_document(self, "custom_invoice_item")
 	self.total = flt(sum(flt(row.amount) for row in self.items))
 	set_gst_details(self)
 	self.calculate_taxes_and_totals()
