@@ -122,3 +122,4 @@ jewellery_erpnext.patches.set_cad_cam_receive_details_type #2026-11-10 flag RPT 
 jewellery_erpnext.patches.set_do_not_explode_on_old_bom_items #2026-11-23 tick Do Not Explode on existing Template BOM rows
 jewellery_erpnext.patches.add_purchase_order_item_serial_id_bom_field #2026-11-20 Serial Id BOM on Purchase Order Item (repair BOM carry-forward)
 jewellery_erpnext.patches.fix_title_column_layout #2026-12-02 keep Title in the first header column on Sales Order and Sales Invoice (also when the Sales Order break is missing from field_order)
+jewellery_erpnext.patches.add_customer_demo_customer_field #2026-12-08 Customer: Demo Customer – Zero Value flag (every value 0, price masters optional)
