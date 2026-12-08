@@ -6,6 +6,10 @@ from frappe import _
 from frappe.query_builder.custom import ConstantColumn
 from frappe.utils import flt, get_last_day, getdate
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	zero_sales_document,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	_calculate_diamond_amount,
 )
@@ -118,9 +122,12 @@ def before_validate(self, method):
 		prec = frappe.db.get_value(
 			"Customer", self.customer, "custom_precision_variable"
 		)
+		# A demo customer's BOM carries no value: nothing to re-price (and no Metal Criteria
+		# to price from); zero_sales_document zeroes the rows in validate.
 		if not (
 			self.company == "KG GK Jewellers Private Limited"
 			or customer_group == "Internal"
+			or is_demo_customer(self.customer)
 		):
 			for row_s in self.items:
 				if row_s.bom:
@@ -242,6 +249,10 @@ def validate(self, method):
 		self.custom_gross_weight = totals["custom_gross_weight"]
 		payment_terms_data = update_si_data(self)
 		update_payment_terms(self, payment_terms_data)
+		if is_demo_customer(self.customer):
+			# Demo customer: the return comes back at 0, as the piece went out.
+			zero_sales_document(self, "invoice_item")
+			self.calculate_taxes_and_totals()
 		return
 	prec = frappe.db.get_value("Customer", self.customer, "custom_precision_variable")
 
@@ -299,6 +310,7 @@ def validate(self, method):
 	if not (
 		self.company == "KG GK Jewellers Private Limited"
 		or customer_group == "Internal"
+		or is_demo_customer(self.customer)
 	):
 		self.total = 0
 		for row in self.items:
@@ -339,6 +351,9 @@ def validate(self, method):
 				) = row.net_rate = row.base_amount = row.base_rate = total_bom_amount
 			self.total += row.amount
 
+	if is_demo_customer(self.customer):
+		# Demo customer: billed at 0, and the piece's 0 stock value is expected.
+		zero_sales_document(self, "invoice_item")
 	set_gst_details(self)
 	self.calculate_taxes_and_totals()
 
@@ -372,6 +387,10 @@ def get_allowed_item_types(customer, sales_type):
 
 def on_submit(self, method):
 	if self.company == "Sadguru Diamond":
+		return
+	if is_demo_customer(self.customer):
+		# Demo customer: no making (Hybrid "Subcontracting Charges") or certification value
+		# to bill on a separate invoice.
 		return
 	if self.is_return and self.sales_type == "Hybrid":
 		total_making_charge = 0
@@ -1732,6 +1751,7 @@ def update_bom_details(
 	if not (
 		self.company == "KG GK Jewellers Private Limited"
 		or customer_group == "Internal"
+		or is_demo_customer(self.customer)
 	):
 		bom_doc.validate()
 		bom_doc.save()
