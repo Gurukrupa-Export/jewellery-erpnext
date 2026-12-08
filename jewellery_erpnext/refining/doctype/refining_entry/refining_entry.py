@@ -3011,6 +3011,12 @@ class RefiningEntry(Document):
 						wanted_keys.add((row.get("item_code"), row.get("batch_no")))
 
 			sre_wh_map = self._mwo_sre_warehouse_map(keys=wanted_keys)
+			# Each MWO's own live batch reservations, per warehouse: the same figures the
+			# submit-time ownership check reads, so the warehouse picked here is one that
+			# check accepts.
+			owned_reservations = RefiningEntry._owned_batch_reservations(
+				self, wanted_keys
+			)
 
 			# Thousands of balance rows share a few items: read each stock_uom once.
 			stock_uoms = {}
@@ -3045,6 +3051,7 @@ class RefiningEntry(Document):
 								sre_wh_map,
 								row.get("to_warehouse"),
 								mop_warehouse,
+								owned_reservations,
 							),
 							"qty": qty,
 							"uom": uom,
@@ -4751,8 +4758,16 @@ class RefiningEntry(Document):
 		sre_wh_map,
 		to_warehouse,
 		mop_warehouse,
+		owned_reservations=None,
 	):
 		"""Warehouse a Work Order material row is physically transferred FROM.
+
+		First choice is the warehouse where THIS work order's own live reservation of the
+		batch covers the qty (and the batch physically holds it). Physical batch qty alone
+		is pooled across work orders: RFN-MWO-26-00015 sourced an MWO's 4.926 from Central
+		WO because Central WO held 27.111 of the batch, all reserved to other MWOs, while
+		the MWO's own reservation sat at Waxing WO (EOD pending) -- and the submit check
+		then rejected the row. ``owned_reservations`` is ``_owned_batch_reservations``.
 
 		A reservation records where stock was *logically* placed; only the Serial and
 		Batch Bundle knows where it actually IS, and a stale reservation leaves the SRE
@@ -4770,6 +4785,30 @@ class RefiningEntry(Document):
 		for warehouse in sre_wh_map.get((mwo, item_code, None)) or []:
 			if warehouse not in candidates:
 				candidates.append(warehouse)
+
+		if batch_no and owned_reservations:
+			from erpnext.stock.doctype.batch.batch import get_batch_qty
+
+			held = owned_reservations.get((item_code, batch_no)) or {}
+			own = {wh: flt(by_mwo.get(mwo), 3) for wh, by_mwo in held.items()}
+			ordered = [wh for wh in candidates if wh in own] + sorted(
+				wh for wh in own if wh not in candidates
+			)
+			for warehouse in ordered:
+				if flt(qty - own[warehouse], 3) > 0:
+					continue
+				physical = flt(
+					get_batch_qty(
+						batch_no=batch_no,
+						warehouse=warehouse,
+						item_code=item_code,
+						ignore_reserved_stock=True,
+					)
+					or 0,
+					3,
+				)
+				if flt(qty - physical, 3) <= 0:
+					return warehouse
 
 		fallback = to_warehouse or mop_warehouse or self.warehouse
 		return (
