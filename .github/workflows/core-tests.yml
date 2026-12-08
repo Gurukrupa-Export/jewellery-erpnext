@@ -102,6 +102,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_backfill_non_stock_entry_dimensions
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_remove_serial_no_v15_order_dimension_fields
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_delivery_note_einvoice
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_demo_customer
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_item_wise_tax_rounding
           # Added 2026-12-03, not verified locally (needs CI test data / _Test Holiday List).
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.customization.sales_order.doc_events.test_branch_utils
