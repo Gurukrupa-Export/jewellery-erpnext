@@ -133,7 +133,6 @@ jewellery_erpnext.patches.create_pmo_close_open_workflow #2026-10-21 PMO Submit/
 jewellery_erpnext.patches.add_mr_hold_closed_workflow_states
 jewellery_erpnext.patches.create_pmo_close_open_workflow #2026-10-19 PMO Close/Open workflow, System Manager only
 jewellery_erpnext.patches.move_manufacturing_plan_layout_to_core
-jewellery_erpnext.patches.clear_kggk_source_on_non_template_bom #2026-10-28 clear inherited KGGK source fields on non-Template BOMs
 jewellery_erpnext.patches.move_sales_invoice_invoice_item_to_e_invoice_child #2026-11-04 invoice_item rows -> Sales Invoice E Invoice Item
 jewellery_erpnext.patches.remove_stale_sales_invoice_invoice_item_rows #2026-11-05 re-move invoice_item rows written after fixture reverted the field
 jewellery_erpnext.patches.add_item_save_indexes #2026-11-06 Item naming sequence and variant attribute lookups
@@ -143,3 +142,19 @@ jewellery_erpnext.patches.add_process_control_fields
 jewellery_erpnext.patches.grant_process_transfer_user_work_order_read
 jewellery_erpnext.patches.add_process_control_stock_entry_field
 jewellery_erpnext.patches.add_purchase_order_item_serial_id_bom_field #2026-11-20 Serial Id BOM on Purchase Order Item (repair BOM carry-forward)
+jewellery_erpnext.patches.add_slow_path_indexes #2026-11-23 cancel back-link, SABB/SBE voucher, SE Detail MOP, MR Item batch, order_form_id, BOM route, Settle batch/lineage and linked-docs lookups
+jewellery_erpnext.patches.set_do_not_explode_on_old_bom_items #2026-11-23 tick Do Not Explode on existing Template BOM rows
+jewellery_erpnext.patches.add_mr_transfer_in_progress_state #2026-11-25 hold Transfer Material in Material Transfer In Progress until the transfer Stock Entry is submitted
+jewellery_erpnext.patches.add_refinery_flow_fields
+jewellery_erpnext.patches.add_supplier_metal_weight_limit #2026-11-12 Supplier Metal Weight Limit (Pure Weight) field
+jewellery_erpnext.patches.add_batch_worker_cost_fields
+jewellery_erpnext.patches.disable_mp_get_item_table_server_script
+jewellery_erpnext.patches.set_without_so_pmo_type
+jewellery_erpnext.patches.restore_missing_perf_indexes
+jewellery_erpnext.patches.add_department_dg_loss_booking_flag #2026-11-19 Department diamond/gemstone loss booking flag
+jewellery_erpnext.patches.add_stock_reconciliation_summary_fields #2026-11-17 Stock Reconciliation item group summary, pure weight and +/- difference fields
+jewellery_erpnext.patches.add_gk_refining_receipt_fields
+jewellery_erpnext.patches.fix_title_column_layout #2026-11-30 keep Title in the first header column on Sales Order and Sales Invoice
+jewellery_erpnext.patches.lock_material_request_items_only #2026-12-01 MR: lock only Items after Draft, not the whole form
+jewellery_erpnext.patches.set_pmo_stylebio_product_size
+jewellery_erpnext.patches.move_warehouse_msl_tracking_below_transit #2026-12-02 Warehouse: MSL Tracking section no longer hides Default In-Transit Warehouse

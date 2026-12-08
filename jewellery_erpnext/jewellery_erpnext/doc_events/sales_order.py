@@ -56,6 +56,7 @@ def before_validate(self, method):
 	set_company_address_from_branch(self)
 	validate_sales_type(self)
 	validate_quotation_item(self)
+	validate_tracking_bom_not_shared(self)
 	set_repair_serial_bom(self)
 	if should_create_boms_in_background(self):
 		enqueue_bom_creation(self)
@@ -3011,6 +3012,59 @@ def _tracking_bom_exists(name, ctx):
 	return frappe.db.exists("Tracking Bom", name)
 
 
+def validate_tracking_bom_not_shared(self):
+	"""Refuse a row whose Tracking BOM a submitted Sales Order already uses.
+
+	Every save re-points the rows' Tracking BOMs at this Sales Order
+	(_link_tracking_boms_to_sales_order). When two orders share one, the later order takes it
+	over, and cancelling that order leaves the first order's PMOs linked to a cancelled Sales
+	Order: their submit fails with "Cannot link cancelled document". Rows of this same order
+	may share one. Only submitted orders count: a draft made from the same Quotation and left
+	behind must not block the order that replaces it.
+	"""
+	names = list(
+		{
+			row.custom_tracking_bom
+			for row in self.items
+			if row.get("custom_tracking_bom")
+		}
+	)
+	if not names:
+		return
+
+	used_by = {}
+	for other in frappe.get_all(
+		"Sales Order Item",
+		filters={
+			"parenttype": "Sales Order",
+			"parent": ["!=", self.name or ""],
+			"custom_tracking_bom": ["in", names],
+			"docstatus": 1,
+		},
+		fields=["parent", "custom_tracking_bom"],
+		order_by="creation asc",
+	):
+		used_by.setdefault(other.custom_tracking_bom, other.parent)
+
+	messages = [
+		_(
+			"Row #{0}: Tracking BOM {1} is already used by submitted Sales Order {2}"
+		).format(row.idx, row.custom_tracking_bom, used_by[row.custom_tracking_bom])
+		for row in self.items
+		if row.get("custom_tracking_bom") in used_by
+	]
+	if messages:
+		frappe.throw(
+			"<br>".join(messages)
+			+ "<br><br>"
+			+ _(
+				"Each Tracking BOM belongs to one order. Make this Sales Order from a Quotation "
+				"with its own Tracking BOMs."
+			),
+			title=_("Tracking BOM used by another Sales Order"),
+		)
+
+
 def _link_tracking_boms_to_sales_order(self, tracking_bom_names):
 	"""Point the rows' Tracking BOMs at this Sales Order in one UPDATE.
 
@@ -3505,10 +3559,11 @@ def submit_bom(self):
 
 
 def cancel_bom(self):
+	# The BOM is NOT deactivated: the old code loaded it and set is_active = 0 but never
+	# saved, so the load was wasted. Whether a cancel should deactivate the BOM is a
+	# business decision, not made here.
 	for row in self.items:
 		if row.bom:
-			bom = frappe.get_doc("BOM", row.bom)
-			bom.is_active = 0
 			row.bom = ""
 
 
@@ -5308,50 +5363,90 @@ def make_sales_order_batch(sales_orders, target_doc=None):
 			if stock_entry:
 				stock_entries.append(stock_entry)
 
-		for it in items:
-			available_serials = []
-			for stock_entry in stock_entries:
-				serial_no = frappe.db.sql(
-					f"""
-					SELECT sed.serial_no, sed.item_code
-					FROM `tabStock Entry Detail` sed
-					WHERE sed.parent = '{stock_entry}'
-					AND sed.item_code = '{it.item_code}'
-					ORDER BY sed.idx DESC
-					LIMIT 1
+		# The last Stock Entry Detail row (highest idx) per (stock entry, item), read in
+		# ONE parameterized query for the whole order instead of one f-string query per
+		# item per stock entry. Keyed case-insensitively, as the database compared the
+		# item_code; the exact-match check below is unchanged.
+		last_sed_rows = {}
+		item_codes = {it.item_code for it in items if it.item_code}
+		if stock_entries and item_codes:
+			for sed in frappe.db.sql(
+				"""
+				SELECT sed.parent, sed.serial_no, sed.item_code
+				FROM `tabStock Entry Detail` sed
+				WHERE sed.parent IN %(parents)s
+				AND sed.item_code IN %(item_codes)s
+				ORDER BY sed.idx DESC
 				""",
-					as_dict=1,
+				{"parents": tuple(set(stock_entries)), "item_codes": tuple(item_codes)},
+				as_dict=1,
+			):
+				last_sed_rows.setdefault(
+					(sed.parent, (sed.item_code or "").casefold()), sed
 				)
 
-				if serial_no and serial_no[0]["item_code"] == it.item_code:
-					available_serials.append(serial_no[0]["serial_no"])
+		item_serials = []
+		for it in items:
+			available_serials = []
+			if it.item_code:
+				for stock_entry in stock_entries:
+					serial_no = last_sed_rows.get(
+						(stock_entry, it.item_code.casefold())
+					)
+					if serial_no and serial_no["item_code"] == it.item_code:
+						available_serials.append(serial_no["serial_no"])
 
 			if not available_serials:
 				continue
 
-			serial_count = 0
+			serials_to_add = []
 			for s_no in available_serials:
-				if serial_count < it.qty:
-					target_doc.append(
-						"items",
-						{
-							"item_code": it.item_code,
-							"item_name": it.item_name,
-							"serial_no": s_no,
-							"bom": frappe.db.get_value(
-								"Serial No", s_no, "custom_bom_no"
-							),
-							"diamond_quality": so.custom_diamond_quality,
-							"description": it.description,
-							"qty": 1,
-							"rate": it.rate,
-							"warehouse": it.warehouse,
-							"against_sales_order": so_name,
-							"uom": it.uom,
-						},
-					)
-					serial_count += 1
+				if len(serials_to_add) < it.qty:
+					serials_to_add.append(s_no)
 				else:
 					break
+			item_serials.append((it, serials_to_add))
+
+		# Serial No -> BOM for every serial being added, in one query.
+		serial_names = {
+			s_no for _it, serials in item_serials for s_no in serials if s_no
+		}
+		serial_boms = (
+			dict(
+				frappe.get_all(
+					"Serial No",
+					filters={"name": ["in", list(serial_names)]},
+					fields=["name", "custom_bom_no"],
+					as_list=True,
+				)
+			)
+			if serial_names
+			else {}
+		)
+
+		for it, serials_to_add in item_serials:
+			for s_no in serials_to_add:
+				if s_no in serial_boms:
+					bom = serial_boms[s_no]
+				else:
+					# Not returned by the bulk query (missing, or matched only by the
+					# database's case-insensitive collation): look it up as before.
+					bom = frappe.db.get_value("Serial No", s_no, "custom_bom_no")
+				target_doc.append(
+					"items",
+					{
+						"item_code": it.item_code,
+						"item_name": it.item_name,
+						"serial_no": s_no,
+						"bom": bom,
+						"diamond_quality": so.custom_diamond_quality,
+						"description": it.description,
+						"qty": 1,
+						"rate": it.rate,
+						"warehouse": it.warehouse,
+						"against_sales_order": so_name,
+						"uom": it.uom,
+					},
+				)
 
 	return target_doc

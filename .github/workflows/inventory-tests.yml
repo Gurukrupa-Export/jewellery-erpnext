@@ -59,6 +59,7 @@ jobs:
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Subcontracting Settings"
 
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_mop_weight_recalc
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_mop_eod_repair_guards
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_snc_submit_guard
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_snc_serial_customer_stamp
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_repack
@@ -76,7 +77,26 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_weight_totals
           # PMO customer-goods ownership on Material Requests and Stock Entry rows. Pure-logic.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_company_material_ownership
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.subcontracting.test_subcontracting
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_customer_goods_material_requests
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_customer_ownership_guard
+          # Supplier pure metal weight limit (Stock Entry + Employee IR subcontract Issue). Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_supplier_metal_limit
+          # Stock Reconciliation: Item Group summary, +/- difference, pure weight, pending-transit
+          # submit block, multi-item Get Items. Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_reconciliation_enhancements
           # Settle on a customer-goods-return Material Request: batch scope. Pure-logic.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_cg_settle_batch_scope
+          # Stock Reconciliation multi-item Get Items and Main Slip employee warehouses. Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_reconciliation_get_items
+          # Added 2026-12-03: test modules that existed but were never listed here.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.department_ir.tests.test_pc_tagging_stock_sync
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_hybrid_finding_batches
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_finding_repack
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_type_restriction
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stamping_no
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_snc_split_batches
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_batch_bundle_transfer
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_warehouse_msl_tracking_layout
+          # Added 2026-12-03, not verified locally (needs CI test data / _Test Holiday List).
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.customization.stock.test_batch_valuation_ledger

@@ -761,12 +761,11 @@ class TestCancel(_WorkflowHarness):
 			(self.state(mwo).manufacturing_operation, self.state(mwo).current_process),
 			(mop, b),
 		)
-		# This branch's Department IR Issue cancel leaves the source operation WIP (kggk_uat puts
-		# it back to Not Started), so the job is not at rest and the transfer cannot be cancelled.
-		with self.assertRaisesRegex(ProcessTransitionConflictError, "is WIP"):
-			frappe.get_doc(PT, doc.name).cancel()
-		# With the operation back at rest, the undone Issue does not count as a later change.
-		frappe.db.set_value("Manufacturing Operation", mop, "status", "Not Started")
+		# A Department IR Issue cancel puts the source operation back to Not Started (as on
+		# kggk_uat), so the job is at rest and the undone Issue does not count as a later change.
+		self.assertEqual(
+			frappe.db.get_value("Manufacturing Operation", mop, "status"), "Not Started"
+		)
 		frappe.get_doc(PT, doc.name).cancel()
 		self.assertEqual(
 			(self.mop_process(mop), self.state(mwo).current_process), (a, a)

@@ -13,6 +13,7 @@ from frappe.model.naming import make_autoname
 from frappe.utils import cint, flt, get_datetime, get_link_to_form, now, strip_html
 from frappe.utils.background_jobs import is_job_enqueued
 
+from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import owner_of, same
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.utils import (
 	add_time_log,
 	create_se_entry,
@@ -27,6 +28,9 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 	pmo_request_state,
 	request_message,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.finding_mwo import (
+	validate_without_so_source_submitted,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.serial_number_creator import (
 	create_snc_from_mwo_submit,
 )
@@ -38,6 +42,10 @@ from jewellery_erpnext.utils import (
 
 
 class ManufacturingWorkOrder(Document):
+	def _validate_links(self):
+		if self.department == "Computer Aided Designing - GEPL":
+			return
+		super()._validate_links()
 	def autoname(self):
 		if not getattr(self, "metal_purity", None):
 			filters = {"parent": self.manufacturer, "metal_touch": self.metal_touch}
@@ -69,6 +77,41 @@ class ManufacturingWorkOrder(Document):
 				{"reference_doctype": self.doctype, "reference_docname": self.name},
 			)
 
+	def validate(self):
+		# The hooks.py validate (mwo_sync.sync_mould_id) runs after this; nothing else
+		# touches the current-operation pointer on save.
+		self._clear_foreign_operation_pointer()
+
+	def _clear_foreign_operation_pointer(self):
+		"""A draft keeps only a current operation it owns.
+
+		``manufacturing_operation`` names the work order's CURRENT operation, and a
+		work order gets its first operation only from its own submit
+		(create_manufacturing_operation). Before that the field can only hold an
+		inherited value: the parent's operation on a split child made before the field
+		was no_copy, or the cancelled original's operation on an Amend (Frappe's amend
+		copies no_copy fields). Whatever reads the pointer -- the Stock Entry form, the
+		current-operation guard, the EOD reservation heals, the audits -- would then take
+		another work order's operation for this one's. Submitted work orders are left
+		alone: the IR flows move their pointer.
+		"""
+		if cint(self.docstatus) != 0 or not self.manufacturing_operation:
+			return
+		owner = owner_of(self.manufacturing_operation)
+		if owner and same(owner, self.name):
+			return
+		self.manufacturing_operation = None
+
+	def on_discard(self):
+		"""Close a discarded draft the way on_cancel closes a cancelled work order.
+
+		Frappe v16's Discard sets docstatus 2 with db_set and never runs on_cancel, so a
+		discarded split child kept the "Not Started" it was mapped with, and the
+		parent's operation it pointed at. A discarded work order has no current
+		operation.
+		"""
+		self.db_set({"manufacturing_operation": None, "status": "Cancelled"})
+
 	def before_submit(self):
 		# Holding or closing a PMO holds / closes its draft work orders too; on_submit would set
 		# one back to Not Started under the still held or closed PMO.
@@ -91,6 +134,12 @@ class ManufacturingWorkOrder(Document):
 				title=_("Parent Manufacturing Order Restricted"),
 			)
 		self.validate_photoshop_images()
+		if self.is_without_so:
+			validate_without_so_source_submitted(
+				"Parent Manufacturing Order",
+				self.manufacturing_order,
+				_("Parent Manufacturing Order"),
+			)
 
 	def on_submit(self):
 		last_operation = None
@@ -306,6 +355,31 @@ class ManufacturingWorkOrder(Document):
 
 	def on_cancel(self):
 		self.db_set("status", "Cancelled")
+
+	@frappe.whitelist()
+	def finish_operations(self):
+		mops = frappe.get_all(
+			"Manufacturing Operation",
+			filters={
+				"manufacturing_work_order": self.name,
+				"status": ["in", ["WIP", "QC Pending", "QC Completed", "Not Started"]],
+			},
+			pluck="name",
+		)
+		if not mops and self.status == "Closed":
+			frappe.throw(_("Manufacturing Work Order is already finished."))
+		for name in mops:
+			mop = frappe.get_doc("Manufacturing Operation", name)
+			mop.status = "Finished"
+			if mop.department == "Computer Aided Manufacturing - GEPL":
+				# CAM operations may reference a Manufacturing Plan that no longer exists
+				mop.flags.ignore_links = True
+			mop.save()
+		# closed MWO can no longer be used in Employee IR
+		self.db_set("status", "Closed")
+		frappe.msgprint(
+			_("{0} Manufacturing Operation(s) marked as Finished.").format(len(mops))
+		)
 
 	@frappe.whitelist()
 	def transfer_to_mwo(self):
@@ -1084,15 +1158,35 @@ def create_manufacturing_operation(doc, last_operation=None):
 		# New Status
 		status = "Finished"
 
+	if doc.is_without_so and doc.department != department:
+		# A Without-SO order starts in its plan's department, where the default operation
+		# does not belong; the Employee IR issue picks the operation, as after a Department
+		# IR receive.
+		department = doc.department
+		operation = None
+
 	if doc.split_from:
 		department = doc.department
 		operation = None
 
 	mop.status = status
 	mop.type = "Manufacturing Work Order"
-	mop.operation = operation
+
+	if doc.department in (
+		"Computer Aided Designing - GEPL",
+		"Computer Aided Designing - KGJPL",
+	):
+		mop.operation = doc.department
+		mop.department = doc.department
+		mop.manufacturing_plan=""
+		mop.manufacturing_plan_kggk= doc.manufacturing_plan
+		mop.flags.ignore_links = True
+	else:
+		mop.operation = operation
+		mop.department = department
+
 	mop.custom_tracking_bom = doc.custom_tracking_bom
-	mop.department = department
+	# mop.department = department
 
 	# Explicitly copy weights from MWO to MOP
 	mop.gross_wt = doc.gross_wt
@@ -1214,6 +1308,24 @@ def create_manufacturing_operation(doc, last_operation=None):
 # carries the company suffix (and on live data a double space before it), e.g.
 # "Manufacturing Plan & Management  - KGJPL".
 SPLIT_ALLOWED_DEPARTMENT = "Manufacturing Plan & Management"
+
+# The parent's runtime state, which a split child must not inherit. get_mapped_doc
+# copies every same-named field that is not no_copy, so each child started as a draft
+# that read "Not Started", carried the parent's start time and pointed at the PARENT's
+# current operation -- which anything reading the pointer then took for the child's.
+# The child's own submit sets the operation, the start time and the status (on_submit,
+# create_manufacturing_operation). tree_number and has_split_mwo are the parent's too:
+# a child joins a casting tree through its own Casting issue, and the split flag marks
+# the parent once its children exist. manufacturing_operation and start_datetime are
+# also no_copy; they are named here as well so the split does not depend on the site's
+# DocField metadata having been migrated.
+SPLIT_CHILD_FIELD_NO_MAP = (
+	"manufacturing_operation",
+	"start_datetime",
+	"status",
+	"tree_number",
+	"has_split_mwo",
+)
 
 _CANCEL_SPLIT_BLOCKERS_METHOD = "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order.cancel_split_blocking_stock_entries"
 
@@ -1668,17 +1780,20 @@ def create_split_work_order(docname, company, manufacturer, count=1):
 			f"Following operation should be closed before splitting work order: {', '.join(open_operations)}"
 		)
 	for i in range(0, cint(count)):
-		mop = get_mapped_doc(
+		child = get_mapped_doc(
 			"Manufacturing Work Order",
 			docname,
 			{
 				"Manufacturing Work Order": {
 					"doctype": "Manufacturing Work Order",
 					"field_map": {"name": "split_from"},
+					"field_no_map": list(SPLIT_CHILD_FIELD_NO_MAP),
 				}
 			},
 		)
-		mop.save()
+		# Not submitted yet: on_submit stamps "Not Started" and the start time.
+		child.status = "Draft"
+		child.save()
 	pending_operations = frappe.get_all(
 		"Manufacturing Operation",
 		{"manufacturing_work_order": docname, "status": "Not Started"},
@@ -1882,3 +1997,55 @@ def update_photoshop_images(manufacturing_work_order, images=None):
 		)
 
 	return {"success": True, "updated": sorted(valid)}
+
+
+
+import json
+
+
+_STANDARD_KEYS = (
+	"name", "owner", "creation", "modified", "modified_by", "docstatus", "idx",
+	"parent", "parentfield", "parenttype", "doctype",
+)
+
+
+@frappe.whitelist()
+def create_cad_mwo(data):
+	"""Create a CAD/CAM Manufacturing Work Order from a payload sent by another site.
+
+	Department is resolved from this site's Manufacturing Setting and falls back
+	to the department sent in the payload.
+	"""
+	if isinstance(data, str):
+		data = json.loads(data)
+
+	manufacturing_order = data.get("manufacturing_order")
+	existing = frappe.db.get_value(
+		"Manufacturing Work Order",
+		{"manufacturing_order": manufacturing_order, "for_cad_cam": 1},
+	)
+	if existing:
+		return {"name": existing, "already_exists": 1}
+
+	for key in _STANDARD_KEYS:
+		data.pop(key, None)
+
+	doc = frappe.new_doc("Manufacturing Work Order")
+	doc.update(data)
+
+	department = None
+	if doc.get("manufacturer"):
+		department = frappe.db.get_value(
+			"Manufacturing Setting",
+			{"manufacturer": doc.manufacturer},
+			"default_cad_department",
+		)
+	if department:
+		doc.department = department
+	elif not frappe.db.exists("Department", doc.get("department")):
+		frappe.throw(_("CAD/CAM Department is not configured on this site"))
+
+	doc.for_cad_cam = 1
+	doc.auto_created = 1
+	doc.insert()
+	return {"name": doc.name, "already_exists": 0}

@@ -23,10 +23,6 @@ from frappe.utils import (
 )
 
 from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority import (
-	batch_priority_map,
-	describe_customer_spill,
-	is_customer_rank,
-	loss_rank,
 	tiered_allocate,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
@@ -40,6 +36,13 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.cad_cam_
 	sync_item_master_for_receive,
 	validate_cad_cam_receive_details,
 	validate_cad_cam_required_on_submit,
+)
+from jewellery_erpnext.jewellery_erpnext.doc_events import current_operation_guard
+from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
+	check_rows,
+	refetch_from_work_order,
+	report,
+	set_current_operation,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.customer_finding_loss_gate import (
 	get_blocked_finding_batches,
@@ -68,7 +71,6 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.html_uti
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry import (
 	cancel_loss_stock_entries,
 	create_loss_stock_entries,
-	get_batch_sre_headroom,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.main_slip_inject import (
 	cancel_injections_for_eir,
@@ -109,6 +111,17 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.validati
 	validate_loss_tables_required,
 	validate_manually_book_loss_details,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.without_so_costing import (
+	apply_without_so_working_time,
+	is_without_so_mwo,
+	reset_without_so_costing_on_receive_cancel,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.without_so_repack import (
+	create_without_so_finding_repack,
+	release_without_so_repack_reservations,
+	restamp_without_so_batches_on_receive_cancel,
+	stamp_without_so_worker_cost,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	update_new_mop_wtg,
 )
@@ -121,6 +134,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.mop_eod_sync impor
 	_get_t_warehouse_from_logs,
 	_resolve_department_warehouse,
 )
+from jewellery_erpnext.jewellery_erpnext.lock_order import update_by_primary_key
 from jewellery_erpnext.utils import (
 	get_item_from_attribute_full,  # noqa: F401 – patched by tests
 )
@@ -169,12 +183,52 @@ class EmployeeIR(Document):
 		)
 		self.parent_manufacturing_order_count = len({pmo for pmo in pmos if pmo})
 
+	def check_if_latest(self):
+		# Lock order for a save or submit of an EXISTING document: [Receive: Tree -> Series ->
+		# Bin] -> the guard's MOP -> MWO block, and only then Frappe's check_if_latest, which
+		# loads this document's own rows FOR UPDATE (lock_order RULE D). A new document has no
+		# stored version; it takes the same locks in before_insert. Before any of them,
+		# begin_attempt refuses a save / submit during the EOD sync or a reconciliation window.
+		if not self.is_new():
+			stored = frappe.db.get_value(self.doctype, self.name, "docstatus")
+			current_operation_guard.begin_attempt(self, stored)
+			prelock_receive_submit(
+				self, submitting=stored is not None and cint(stored) == 0
+			)
+			current_operation_guard.lock_before_own_rows(self)
+		return super().check_if_latest()
+
+	def before_insert(self):
+		# Work-order current-operation guard: a new document takes its MOP/MWO lock block here,
+		# BEFORE set_new_name locks the shared naming-series row (lock_order RULE D). A REST
+		# insert-and-submit of a Receive takes its Tree / Series / Bin pre-locks first, and
+		# begin_attempt (the EOD / reconciliation-window refusal) comes before any lock.
+		current_operation_guard.begin_attempt(self)
+		prelock_receive_submit(self)
+		current_operation_guard.on_before_insert(self)
+
+	def on_update(self):
+		# Terminal NOWAIT re-check that no other Employee Issue draft holds these work orders.
+		# Submits run it as the last statement of on_submit instead.
+		if self.docstatus == 0:
+			current_operation_guard.final_draft_check(self)
+
+	def on_discard(self):
+		current_operation_guard.on_discard(self)
+
 	def before_submit(self):
 		# An insert-and-submit (REST, docstatus=1) runs before_submit instead of before_save.
 		self.set_parent_manufacturing_order_count()
 		if self.type == "Issue":
 			self.issue_submitted_on = now_datetime()
 			validate_casting_group_complete(self)
+			# A subcontracting Issue posts no Stock Entry (only unsynced MOP Logs the EOD sync
+			# moves later), so the Stock Entry guard would not see this metal leave for the supplier.
+			from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import (
+				validate_employee_ir_supplier_limit,
+			)
+
+			validate_employee_ir_supplier_limit(self)
 		else:
 			validate_employee_ir_receive_delay(self)
 			# The CAD / CAM fields are required on submit only; a draft may hold them empty.
@@ -211,13 +265,38 @@ class EmployeeIR(Document):
 				self.create_subcontracting_order()
 		else:
 			self.on_submit_receive()
+			# After the receive closed each operation's timer, so the work order's worker
+			# cost includes this operation.
+			stamp_without_so_worker_cost(self)
 			# A Receive may hand back the last work order of a PMO with a Close / Hold
 			# request: its requester is told once the submit commits.
 			queue_ready_check_after_transfer(self, "employee_ir_operations")
+		# Last statement: a hit here rolls the whole submit back.
+		current_operation_guard.final_draft_check(self)
 
 	def before_validate(self):
+		# First statement on every save and submit path (desk, REST, bulk, the Submission
+		# Queue worker): before_validate runs even under flags.ignore_validate, and before any
+		# QC, MOP, MOP Log, time-log or stock side effect. The legacy checks below still return
+		# early once docstatus != 0, which is why the guard has to come first. (A Receive submit
+		# already took its Tree / Series / Bin pre-locks -- in check_if_latest, or in
+		# before_insert for a REST insert-and-submit -- so the guard may take its block now.)
+		current_operation_guard.on_before_validate(self)
+		# A row that arrived with only its operation gets that operation's own work order (an
+		# insert without link validation skips fetch_from), on every path the guard covers and
+		# before anything below or in validate reads a row's work order. A row naming ANOTHER
+		# work order is the guard's to judge -- refused above, or logged in its warn mode -- so
+		# check_rows' messages are not reported a second time. See doc_events/mwo_mop_link.py.
+		check_rows(self.employee_ir_operations)
 		if self.docstatus != 0:
 			return
+		# The row's work order has just been re-fetched from its operation, but is_finding_mwo was
+		# fetched BEFORE that, from the work order the client posted (Frappe validates the row's
+		# links in field order). Read it again from the final work order before validate_mwo
+		# relies on it below.
+		refetch_from_work_order(
+			self.employee_ir_operations, {"is_finding_mwo": "is_finding_mwo"}
+		)
 		warehouse = frappe.db.get_value(
 			"Warehouse",
 			{
@@ -252,6 +331,9 @@ class EmployeeIR(Document):
 		# self.update_main_slip()
 		round_employee_ir_weights_to_precision(self)
 		self.validate_process_loss()
+		# After validate_process_loss, which rebuilds the automatic loss table of a draft from
+		# the operation rows.
+		self.validate_loss_work_orders()
 		validate_manually_book_loss_details(self)
 		validate_loss_rows_against_gate(self)
 		# NOTE: no material-gate check here, deliberately. The blanket
@@ -280,6 +362,26 @@ class EmployeeIR(Document):
 		validate_cad_cam_receive_details(self)
 		self.validate_fg_bom_fields()
 		self.set_repeat_receive_flag()
+
+	def validate_loss_work_orders(self):
+		"""Loss rows pair an operation with a work order too, and must name the operation's OWN one.
+
+		update_new_mop_wtg applies a loss row only to the operation row with the same (operation,
+		work order) pair, so a loss row naming another work order -- typed into the manual table,
+		or posted by a client -- would still post its Process Loss entry yet never reach the
+		operation's ledger. A blank work order is left as it is: book_metal_loss always sets one
+		and the manual table requires it. The current-operation guard checks only the operation
+		rows, so this is the one check on the loss tables. See doc_events/mwo_mop_link.py.
+		"""
+		problems = []
+		for label, table in (
+			(_("Manually Book Loss Details"), self.manually_book_loss_details),
+			(_("Employee Loss Details"), self.employee_loss_details),
+		):
+			problems += [
+				f"{label}: {problem}" for problem in check_rows(table, fill_blank=False)
+			]
+		report(problems, doc=self)
 
 	def set_repeat_receive_flag(self):
 		"""Stamp ``is_repeat_receive`` and clear a Worker Performance that no longer applies.
@@ -349,47 +451,43 @@ class EmployeeIR(Document):
 
 	def on_cancel(self):
 		if self.type == "Issue":
+			# The Issue's own tree first (parent control row), then the MOP/MWO block.
+			lock_trees_for_eir(self)
+			current_operation_guard.guard_cancel(self)
 			self.on_submit_issue_new(cancel=True)
 		else:
+			# Before the receive cancel reverses the Without-SO repack: ERPNext will not take
+			# a reserved finding batch back out of the warehouse.
+			release_without_so_repack_reservations(self)
 			self.on_submit_receive(cancel=True)
+			reset_without_so_costing_on_receive_cancel(self)
+			restamp_without_so_batches_on_receive_cancel(self)
 
 	def on_submit_issue_new(self, cancel=False):
 		# if self.mop_data:
 		# 	mop_data = json.loads(self.mop_data)
 		# 	return create_single_se_entry(self, mop_data)
 		if cancel:
-			affected_mops_issue = [
-				r[0]
-				for r in frappe.db.sql(
-					"""
-					SELECT DISTINCT manufacturing_operation FROM `tabMOP Log`
-					WHERE voucher_type = %s AND voucher_no = %s AND is_cancelled = 0
-					  AND manufacturing_operation IS NOT NULL
-					""",
-					(self.doctype, self.name),
-				)
-			]
-			frappe.db.set_value(
-				"MOP Log",
-				{
-					"voucher_type": self.doctype,
-					"voucher_no": self.name,
-					"is_cancelled": 0,
-				},
-				"is_cancelled",
-				1,
-			)
 			from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
+				cancel_voucher_mop_logs,
 				recalculate_manufacturing_operation_weights,
 			)
 
-			for mop_name in affected_mops_issue:
+			# Flipped by primary key: a voucher-filtered UPDATE would lock every MOP Log row of the
+			# site until this cancel commits (lock_order RULE E).
+			for mop_name in cancel_voucher_mop_logs(self.doctype, self.name):
 				recalculate_manufacturing_operation_weights(mop_name)
+			# Back to the true pre-issue state: the time log this Issue opened goes (read before
+			# the bulk update below clears the subcontractor it is matched on), and so does the
+			# running timer (started_time, below).
+			_delete_issue_open_time_logs(self)
 		# Set initial values based on cancel flag
 		employee = None if cancel else self.employee
 		operation = None if cancel else self.operation
 		status = "Not Started" if cancel else "WIP"
 		values = {"operation": operation, "status": status}
+		if cancel:
+			values["started_time"] = None
 		if self.subcontracting == "Yes":
 			values["for_subcontracting"] = 1
 			values["subcontractor"] = None if cancel else self.subcontractor
@@ -481,17 +579,24 @@ class EmployeeIR(Document):
 
 	# for receive
 	def on_submit_receive(self, cancel=False):
-		# Canonical lock order (lock_order.py): the Tree Number is a PARENT CONTROL ROW and must
-		# be locked at position 1 — before any tabSeries / tabBin lock taken further down by the
-		# Main Slip injection and the Process Loss entries. Locking it only at
-		# update_tree_on_receive time (the tail of this method) would let this transaction hold
-		# Bins while waiting on a Tree that a concurrent Tree Number button holds while waiting on
-		# those same Bins: a textbook 1213 cycle.
-		lock_trees_for_eir(self)
-		# ...and the trees the finding repack draws from, which lock_trees_for_eir does not cover:
-		# it is scoped to casting operations, while a finding repack can run on any operation whose
-		# work order still carries a tree.
-		lock_finding_repack_trees(self)
+		# A submit attempt that took its pre-locks early (take_receive_prelocks, from
+		# check_if_latest / before_insert, followed by the guard's block) already holds every
+		# lock below; re-taking them would only repeat the statements.
+		prelocked = not cancel and bool(
+			self.flags.get(current_operation_guard.RECEIVE_PRELOCKS_FLAG)
+		)
+		if not prelocked:
+			# Canonical lock order (lock_order.py): the Tree Number is a PARENT CONTROL ROW and
+			# must be locked at position 1 — before any tabSeries / tabBin lock taken further down
+			# by the Main Slip injection and the Process Loss entries. Locking it only at
+			# update_tree_on_receive time (the tail of this method) would let this transaction
+			# hold Bins while waiting on a Tree that a concurrent Tree Number button holds while
+			# waiting on those same Bins: a textbook 1213 cycle.
+			lock_trees_for_eir(self)
+			# ...and the trees the finding repack draws from, which lock_trees_for_eir does not
+			# cover: it is scoped to casting operations, while a finding repack can run on any
+			# operation whose work order still carries a tree.
+			lock_finding_repack_trees(self)
 
 		precision = cint(
 			frappe.db.get_single_value("System Settings", "float_precision")
@@ -508,126 +613,44 @@ class EmployeeIR(Document):
 		)
 
 		# Resolve warehouses for MOP Log entries
-		department_wh = frappe.db.get_value(
-			"Warehouse",
-			{
-				"disabled": 0,
-				"department": self.department,
-				"warehouse_type": "Manufacturing",
-			},
-		)
-		if self.subcontracting == "Yes":
-			actor_wh = frappe.db.get_value(
-				"Warehouse",
-				{
-					"disabled": 0,
-					"company": self.company,
-					"subcontractor": self.subcontractor,
-					"warehouse_type": "Manufacturing",
-				},
-			)
-		else:
-			actor_wh = frappe.db.get_value(
-				"Warehouse",
-				{
-					"disabled": 0,
-					"employee": self.employee,
-					"warehouse_type": "Manufacturing",
-				},
-			)
+		department_wh, actor_wh = _receive_warehouses(self)
 
 		curr_time = frappe.utils.now()
 
 		if cancel:
+			# Refuse a cancel whose effect is no longer the current state (the trees are already
+			# locked above, so this keeps Tree -> MOP -> MWO). Before any reversal side effect.
+			current_operation_guard.guard_cancel(self)
 			# Cancel Process Loss SEs and restore SREs before MOP Log flip.
 			cancel_loss_stock_entries(self)
 
-			# Capture which Manufacturing Operations need bucket recompute BEFORE
-			# the bulk is_cancelled flip — afterwards the rows are filtered out
-			# by the `is_cancelled = 0` clause the recompute uses.
-			affected_mops = [
-				r[0]
-				for r in frappe.db.sql(
-					"""
-					SELECT DISTINCT manufacturing_operation FROM `tabMOP Log`
-					WHERE voucher_type = %s AND voucher_no = %s AND is_cancelled = 0
-					  AND manufacturing_operation IS NOT NULL
-					""",
-					(self.doctype, self.name),
-				)
-			]
-			frappe.db.set_value(
-				"MOP Log",
-				{
-					"voucher_type": self.doctype,
-					"voucher_no": self.name,
-					"is_cancelled": 0,
-				},
-				"is_cancelled",
-				1,
-			)
-			# Cancel any auto-created Main Slip Repack SEs; their on_cancel hook
-			# flips the matching MOP Log rows to is_cancelled=1 via the bridge.
-			cancel_injections_for_eir(self.name)
-			# Bulk db.set_value above bypasses MOPLog.validate, so the prefix
-			# buckets stay stale showing pre-cancel balances. Re-run the central
-			# aggregator on each affected MOP so gross_wt restores to the
-			# remaining-active-rows balance.
 			from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
+				cancel_voucher_mop_logs,
 				recalculate_manufacturing_operation_weights,
 			)
 
+			# The operations needing a bucket recompute are captured by the flip itself (the
+			# rows drop out of the recompute's `is_cancelled = 0` filter afterwards). Flipped by
+			# primary key: a voucher-filtered UPDATE would lock every MOP Log row of the site
+			# until this cancel commits (lock_order RULE E).
+			affected_mops = cancel_voucher_mop_logs(self.doctype, self.name)
+			# Cancel any auto-created Main Slip Repack SEs; their on_cancel hook
+			# flips the matching MOP Log rows to is_cancelled=1 via the bridge.
+			cancel_injections_for_eir(self.name)
+			# The bulk flip above bypasses MOPLog.validate, so the prefix buckets stay stale
+			# showing pre-cancel balances. Re-run the central aggregator on each affected MOP so
+			# gross_wt restores to the remaining-active-rows balance.
 			for mop_name in affected_mops:
 				recalculate_manufacturing_operation_weights(mop_name)
 
 		if not cancel:
-			# Canonical lock order for the EIR receive cascade: it mints several Stock
-			# Entries (per-operation metal injections + the combined Process Loss SE), each
-			# otherwise locking its Bins independently. Pin the Stock Entry series, then
-			# pre-lock the manufacturing-warehouse Bins this receive draws on, in sorted
-			# order, so concurrent EIR/SNC/PC submits acquire shared Bins in the same
-			# sequence. Loss-SE source Bins resolved later are still locked (in sorted order)
-			# by each SE's prelock_bins hook; create_loss_stock_entries reduces SREs in
-			# stock_lock_key order (RULE A).
-			from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry import (
-				PROCESS_LOSS_SE_TYPE,
-			)
-			from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.main_slip_inject import (
-				MATERIAL_TRANSFER_STOCK_ENTRY_TYPE,
-				REPACK_STOCK_ENTRY_TYPE,
-				_resolve_source_warehouse_raw_material,
-			)
-			from jewellery_erpnext.jewellery_erpnext.lock_order import (
-				lock_bins,
-				preallocate_series_for_docs,
-				series_stubs,
-			)
-
-			_eir_pairs = [
-				(getattr(r, "item_code", None), wh)
-				for r in (self.manually_book_loss_details + self.employee_loss_details)
-				for wh in (department_wh, actor_wh)
-			]
-			# The finding repack consumes tree metal out of the MSL warehouse and produces the
-			# findings back into it, then the Material Transfer carries them to the department.
-			# Those Bins are only reached at submit time, so they have to join this one sorted
-			# acquisition or they would be taken out of sequence (lock_order RULE B).
-			_eir_pairs += finding_bin_pairs(
-				self, _resolve_source_warehouse_raw_material(self), department_wh
-			)
-			# Pin each nested SE type's naming counter (the per-(company x type)
-			# Document Naming Rule counter post-reshard, or the tabSeries fallback)
-			# BEFORE the Bins -- a blank stub matches no naming rule and would pin
-			# the wrong (shared MAT-STE-) row while leaving the real counters unpinned.
-			preallocate_series_for_docs(
-				*series_stubs(
-					self.company,
-					MATERIAL_TRANSFER_STOCK_ENTRY_TYPE,
-					REPACK_STOCK_ENTRY_TYPE,
-					PROCESS_LOSS_SE_TYPE,
-				)
-			)
-			lock_bins(_eir_pairs)
+			if not prelocked:
+				_lock_receive_series_and_bins(self, department_wh, actor_wh)
+			# Authoritative work-order current-operation check, after the Tree / Series / Bin
+			# pre-locks and before the row loop moves anything: keeps the Stock Entry order
+			# Tree -> Series -> Bin -> MOP -> MWO (lock_order RULE D/E). A no-op when this
+			# attempt already decided under the block right after its early pre-locks.
+			current_operation_guard.check_after_receive_prelocks(self)
 
 		for row in self.employee_ir_operations:
 			if is_mould_operation and not cancel:
@@ -667,11 +690,13 @@ class EmployeeIR(Document):
 					gross_wt=row.gross_wt,
 				)
 
-				frappe.db.set_value(
-					"Manufacturing Work Order",
-					row.manufacturing_work_order,
-					"manufacturing_operation",
+				# The successor is a copy of the row's operation, so it belongs to THAT operation's
+				# work order: point the owner at it. Writing row.manufacturing_work_order moved a
+				# sibling's pointer and left the real owner stuck on its Finished operation.
+				set_current_operation(
 					new_operation.name,
+					expected_mwo=row.manufacturing_work_order,
+					doc=self,
 				)
 				time_log_args.append(
 					(row.manufacturing_operation, {**res, "complete_time": curr_time})
@@ -697,6 +722,11 @@ class EmployeeIR(Document):
 				stock_entry_name = inject_extra_metal_for_eir_receive(
 					self, row, extra_transfer_rows=finding_rows
 				)
+
+				# Finding Manufacturing - Without SO: the metal this receive brought in becomes
+				# the work order's finding item. Before the MOP Log calls below, so the balance
+				# carried to the next operation is the finding.
+				create_without_so_finding_repack(self, row, stock_entry_name)
 
 				# Combined-loss receive: create_mop_log_for_employee_ir_receive
 				# now subtracts employee_loss_details + manually_book_loss_details
@@ -765,14 +795,18 @@ class EmployeeIR(Document):
 					},
 				)
 
-				frappe.db.set_value(
-					"Manufacturing Work Order",
-					row.manufacturing_work_order,
-					"manufacturing_operation",
+				# Back to the row's operation, on the work order that owns it (see the submit
+				# branch above).
+				set_current_operation(
 					row.manufacturing_operation,
+					expected_mwo=row.manufacturing_work_order,
+					doc=self,
 				)
 				if next_op_name:
-					frappe.db.set_value(
+					# Cancelled Department IR rows still naming the operation about to be deleted
+					# (delete_doc's link check counts them). By primary key: the filter has no
+					# index, and a filtered UPDATE would lock the whole table (lock_order RULE E).
+					update_by_primary_key(
 						"Department IR Operation",
 						{
 							"docstatus": 2,
@@ -851,7 +885,9 @@ class EmployeeIR(Document):
 		Raw Material (MSL) warehouse but never refreshed this cache, so the
 		on-form Receive/Pending qty drifted from the ledger. Mirror the Employee
 		Loss Entry / warehouse-button pattern. A refresh failure must never roll
-		back the stock posting, so failures are logged, not raised.
+		back the stock posting, so failures are logged, not raised -- except a
+		deadlock (1213, or 1020 under snapshot isolation): InnoDB has already rolled
+		the whole submit / cancel back by then, so it is re-raised.
 		"""
 		from jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_tracking import (
 			recalculate_msl_tracking,
@@ -864,6 +900,10 @@ class EmployeeIR(Document):
 			msl_wh = _resolve_source_warehouse_raw_material(self)
 			if msl_wh:
 				recalculate_msl_tracking(msl_wh)
+		except frappe.QueryDeadlockError:
+			# InnoDB has already rolled back the whole submit; logging and carrying on
+			# would commit the rest of on_submit in a fresh transaction, as half a submit.
+			raise
 		except Exception:
 			frappe.log_error(
 				title="Employee IR: MSL tracking refresh failed",
@@ -972,11 +1012,6 @@ class EmployeeIR(Document):
 		# the truthy string "[]", silently no-opping the gate for that request.
 		self.flags.blocked_loss_variants = get_blocked_loss_variants(self.operation)
 
-		# Recomputed from scratch on every validate, so the spill collected by the
-		# previous run must not leak into this one.
-		self.flags.customer_loss_spill = []
-		self.flags.loss_overflow = []
-
 		rows_to_append = []
 		for child in self.employee_ir_operations:
 			if child.received_gross_wt and self.type == "Receive":
@@ -1005,9 +1040,8 @@ class EmployeeIR(Document):
 			# customer's batch so it never becomes a customer-owned scrap batch. The
 			# operator must receive the full weight (received == issued) for the
 			# operation holding this customer's material; the unused metal returns as
-			# raw material. Such batches rank LAST in the loss waterfall, so reaching
-			# one means nothing else on the operation had any capacity left — the
-			# throw is the correct outcome, not an accident of proportional spreading.
+			# raw material. book_metal_loss splits loss flat across every item, so any
+			# loss on an operation carrying such a batch reaches it and stops here.
 			if row.get("batch_no") in no_wastage_batches:
 				frappe.throw(
 					_(
@@ -1038,9 +1072,6 @@ class EmployeeIR(Document):
 					"customer": row.get("customer"),
 				},
 			)
-
-		# ONE warning for the whole document, after every operation row is booked.
-		self._warn_customer_loss_spill()
 
 		# Pre-deduction MOP baseline: total loss available from the operations
 		# before any manual deduction. Drives downstream caps and serves as the
@@ -1192,26 +1223,6 @@ class EmployeeIR(Document):
 				}
 			data = list(sum_qty.values())
 
-			# Ownership tier + reservation headroom for every batch in the balance,
-			# resolved in two round-trips for the whole operation rather than per row.
-			ownership = batch_priority_map(
-				[e["batch_no"] for e in data], with_no_wastage=True
-			)
-			headroom = get_batch_sre_headroom(mwo, [e["batch_no"] for e in data])
-			for entry in data:
-				meta = ownership.get(entry["batch_no"])
-				entry["_inventory_type"] = meta.get("inventory_type") if meta else None
-				entry["_customer"] = meta.get("customer") if meta else None
-				entry["_no_wastage"] = bool(meta.get("no_wastage")) if meta else False
-				# Capacity drives the tier cap and the within-tier proportion; `qty`
-				# stays the true MOP balance so received_gross_weight is unaffected.
-				# They differ only when a reservation is smaller than the balance,
-				# i.e. exactly the case that would otherwise trip _validate_sre_qty.
-				cap = headroom.get((entry["item_code"], entry["batch_no"]))
-				entry["_capacity"] = (
-					min(flt(entry["qty"]), flt(cap)) if cap else flt(entry["qty"])
-				)
-
 			# -------------------------------------------------------------------------
 			# Prepare data and calculation proportionally devide each row based on each qty.
 			# Normalised by item-code prefix, not by row.stock_uom: stock_uom is a
@@ -1237,21 +1248,18 @@ class EmployeeIR(Document):
 			if loss < 0:
 				ms_consum = abs(round(loss, 2))
 
-			# Ownership waterfall. Loss lands on Regular Stock first, then Pure
-			# Metal, and reaches a customer's gold only when nothing else on the
-			# operation has capacity left. Within a tier the split is proportional
-			# by balance, so an operation whose batches are all one tier — every
-			# site with no customer-owned metal — books exactly what the previous
-			# flat split booked, row for row. tiered_allocate also owns the
-			# precision-3 reconciliation: it guarantees the booked total equals
-			# flt(loss, 3) exactly, which validate_loss_tables_required asserts
-			# against the gross_wt - received_gross_wt baseline (within 0.0005).
+			# Flat split, no ownership priority: every row loses the same share of its
+			# MOP balance whatever its inventory type -- Regular Stock, Pure Metal and
+			# Customer Goods alike. One tier is the legacy proportional split row for
+			# row, and tiered_allocate owns the precision-3 reconciliation: the booked
+			# total equals flt(loss, 3) exactly, which validate_loss_tables_required
+			# asserts against the gross_wt - received_gross_wt baseline (within 0.0005).
 			if total_qty != 0 and loss > 0:
-				allocations, alloc_info = tiered_allocate(
+				allocations, _alloc_info = tiered_allocate(
 					data,
 					loss,
-					rank_of=lambda e: loss_rank(e["_inventory_type"], e["_no_wastage"]),
-					qty_of=lambda e: flt(e["_capacity"]),
+					rank_of=lambda e: 0,
+					qty_of=lambda e: flt(e["qty"]),
 					precision=3,
 					key_of=lambda e: (e["item_code"], e["batch_no"]),
 				)
@@ -1264,16 +1272,6 @@ class EmployeeIR(Document):
 						flt(entry["qty"] - booked, 3) if booked else 0
 					)
 					entry["main_slip_consumption"] = 0
-					if booked and is_customer_rank(
-						loss_rank(entry["_inventory_type"], entry["_no_wastage"])
-					):
-						doc._collect_customer_loss_spill(entry, booked)
-				if alloc_info.overflow:
-					# Loss exceeded every batch's capacity on this operation. The
-					# excess is anchored on the FIRST funded tier (company metal) by
-					# tiered_allocate — never on the customer — so nothing here has
-					# to redistribute it, but it is worth surfacing.
-					doc._collect_loss_overflow(mwo, opt, alloc_info.overflow)
 			elif total_qty != 0 and ms_consum:
 				# Gain: nothing is lost, the operation drew extra from the Main Slip.
 				for entry in data:
@@ -1281,88 +1279,214 @@ class EmployeeIR(Document):
 					entry["proportionally_loss"] = 0
 					entry["received_gross_weight"] = 0
 					entry["main_slip_consumption"] = ms_consum_book
-
-			for entry in data:
-				for helper_key in (
-					"_inventory_type",
-					"_customer",
-					"_no_wastage",
-					"_capacity",
-				):
-					entry.pop(helper_key, None)
 			# -------------------------------------------------------------------------
 		return data
-
-	def _collect_customer_loss_spill(self, entry, qty):
-		"""Record that customer-owned metal absorbed loss, for ONE warning later.
-
-		Deliberately data, not a ``msgprint``. ``book_metal_loss`` is reached from
-		``validate`` on every draft save and runs once per operation row, so warning
-		in place would fire repeatedly per save and again from every whitelisted
-		caller. ``validate_process_loss`` emits a single deduplicated message after
-		the loop instead.
-		"""
-		spill = self.flags.setdefault("customer_loss_spill", [])
-		spill.append(
-			{
-				"customer": entry.get("_customer"),
-				"item_code": entry.get("item_code"),
-				"batch_no": entry.get("batch_no"),
-				"qty": flt(qty, 3),
-			}
-		)
-
-	def _collect_loss_overflow(self, mwo, opt, qty):
-		"""Record loss that exceeded every batch's capacity on an operation."""
-		self.flags.setdefault("loss_overflow", []).append(
-			{"mwo": mwo, "operation": opt, "qty": flt(qty, 3)}
-		)
-
-	def _warn_customer_loss_spill(self):
-		"""Emit ONE orange warning naming the customer metal that absorbed loss.
-
-		Warns whenever a customer tier was funded at all -- not only when the
-		waterfall overflowed. The ordinary business case is "regular stock ran out
-		and the remainder landed on the customer's gold", which produces no overflow
-		and is exactly what the operator needs to see.
-
-		Never throws: spilling is allowed. The one hard stop remains
-		``batch_owner_no_wastage`` below, and that batch is ranked last precisely so
-		the waterfall reaches it only when nothing else can absorb the loss.
-		"""
-		spill = self.flags.get("customer_loss_spill") or []
-		if not spill:
-			return
-
-		merged = {}
-		for row in spill:
-			key = (row["customer"], row["item_code"], row["batch_no"])
-			merged[key] = flt(merged.get(key, 0) + flt(row["qty"]), 3)
-
-		lines = describe_customer_spill(
-			[
-				{"customer": c, "item_code": i, "batch_no": b, "qty": q}
-				for (c, i, b), q in sorted(merged.items(), key=lambda kv: str(kv[0]))
-			]
-		)
-		total = flt(sum(merged.values()), 3)
-		frappe.msgprint(
-			_(
-				"Company stock could not absorb the whole process loss, so {0} g was "
-				"booked against customer-owned material:"
-			).format(frappe.bold(total))
-			+ "<br><br>"
-			+ "<br>".join(lines),
-			title=_("Customer Material Absorbed Loss"),
-			indicator="orange",
-		)
-		# Durable trace: Employee IR submit runs on queue="long" (CustomSubmissionQueue),
-		# where a msgprint lands in the job log rather than the operator's browser.
-		self.flags.customer_loss_spill_total = total
 
 	@frappe.whitelist()
 	def get_summary_data(self):
 		return get_summary_data(self)
+
+
+def prelock_receive_submit(eir, submitting=True):
+	"""An Employee Receive SUBMIT takes its Tree / Series / Bin pre-locks before the guard's
+	MOP/MWO block (lock_order RULE D), i.e. before Frappe names the document (a REST
+	insert-and-submit: ``before_insert``) or locks its rows (a saved draft's submit:
+	``check_if_latest``). Decided afresh on every attempt (the flag is per attempt); warn mode
+	keeps the pre-guard placement inside ``on_submit_receive``. ``submitting``: False when the
+	stored document is not a draft (a cancel or an update after submit takes no pre-locks)."""
+	eir.flags[current_operation_guard.RECEIVE_PRELOCKS_FLAG] = False
+	if (
+		submitting
+		and eir.type == "Receive"
+		and cint(eir.docstatus) == 1
+		and current_operation_guard.enforcing()
+	):
+		take_receive_prelocks(eir)
+
+
+def take_receive_prelocks(eir):
+	"""Tree -> Series -> Bin pre-locks of an Employee Receive submit, in canonical order.
+
+	The acquisitions ``on_submit_receive`` otherwise makes itself (lock_order RULE B / D): the
+	casting and finding-repack trees, the naming counters of the Stock Entries the receive mints,
+	then the Bins it draws on; every lock is re-entrant within the transaction. The rows' trees
+	are resolved first because validate re-resolves them on the submit save as well: locking the
+	trees the rows will carry keeps any tree from being taken after the work-order block.
+	"""
+	resolve_receive_tree_numbers(eir)
+	lock_trees_for_eir(eir)
+	lock_finding_repack_trees(eir)
+	department_wh, actor_wh = _receive_warehouses(eir)
+	_lock_receive_series_and_bins(eir, department_wh, actor_wh)
+	eir.flags[current_operation_guard.RECEIVE_PRELOCKS_FLAG] = True
+
+
+def _receive_warehouses(eir):
+	"""``(department_wh, actor_wh)`` of an Employee Receive: the department's Manufacturing
+	warehouse and the employee's (or the subcontractor's)."""
+	department_wh = frappe.db.get_value(
+		"Warehouse",
+		{
+			"disabled": 0,
+			"department": eir.department,
+			"warehouse_type": "Manufacturing",
+		},
+	)
+	if eir.subcontracting == "Yes":
+		actor_wh = frappe.db.get_value(
+			"Warehouse",
+			{
+				"disabled": 0,
+				"company": eir.company,
+				"subcontractor": eir.subcontractor,
+				"warehouse_type": "Manufacturing",
+			},
+		)
+	else:
+		actor_wh = frappe.db.get_value(
+			"Warehouse",
+			{
+				"disabled": 0,
+				"employee": eir.employee,
+				"warehouse_type": "Manufacturing",
+			},
+		)
+	return department_wh, actor_wh
+
+
+def _lock_receive_series_and_bins(eir, department_wh, actor_wh):
+	"""Series then Bin pre-locks of an Employee Receive submit (lock_order RULE B).
+
+	Canonical lock order for the EIR receive cascade: it mints several Stock Entries
+	(per-operation metal injections + the combined Process Loss SE), each otherwise locking its
+	Bins independently. Pin the Stock Entry series, then pre-lock the manufacturing-warehouse Bins
+	this receive draws on, in sorted order, so concurrent EIR/SNC/PC submits acquire shared Bins
+	in the same sequence. Loss-SE source Bins resolved later are still locked (in sorted order)
+	by each SE's prelock_bins hook; create_loss_stock_entries reduces SREs in stock_lock_key
+	order (RULE A).
+	"""
+	from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry import (
+		PROCESS_LOSS_SE_TYPE,
+	)
+	from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.main_slip_inject import (
+		MATERIAL_TRANSFER_STOCK_ENTRY_TYPE,
+		REPACK_STOCK_ENTRY_TYPE,
+		_resolve_source_warehouse_raw_material,
+	)
+	from jewellery_erpnext.jewellery_erpnext.lock_order import (
+		lock_bins,
+		preallocate_series_for_docs,
+		series_stubs,
+	)
+
+	pairs = [
+		(getattr(r, "item_code", None), wh)
+		for r in (eir.manually_book_loss_details + eir.employee_loss_details)
+		for wh in (department_wh, actor_wh)
+	]
+	# The finding repack consumes tree metal out of the MSL warehouse and produces the findings
+	# back into it, then the Material Transfer carries them to the department. Those Bins are
+	# only reached at submit time, so they have to join this one sorted acquisition or they would
+	# be taken out of sequence (lock_order RULE B).
+	pairs += finding_bin_pairs(
+		eir, _resolve_source_warehouse_raw_material(eir), department_wh
+	)
+	# Pin each nested SE type's naming counter (the per-(company x type) Document Naming Rule
+	# counter post-reshard, or the tabSeries fallback) BEFORE the Bins -- a blank stub matches no
+	# naming rule and would pin the wrong (shared MAT-STE-) row while leaving the real counters
+	# unpinned.
+	preallocate_series_for_docs(
+		*series_stubs(
+			eir.company,
+			MATERIAL_TRANSFER_STOCK_ENTRY_TYPE,
+			REPACK_STOCK_ENTRY_TYPE,
+			PROCESS_LOSS_SE_TYPE,
+		)
+	)
+	lock_bins(pairs)
+
+
+def _delete_issue_open_time_logs(eir):
+	"""Employee Issue cancel: delete the OPEN time log(s) this Issue's submit opened on its row
+	operations, and return their names.
+
+	The submit opened one per operation (``batch_add_time_logs``): ``from_time`` = moments after
+	``issue_submitted_on``, no ``to_time``, ``employee`` = the Issue's employee -- empty for a
+	subcontracting Issue, whose holder is recorded on the operation instead (``for_subcontracting``
+	+ ``subcontractor``). Leaving it would put the operation back to Not Started with a running
+	timer.
+
+	Only open rows of THIS Issue's holder are candidates: closed rows are earlier custody, and an
+	open row of another holder is not this Issue's. Which candidates are this Issue's own is
+	``current_operation_guard.issue_own_open_time_logs``'s decision: on a legacy operation another
+	submitted Issue also lists (only the reviewed repair cancels those), the other Issue's running
+	timer stays. The row operations are already locked by ``guard_cancel``, and its snapshot check
+	refused the cancel if any of them was saved while it waited (every writer of an operation's
+	time logs saves the operation), so a plain read of the time logs is current. The delete goes
+	by primary key: record locks only, no gap locks on the time-log parent index that would make
+	other operations' time-log inserts wait for this cancel.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.lock_order import (
+		lock_manufacturing_operations,
+	)
+
+	mops = sorted(
+		{
+			row.manufacturing_operation
+			for row in eir.employee_ir_operations
+			if row.manufacturing_operation
+		}
+	)
+	if not mops:
+		return []
+	if eir.subcontracting == "Yes":
+		employee = ""
+		mops = sorted(
+			name
+			for name, op in lock_manufacturing_operations(mops).items()
+			if cint(op.for_subcontracting)
+			and (op.subcontractor or "") == (eir.subcontractor or "")
+		)
+		if not mops:
+			return []
+	else:
+		employee = eir.employee or ""
+	open_rows = {}
+	for r in frappe.db.sql(
+		"""
+		SELECT name, parent, from_time FROM `tabManufacturing Operation Time Log`
+		WHERE parent IN %(mops)s
+			AND parenttype = 'Manufacturing Operation'
+			AND parentfield = 'time_logs'
+			AND to_time IS NULL
+			AND IFNULL(employee, '') = %(employee)s
+		ORDER BY name
+		""",
+		{"mops": mops, "employee": employee},
+		as_dict=True,
+	):
+		open_rows.setdefault(r.parent, []).append(r)
+	if not open_rows:
+		return []
+	others = current_operation_guard.other_submitted_issues(
+		sorted(open_rows), exclude=eir.name
+	)
+	names = sorted(
+		name
+		for mop, rows in open_rows.items()
+		for name in current_operation_guard.issue_own_open_time_logs(
+			eir, rows, others.get(mop)
+		)
+	)
+	if names:
+		frappe.db.sql(
+			"DELETE FROM `tabManufacturing Operation Time Log` "
+			"WHERE name IN %(names)s AND to_time IS NULL",
+			{"names": names},
+		)
+		for mop in mops:
+			frappe.clear_document_cache("Manufacturing Operation", mop)
+	return names
 
 
 def _bulk_variant_of(item_codes):
@@ -1418,8 +1542,32 @@ def create_operation_for_next_op(docname, employee_ir=None, gross_wt=0):
 	new_mop_doc.employee = None
 	new_mop_doc.previous_mop = docname
 	new_mop_doc.operation = None
+	new_mop_doc.department_source_table = []
+	new_mop_doc.department_target_table = []
+	new_mop_doc.employee_source_table = []
+	new_mop_doc.employee_target_table = []
 	new_mop_doc.previous_se_data_updated = 0
-	new_mop_doc.save()
+	new_mop_doc.main_slip_no = None
+	if (
+		frappe.db.get_value("Manufacturing Operation", docname, "operation")
+		== "CAD Updation"
+	):
+		new_mop_doc.manufacturing_plan_kggk = frappe.db.get_value(
+			"Manufacturing Work Order",
+			new_mop_doc.manufacturing_work_order,
+			"manufacturing_plan",
+		)
+		new_mop_doc.manufacturing_plan = None
+		new_mop_doc.flags.ignore_links = True
+		new_mop_doc.insert()
+		new_mop_doc.db_set("manufacturing_plan", None)
+	elif new_mop_doc.department == "Computer Aided Manufacturing - GEPL":
+		# Manufacturing Plan link may not exist on this site; skip link validation for CAM.
+		new_mop_doc.flags.ignore_links = True
+		new_mop_doc.insert()
+	else:
+		new_mop_doc.insert()
+
 	return new_mop_doc
 
 
@@ -1642,6 +1790,8 @@ def batch_add_time_logs(self, mop_args_list):
 				if not row.to_time:
 					row.to_time = get_datetime(args.get("complete_time"))
 					calculation_time_log(doc, row, self)
+					if is_without_so_mwo(doc.manufacturing_work_order):
+						apply_without_so_working_time(doc, row, self.employee)
 					break
 
 		elif args.get("start_time"):
@@ -1668,6 +1818,7 @@ def batch_add_time_logs(self, mop_args_list):
 	for doc in full_docs.values():
 		doc.flags.ignore_validation = True
 		doc.flags.ignore_permissions = True
+		doc.flags.ignore_links = True
 		doc.save()
 
 
@@ -1958,11 +2109,11 @@ def get_fg_bom_fields(operations):
 def _resolve_work_orders(operations):
 	"""Work order names for ``employee_ir_operations`` rows, in one round trip.
 
-	``manufacturing_work_order`` is ``fetch_from`` + ``fetch_if_empty`` on the child
-	row, so a freshly scanned or mapped row can reach us carrying only its
-	Manufacturing Operation. Rows like that are resolved through their MOP rather
-	than skipped -- dropping them would silently hide the field on exactly the
-	entries a shop-floor user creates by scanning.
+	``manufacturing_work_order`` is a read-only ``fetch_from`` of the operation on the
+	child row, filled in by the server on save, so a freshly scanned or mapped row can
+	reach us carrying only its Manufacturing Operation. Rows like that are resolved
+	through their MOP rather than skipped -- dropping them would silently hide the
+	field on exactly the entries a shop-floor user creates by scanning.
 	"""
 	mwos = set()
 	missing_mops = set()

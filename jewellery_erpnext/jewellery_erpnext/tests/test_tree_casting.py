@@ -585,13 +585,25 @@ class TestUnlinkTreeOnIssueCancel(IntegrationTestCase):
 		pass
 
 	def _cancel(
-		self, rows, tree_name="TREE-0001", casting=True, header_tree="TREE-0001"
+		self,
+		rows,
+		tree_name="TREE-0001",
+		casting=True,
+		header_tree="TREE-0001",
+		draft_index=None,
+		answer=None,
 	):
 		"""rows: [(mwo, row_tree_number, live_mwo_tree_number)].
 
 		``header_tree`` defaults to the tree being deleted because that is what
-		``create_tree_on_issue`` would have stamped on the way out.
+		``create_tree_on_issue`` would have stamped on the way out. ``draft_index`` is what
+		the guard reports as the Employee IR Operation ``manufacturing_work_order`` index
+		(``None``: not created yet); ``answer(query)`` returns rows for the faked SQL.
 		"""
+		from jewellery_erpnext.jewellery_erpnext.doc_events import (
+			current_operation_guard,
+		)
+
 		eir = _EIRDoc(
 			name="EIR-1",
 			operation="Casting",
@@ -635,9 +647,17 @@ class TestUnlinkTreeOnIssueCancel(IntegrationTestCase):
 			patch.object(tree_casting.frappe.db, "sql") as sql,
 			patch.object(tree_casting.frappe, "delete_doc") as delete_doc,
 			patch.object(tree_stock_entry, "cancel_tree_stock_entries"),
+			patch.object(
+				current_operation_guard, "_draft_index_name", return_value=draft_index
+			),
 		):
 			order = []
-			sql.side_effect = lambda *a, **k: order.append("sql")
+
+			def fake_sql(query, *a, **k):
+				order.append("sql")
+				return answer(query) if answer else None
+
+			sql.side_effect = fake_sql
 			delete_doc.side_effect = lambda *a, **k: order.append("delete_doc")
 			tree_casting.unlink_tree_on_issue_cancel(eir)
 			self.sql = sql
@@ -2399,7 +2419,14 @@ class TestTreeFallbackBatches(IntegrationTestCase):
 	MSL = "EMP-MSL"
 
 	def _call(
-		self, own, available, ownership, limit, offered=None, item_code="GOLD-18KT"
+		self,
+		own,
+		available,
+		ownership,
+		limit,
+		offered=None,
+		item_code="GOLD-18KT",
+		restrict_to=None,
 	):
 		se = SimpleNamespace(posting_date="2026-08-27", posting_time="10:00:00")
 
@@ -2431,6 +2458,7 @@ class TestTreeFallbackBatches(IntegrationTestCase):
 				self.MSL,
 				offered=dict(offered or {}),
 				limit=limit,
+				restrict_to=restrict_to,
 			)
 
 	REG = ("Regular Stock", None)
@@ -2455,6 +2483,26 @@ class TestTreeFallbackBatches(IntegrationTestCase):
 			limit=5.0,
 		)
 		self.assertEqual(out, [])
+
+	def test_restrict_to_keeps_a_mixed_tree_off_its_customer_tier(self):
+		"""The Employee IR finding repack passes the tree's company tiers: on a mixed tree the
+		customer's metal, though of a tier the tree issued, must not stand in -- and it ranks
+		first, so without the restriction it would be taken before the company's."""
+		out = self._call(
+			own={"B-REG-GONE": 1.0, "B-CUST": 3.0},
+			available=[
+				{"batch_no": "B-CUST", "qty": 50.0},
+				{"batch_no": "B-REG", "qty": 50.0},
+			],
+			ownership={
+				"B-REG-GONE": self.REG,
+				"B-CUST": self.CUST1,
+				"B-REG": self.REG,
+			},
+			limit=1.0,
+			restrict_to={self.REG},
+		)
+		self.assertEqual(out, [("B-REG", 1.0)])
 
 	def test_company_metal_never_repays_a_customer_issue(self):
 		"""The GEPL-TR-26-00150 regression, restated for the fallback."""
@@ -3461,6 +3509,69 @@ class TestScrubDraftTreeStamps(IntegrationTestCase):
 		self._cancel([("MWO-A", None, None)], casting=False)
 		self.sql.assert_not_called()
 
+	INDEX = "manufacturing_work_order_index"
+
+	def test_a_locking_read_covers_the_issues_own_work_orders(self):
+		"""A draft stamped while this cancel waited on its block is newer than its snapshot:
+		only a locking read sees it, and only the Issue's work orders can carry this tree."""
+		self._cancel(
+			[("MWO-B", "TREE-0001", "TREE-0001"), ("MWO-A", "TREE-0001", "TREE-0001")],
+			draft_index=self.INDEX,
+		)
+		locking = [
+			call
+			for call in self.sql.call_args_list
+			if "LOCK IN SHARE MODE NOWAIT" in call.args[0]
+		]
+		self.assertEqual(len(locking), 1)
+		self.assertIn(f"FORCE INDEX (`{self.INDEX}`)", locking[0].args[0])
+		self.assertEqual(
+			locking[0].args[1], {"mwos": ["MWO-A", "MWO-B"], "tree": "TREE-0001"}
+		)
+
+	def test_rows_found_only_by_the_locking_read_are_cleared_with_their_header(self):
+		def answer(query):
+			if "LOCK IN SHARE MODE NOWAIT" in query:
+				return [("ROW-NEW", "EIR-NEW")]
+			return None
+
+		self._cancel(
+			[("MWO-A", "TREE-0001", "TREE-0001")], draft_index=self.INDEX, answer=answer
+		)
+		updates = [
+			call
+			for call in self.sql.call_args_list
+			if call.args[0].lstrip().startswith("UPDATE")
+		]
+		self.assertEqual(len(updates), 2)
+		self.assertEqual(updates[0].args[1]["names"], ["ROW-NEW"])
+		self.assertEqual(updates[1].args[1]["names"], ["EIR-NEW"])
+		for call in updates:
+			self.assertIn("docstatus = 0", call.args[0])
+
+	def test_a_row_being_written_right_now_is_busy_not_skipped(self):
+		from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard import (
+			WorkOrderBusyError,
+		)
+
+		def answer(query):
+			if "LOCK IN SHARE MODE NOWAIT" in query:
+				raise frappe.QueryTimeoutError("lock wait")
+			return None
+
+		with self.assertRaises(WorkOrderBusyError):
+			self._cancel(
+				[("MWO-A", "TREE-0001", "TREE-0001")],
+				draft_index=self.INDEX,
+				answer=answer,
+			)
+
+	def test_without_the_index_only_the_plain_reads_run(self):
+		self._cancel([("MWO-A", "TREE-0001", "TREE-0001")], draft_index=None)
+		self.assertFalse(
+			any("LOCK IN SHARE MODE" in statement for statement in self._statements())
+		)
+
 
 # ---------------------------------------------------------------------------
 # Manufacturing Operation carries the casting tree
@@ -3598,7 +3709,9 @@ class TestMopCarriesTheTree(IntegrationTestCase):
 			tree_casting.unlink_tree_on_issue_cancel(eir)
 
 		return [
-			c for c in set_value.call_args_list if c.args[0] == "Manufacturing Operation"
+			c
+			for c in set_value.call_args_list
+			if c.args[0] == "Manufacturing Operation"
 		]
 
 	def test_cancel_clears_the_mop_stamp(self):
@@ -3689,9 +3802,7 @@ class TestTreeLossCap(IntegrationTestCase):
 		get_value.assert_not_called()
 
 	def test_the_cap_is_read_from_the_trees_operation(self):
-		with patch.object(
-			tse.frappe.db, "get_value", return_value=4.5
-		) as get_value:
+		with patch.object(tse.frappe.db, "get_value", return_value=4.5) as get_value:
 			self.assertEqual(tse._tree_loss_allowed(self._tree()), 4.5)
 		get_value.assert_called_once_with(
 			"Department Operation", "Casting", "allow_loss_on_tree_number"
@@ -3726,3 +3837,115 @@ class TestTreeLossCap(IntegrationTestCase):
 		with patch.object(frappe, "has_permission", return_value=True), self._cap(7.0):
 			_run(tree.submit_tree)
 		self.assertEqual(tree.status, "Submitted")
+
+
+class TestThrowTreeShortfall(IntegrationTestCase):
+	"""``_throw_tree_shortfall`` -- the message must say what IS available and which metal at the
+	warehouse belongs to someone else, so a short Receive is not mistaken for missing stock."""
+
+	MSL = "EMP-MSL"
+	REG = ("Regular Stock", None)
+	CUST1 = ("Customer Goods", "CUST-1")
+
+	def _throw(self, pool, warehouse, issued, need=10.0, shortfall=4.0):
+		"""``warehouse`` is ``{batch: (qty, ownership)}``; ``issued`` the tree's own batches."""
+
+		def _priority(batch_nos, with_no_wastage=False):
+			return {
+				b: frappe._dict(
+					inventory_type=warehouse[b][1][0],
+					customer=warehouse[b][1][1],
+					creation="",
+					no_wastage=False,
+				)
+				for b in batch_nos or []
+			}
+
+		rows = [frappe._dict(batch_no=b, qty=q) for b, (q, _o) in warehouse.items()]
+		with (
+			patch.object(tse, "_tree_issued_batches", return_value=list(issued)),
+			patch.object(tse, "_pending_eps", return_value=0.0005),
+			patch.object(tse, "batch_priority_map", side_effect=_priority),
+			patch.object(frappe.db, "sql", return_value=rows),
+		):
+			with self.assertRaises(ValidationError) as ctx:
+				tse._throw_tree_shortfall(
+					SimpleNamespace(name="TREE-1"),
+					"GOLD-22KT",
+					self.MSL,
+					need,
+					shortfall,
+					pool,
+					3,
+				)
+		return str(ctx.exception)
+
+	def test_message_states_the_available_qty_and_the_other_owner_batch(self):
+		msg = self._throw(
+			pool=[("B-OWN", 6.0)],
+			warehouse={"B-OWN": (6.0, self.REG), "B-CUST": (50.0, self.CUST1)},
+			issued=["B-OWN"],
+		)
+		self.assertIn("short by 4.0", msg)
+		self.assertIn("Only 6.0 of metal", msg)
+		self.assertIn("B-OWN: 6.0", msg)
+		self.assertIn("B-CUST: 50.0 (Customer Goods / CUST-1)", msg)
+		self.assertNotIn("already been consumed", msg)
+
+	def test_same_ownership_batch_is_not_called_a_different_ownership(self):
+		"""A batch of the tree's own tier that the pool left out is reported as such -- never as
+		foreign, and never hidden behind "nothing of this tree's ownership is left"."""
+		msg = self._throw(
+			pool=[("B-OWN", 6.0)],
+			warehouse={"B-OWN": (6.0, self.REG), "B-SAME": (9.0, self.REG)},
+			issued=["B-OWN"],
+		)
+		self.assertNotIn("different ownership", msg)
+		self.assertNotIn("No further metal", msg)
+		self.assertIn("of this tree's ownership that could not be allocated", msg)
+		self.assertIn("B-SAME: 9.0 (Regular Stock)", msg)
+
+	def test_other_and_same_owner_batches_are_listed_separately(self):
+		msg = self._throw(
+			pool=[("B-OWN", 6.0)],
+			warehouse={
+				"B-OWN": (6.0, self.REG),
+				"B-SAME": (9.0, self.REG),
+				"B-CUST": (50.0, self.CUST1),
+			},
+			issued=["B-OWN"],
+		)
+		other = msg.index("different ownership")
+		same = msg.index("could not be allocated")
+		self.assertLess(other, msg.index("B-CUST"))
+		self.assertLess(msg.index("B-CUST"), same)
+		self.assertLess(same, msg.index("B-SAME"))
+
+	def test_nothing_else_in_the_warehouse(self):
+		msg = self._throw(
+			pool=[("B-OWN", 6.0)],
+			warehouse={"B-OWN": (6.0, self.REG)},
+			issued=["B-OWN"],
+		)
+		self.assertNotIn("different ownership", msg)
+		self.assertIn("No further metal of this tree's ownership", msg)
+
+	def test_unknown_tree_ownership_lists_nothing(self):
+		"""No issue entries to read the tier from: say nothing rather than guess a difference."""
+		msg = self._throw(
+			pool=[],
+			warehouse={"B-CUST": (50.0, self.CUST1)},
+			issued=[],
+		)
+		self.assertNotIn("B-CUST", msg)
+		self.assertNotIn("No further metal", msg)
+		self.assertIn("Only 0.0 of metal", msg)
+
+	def test_batch_names_are_html_escaped(self):
+		msg = self._throw(
+			pool=[("B<1>", 6.0)],
+			warehouse={"B<1>": (6.0, self.REG)},
+			issued=["B<1>"],
+		)
+		self.assertIn("B&lt;1&gt;: 6.0", msg)
+		self.assertNotIn("B<1>", msg)

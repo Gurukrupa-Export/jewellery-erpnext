@@ -12,6 +12,7 @@ from frappe.query_builder import Criterion, CustomFunction
 from frappe.query_builder.functions import IfNull, Max, Sum
 from frappe.utils import (
 	cint,
+	cstr,
 	flt,
 	get_datetime,
 	now,
@@ -23,6 +24,12 @@ from frappe.utils import (
 from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils import (
 	carry_rates_from_source_batches,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
+	bold,
+	enforcing,
+	report,
+	same,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	get_available_qty_pcs_for_mop_item,
 	get_current_mop_balance_rows,
@@ -30,11 +37,13 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	get_last_mop_index,
 	get_mop_transfer_pcs_rows,
 	get_mwo_balance_rows,
+	get_operation_owners,
 )
 from jewellery_erpnext.refining.constants import BATCH_TYPE_UNUSED
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	clamp_negative_balance,
+	get_doc_values,
 	set_values_in_bulk,
 	update_existing,
 )
@@ -123,10 +132,17 @@ class ManufacturingOperation(Document):
 		if self.is_new():
 			return
 
+		# A desk / API save must not reopen an operation the work order has moved past: that
+		# recreates two "current" operations. Internal writers set flags.ignore_validation
+		# (returned above) or write with set_value, so they never reach this check.
+		from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard import (
+			validate_manual_reopen,
+		)
 		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
 			validate_operation_hold,
 		)
 
+		validate_manual_reopen(self)
 		# Hold here is the PMO's (Hold / Open / Close), not the timer's "On Hold".
 		validate_operation_hold(self)
 
@@ -171,6 +187,40 @@ class ManufacturingOperation(Document):
 		ignored_department = [row.department for row in ignored_department]
 		if self.operation in ignored_department:
 			frappe.throw(_("Customer not requireed this operation"))
+
+		if self.manufacturing_work_order:
+			if (
+				self.department == "Computer Aided Designing - GEPL"
+				or self.department == "Computer Aided Manufacturing - GEPL"
+			):
+				item = frappe.get_doc("Item", self.item_code)
+				existing_row = (
+					item.custom_cam_weight_detail[0]
+					if item.custom_cam_weight_detail
+					else None
+				)
+				if existing_row:
+					existing_row.cad_numbering_file = self.cad_numbering_file
+					existing_row.support_cam_file = self.support_cam_file
+					existing_row.platform_wt = self.platform_wt
+					existing_row.rpt_wt_issue = self.rpt_wt_issue
+					existing_row.rpt_wt_receive = self.rpt_wt_receive
+					existing_row.estimated_rpt_wt = self.estimated_rpt_wt
+					existing_row.rpt_wt_loss = self.rpt_wt_loss
+				else:
+					item.append(
+						"custom_cam_weight_detail",
+						{
+							"cad_numbering_file": self.cad_numbering_file,
+							"support_cam_file": self.support_cam_file,
+							"platform_wt": self.platform_wt,
+							"rpt_wt_issue": self.rpt_wt_issue,
+							"rpt_wt_receive": self.rpt_wt_receive,
+							"estimated_rpt_wt": self.estimated_rpt_wt,
+							"rpt_wt_loss": self.rpt_wt_loss,
+						},
+					)
+				item.save()
 
 	def on_update(self):
 		self.attach_cad_cam_file_into_item_master()  # To set MOP doctype CAD-CAM Attachment's & respective details into Item Master.
@@ -910,8 +960,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 	if not pmo_det.qty:
 		frappe.throw(f"{pmo_det.name} : Have {pmo_det.qty} Cannot Create Stock Entry")
 
-	get_item_doc = frappe.get_doc("Item", pmo_det.item_code)
-	if get_item_doc.has_serial_no == 0:
+	# A missing Item reads as falsy, so it still fails here as it did under get_doc.
+	if not frappe.get_cached_value("Item", pmo_det.item_code, "has_serial_no"):
 		frappe.throw(
 			f"The Item {pmo_det.name} does not have Serial No plese check item master"
 		)
@@ -1970,6 +2020,7 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	if new_bom.customer and not gemstone_price_list_type:
 		frappe.throw(_("Gemstone Price list type not mentioned into customer"))
 
+	se_qty_pcs_totals = {}
 	for item in data:
 		item_row = frappe.get_doc("Item", item["item_code"])
 		# Robust category detection consistent with PMO and SNC
@@ -2006,27 +2057,36 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 				row[atrribute_name] = attribute.attribute_value
 				# frappe.throw(f"{attribute.attribute}")
 				if attribute.attribute == "Diamond Sieve Size":
-					sieve_size_range = frappe.db.get_value(
-						"Attribute Value", attribute.attribute_value, "sieve_size_range"
+					# One read of the sieve size's Attribute Value instead of three.
+					sieve = (
+						frappe.db.get_value(
+							"Attribute Value",
+							attribute.attribute_value,
+							["sieve_size_range", "diameter", "weight_in_cts"],
+							as_dict=True,
+						)
+						or frappe._dict()
 					)
-					sieve_size_mm = frappe.db.get_value(
-						"Attribute Value", attribute.attribute_value, "diameter"
-					)
-					weight_per_pcs = frappe.db.get_value(
-						"Attribute Value", attribute.attribute_value, "weight_in_cts"
-					)
+					sieve_size_range = sieve.sieve_size_range
+					sieve_size_mm = sieve.diameter
+					weight_per_pcs = sieve.weight_in_cts
 					if attribute.attribute_value.startswith("+"):
 						row["weight_per_pcs"] = weight_per_pcs
 					elif "MM" in attribute.attribute_value:
-						stock_entry_details = frappe.db.sql(
-							"""
-							SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
-							FROM `tabStock Entry Detail`
-							WHERE parent = %s
-						""",
-							(item.get("parent")),
-							as_dict=True,
-						)
+						# Every diamond row of the same Stock Entry needs the same totals: sum
+						# them once per parent instead of once per row.
+						se_parent = item.get("parent")
+						if se_parent not in se_qty_pcs_totals:
+							se_qty_pcs_totals[se_parent] = frappe.db.sql(
+								"""
+								SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
+								FROM `tabStock Entry Detail`
+								WHERE parent = %s
+							""",
+								(se_parent),
+								as_dict=True,
+							)
+						stock_entry_details = se_qty_pcs_totals[se_parent]
 						# SQL SUM() returns NULL (-> None) when no detail rows match; flt() keeps
 						# the division operands numeric so None/None can't raise TypeError.
 						row["total_qty"] = (
@@ -3953,18 +4013,66 @@ def get_linked_stock_entries(mwo, department):
 	)
 
 
+def _sres_on_foreign_operations(sres, manufacturing_work_order):
+	"""The reservations in ``sres`` whose operation belongs to ANOTHER work order.
+
+	THE one rule Make Receive Entry applies on both sides: ``get_make_receive_entry_rows``
+	leaves these reservations out of the popup and ``create_mr_wo_stock_entry`` refuses them,
+	so the two cannot disagree -- they once did, about availability, when each resolved it its
+	own way. The Receive Unused/Loose Material twin reaches both through
+	``get_make_scrap_entry_rows`` and ``create_scrap_wo_stock_entry``. Both sides also read
+	the guard's kill switch the same way (``mwo_mop_link.enforcing``).
+
+	Why: an Employee IR row once paired an operation with a sibling's work order, so the Stock
+	Entry it injected -- and the reservation that entry created -- carried the sibling's MWO
+	next to the right operation. Make Receive Entry lists reservations by MWO only, and the
+	sibling consumed it: the cast metal came out of the wrong half and the ledgers of both
+	halves ended crossed. The operation is the anchor, so a reservation whose operation
+	another work order owns is that work order's material, whatever MWO it is keyed to.
+
+	Only a PROVEN foreign owner counts. A reservation that names an earlier operation of the
+	same work order is normal (the stamp is written once and not moved on handoff), and one
+	whose operation is blank, deleted or has no work order cannot be judged -- refusing it
+	would strand really reserved stock behind a missing label.
+
+	Returns ``{sre_name: (operation, owning work order)}`` from a single owner lookup.
+	"""
+	sres = list(sres or ())
+	owners = get_operation_owners(sre.get("manufacturing_operation") for sre in sres)
+	foreign = {}
+	for sre in sres:
+		mop = cstr(sre.get("manufacturing_operation")).strip()
+		owner = owners.get(mop) if mop else None
+		if owner and not same(owner, manufacturing_work_order):
+			foreign[sre.get("name")] = (mop, owner)
+	return foreign
+
+
+def _foreign_sre_message(sre_name, mop, owner, manufacturing_work_order):
+	return _(
+		"Stock Reservation Entry {0} is keyed to work order {1} but reserves the material of "
+		"operation {2}, which belongs to work order {3}. Receiving it here would consume the "
+		"other work order's reservation; ask Central to correct the reservation."
+	).format(bold(sre_name), bold(manufacturing_work_order), bold(mop), bold(owner))
+
+
 @frappe.whitelist()
 def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	"""Return rows for the Make Receive Entry dialog, sourced from active
 	Stock Reservation Entry rows linked to the MOP's Manufacturing Work Order.
 
-	Returns a dict ``{"rows": [...], "skipped": [...], "active_sre_count": N}``
-	so the JS dialog can distinguish:
+	Returns a dict ``{"rows": [...], "skipped": [...], "active_sre_count": N,
+	"excluded": [...]}`` so the JS dialog can distinguish:
 
 	  * No active SRE at all (active_sre_count == 0).
 	  * Active SRE but every row consumed by loss / no MOP balance left
 	    (rows == [], skipped non-empty with reason="mop_zero_balance").
 	  * Actionable rows present.
+
+	``excluded`` lists reservations keyed to this work order whose operation belongs to
+	another one (see ``_sres_on_foreign_operations``). They are left out before anything
+	else is derived from the list -- they count in neither ``active_sre_count`` nor any
+	balance -- and an orange message names them, since the dialog knows nothing of them.
 
 	Available qty is the SRE's own remaining (reserved_qty - delivered_qty);
 	we do NOT subtract previous Material Receive Stock Entries because partial
@@ -3974,7 +4082,11 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 	available_to_receive_qty = sre_remaining; ``create_mr_wo_stock_entry``
 	already silences the MOP cap when ``mop_data_present`` is False.
 	"""
-	mo = frappe.get_doc("Manufacturing Operation", manufacturing_operation)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		manufacturing_operation,
+		["department", "manufacturing_work_order"],
+	)
 
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
@@ -3995,7 +4107,7 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		)
 
 	precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
-	tolerance = _float_tolerance(precision)
+	tolerance = _receive_tolerance(precision)
 
 	# MWO-scoped fetch: every active SRE under this Manufacturing Work
 	# Order, regardless of which MOP it was created against. ERPNext's SRE
@@ -4028,6 +4140,40 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 			"manufacturing_operation",
 		],
 	)
+
+	# A reservation whose operation another work order owns is not this work order's to
+	# receive -- the same rule create_mr_wo_stock_entry refuses by, through the same helper.
+	# Dropped here, before any key, balance, PCS split or count is derived from the list. In
+	# the guard's warn mode it stays, and the validator logs it when it is received.
+	excluded = []
+	foreign_sres = _sres_on_foreign_operations(sres, mo.manufacturing_work_order)
+	if foreign_sres and enforcing():
+		excluded = [
+			{
+				"stock_reservation_entry": sre.name,
+				"item_code": sre.item_code,
+				"warehouse": sre.warehouse,
+				"manufacturing_operation": foreign_sres[sre.name][0],
+				"operation_work_order": foreign_sres[sre.name][1],
+				"reason": "operation_of_another_work_order",
+			}
+			for sre in sres
+			if sre.name in foreign_sres
+		]
+		sres = [sre for sre in sres if sre.name not in foreign_sres]
+		frappe.msgprint(
+			"<br>".join(
+				_foreign_sre_message(
+					row["stock_reservation_entry"],
+					row["manufacturing_operation"],
+					row["operation_work_order"],
+					mo.manufacturing_work_order,
+				)
+				for row in excluded
+			),
+			title=_("Reservation Of Another Work Order Left Out"),
+			indicator="orange",
+		)
 
 	# Batch the already-received aggregations: ONE SQL per metric covering
 	# every (item_code, s_warehouse) referenced by the SREs, instead of
@@ -4112,16 +4258,13 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		else:
 			all_keys.add((s.item_code, None))
 
-	# ONE balance map for every line, MWO-scoped, keyed (item_code, batch_no).
-	# There is deliberately no manufacturing_operation component: the underlying
-	# ``qty_after_transaction_batch_based`` is an MWO-wide running sum stamped
-	# with whichever operation wrote it, so it carries no per-operation meaning
-	# (see ``get_mwo_balance_rows``). Reading it per-MOP returned a snapshot
-	# frozen at that operation's last write — which is how this popup came to
-	# show a balance its own server-side validator then rejected: on handoff the
-	# source operation is zeroed and the destination carries the balance
-	# forward, while the SRE keeps pointing at the operation it was created
-	# against. ``create_mr_wo_stock_entry`` MUST build this map the same way.
+	# ONE balance map for every line, MWO-scoped, keyed (item_code, batch_no): the
+	# latest row across the work order's own operations (see ``get_mwo_balance_rows``).
+	# There is deliberately no manufacturing_operation component: on handoff the source
+	# operation is zeroed and the destination carries the balance forward, while the SRE
+	# keeps pointing at the operation it was created against. Reading per-MOP is how this
+	# popup came to show a balance its own server-side validator then rejected.
+	# ``create_mr_wo_stock_entry`` MUST build this map the same way.
 	mop_log_balance_map: dict[tuple, dict] = {
 		(row.get("item_code"), row.get("batch_no")): row
 		for row in get_mwo_balance_rows(mo.manufacturing_work_order, keys=all_keys)
@@ -4427,6 +4570,7 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		"rows": rows,
 		"skipped": skipped,
 		"active_sre_count": len(sres),
+		"excluded": excluded,
 	}
 
 
@@ -4441,12 +4585,31 @@ def _float_tolerance(precision=None):
 	return 10**-precision if precision else 0.0001
 
 
+def _receive_tolerance(precision=None):
+	"""Tolerance for the Make Receive Entry quantity checks: half a unit at the
+	float precision (0.0005 at precision 3).
+
+	``_float_tolerance`` is a FULL unit, which equals the smallest quantity the
+	system can hold, so a real 0.001 g reservation compared as zero
+	(``0.001 <= 0.001``) and the popup silently dropped it ("no receivable MOP
+	balance"), the validator accepted a 0.001 over-receive, and a 0.001 leftover
+	got no replacement SRE. Half a unit still absorbs binary float noise.
+	Employee IR loss handling keeps ``_float_tolerance``: its one-unit slack is
+	intentional.
+	"""
+	if precision is None:
+		precision = cint(
+			frappe.db.get_single_value("System Settings", "float_precision")
+		)
+	return 0.5 * 10**-precision if precision else 0.0001
+
+
 def _is_positive_qty(qty, tolerance=None):
 	"""True iff qty is strictly greater than the float tolerance.
 	Centralised so every zero-or-near-zero check uses the same rule and
 	never falls into the "Available Qty to Reserve is required" trap."""
 	if tolerance is None:
-		tolerance = _float_tolerance()
+		tolerance = _receive_tolerance()
 	return flt(qty) > tolerance
 
 
@@ -4475,7 +4638,7 @@ def _build_replacement_sre(original_sre, remaining_qty, sb_remaining=None):
 		get_available_qty_to_reserve,
 	)
 
-	tolerance = _float_tolerance()
+	tolerance = _receive_tolerance()
 
 	# Filter batch rows once; we use the filtered list for both the SRE check
 	# and the actual append loop to keep them in lockstep.
@@ -4601,7 +4764,17 @@ def create_mr_wo_stock_entry(
 	if not mo_name:
 		frappe.throw(_("Manufacturing Operation is required"))
 
-	mo = frappe.get_doc("Manufacturing Operation", mo_name)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		mo_name,
+		[
+			"name",
+			"status",
+			"department",
+			"manufacturing_order",
+			"manufacturing_work_order",
+		],
+	)
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
 	if mo.status == "Finished":
@@ -4633,7 +4806,7 @@ def create_mr_wo_stock_entry(
 		frappe.throw(_("No warehouse found for warehouse type Raw Material"))
 
 	precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
-	tolerance = _float_tolerance(precision)
+	tolerance = _receive_tolerance(precision)
 
 	# ONE MWO-wide balance map shared by every row, built exactly the way
 	# `get_make_receive_entry_rows` builds the popup's — same function, same
@@ -4701,6 +4874,25 @@ def create_mr_wo_stock_entry(
 					"Row {0}: Stock Reservation Entry {1} does not belong to "
 					"this Manufacturing Work Order"
 				).format(row.get("idx") or "?", sre_name)
+			)
+		# Keyed to this work order is not enough: the popup's own rule, through the same
+		# helper, refuses a reservation whose operation another work order owns. The popup
+		# never offers one, so this catches a stale dialog or a direct call. Warn mode logs
+		# it and lets the receive through, exactly as the popup then lists it.
+		foreign_sre = _sres_on_foreign_operations([sre], mo.manufacturing_work_order)
+		if foreign_sre:
+			mop, owner = foreign_sre[sre.name]
+			report(
+				[
+					_("Row {0}: {1}").format(
+						row.get("idx") or "?",
+						_foreign_sre_message(
+							sre.name, mop, owner, mo.manufacturing_work_order
+						),
+					)
+				],
+				doc=frappe._dict(doctype="Stock Reservation Entry", name=sre.name),
+				title=_("Reservation Of Another Work Order"),
 			)
 
 		# Authoritative SRE-side remaining qty.
@@ -5912,6 +6104,15 @@ def update_new_mop_wtg(
 		return
 
 	# Build (item, batch) → loss bucket map filtered to this Receive row.
+	#
+	# Keyed on the Employee IR row's OWN labels (operation, work order), never on a MOP Log
+	# stamp: book_metal_loss copies both from the operation row into employee_loss_details,
+	# and manual loss rows are booked against an operation row's pair. Stamping the new rows
+	# with this operation's own work order (below) therefore does not change which loss is
+	# applied, and once the IR row's work order is checked against its operation the
+	# work-order half of the key is redundant. (A manual loss row pairing an operation with a
+	# DIFFERENT row's work order matches neither row and is not applied here, while its
+	# Process Loss entry still posts -- that pair has to be refused where the IR rows are.)
 	loss_map: dict = {}
 	if employee_ir_doc is not None and employee_ir_operation_row is not None:
 		full_loss_map = get_employee_ir_loss_map(employee_ir_doc) or {}
@@ -6121,7 +6322,11 @@ def update_new_mop_wtg(
 		)
 		mop_log.to_warehouse = to_warehouse if to_warehouse else log.to_warehouse
 		mop_log.manufacturing_operation = self.name
-		mop_log.manufacturing_work_order = log.manufacturing_work_order
+		# The NEW operation's own work order, never the source row's stamp: copying it
+		# carried a sibling's label from a mis-paired receive onto every successor, and the
+		# work order's own Make Receive / EOD readers then lost the balance to the sibling.
+		# MOPLog.validate derives the same owner; writing it here keeps the writer honest.
+		mop_log.manufacturing_work_order = self.manufacturing_work_order
 		mop_log.serial_and_batch_bundle = log.serial_and_batch_bundle
 		mop_log.is_synced = 0
 		# flow_index = 0: baseline + loss are part of the new MOP's initial
