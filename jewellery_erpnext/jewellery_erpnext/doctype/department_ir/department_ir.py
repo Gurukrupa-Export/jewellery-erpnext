@@ -11,6 +11,9 @@ from frappe.query_builder import CustomFunction
 from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import cint, flt, get_datetime
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.default_manufacturer import (
+	set_default_manufacturer,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events import current_operation_guard
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
 	block_closed_mwo_operations,
@@ -61,6 +64,8 @@ class DepartmentIR(Document):
 		# EOD / reconciliation-window refusal (begin_attempt).
 		current_operation_guard.begin_attempt(self)
 		current_operation_guard.on_before_insert(self)
+		# Before Frappe names the document from its Manufacturer (Department-IR-.manufacturer.-...).
+		set_default_manufacturer(self)
 
 	def on_update(self):
 		# Terminal NOWAIT re-check that no Employee Issue draft holds these work orders.
@@ -75,6 +80,7 @@ class DepartmentIR(Document):
 		# `docstatus != 1`, so none of it runs at submit. The guard also runs before
 		# validate_and_update_gross_wt_from_mop writes the previous MOP.
 		current_operation_guard.on_before_validate(self)
+		set_default_manufacturer(self)
 		# A row that arrived with only its operation gets that operation's own work order (an
 		# insert without link validation skips fetch_from), so validate_allowed_operation, the
 		# repairing check and validate_mwo below judge it. A row naming ANOTHER work order is the
