@@ -11,6 +11,7 @@ booked a customer's metal as company scrap and the batch minted off that row inh
 Mocked/pure-logic style (see test_sample_goods_guard.py): SimpleNamespace fake docs, no DB.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import frappe
@@ -439,3 +440,128 @@ class TestOwnershipGuardCoversRepack(IntegrationTestCase):
 			"Material Receipt",
 		):
 			self.assertIsNone(ro.validate_loss_ownership_carried(self._se(se_type)))
+
+
+_LSE = "jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.loss_stock_entry"
+
+
+class _LossRow:
+	"""An Employee IR loss detail row as ``_build_combined_loss_se`` reads it."""
+
+	def __init__(self, item_code, batch_no):
+		self.item_code = item_code
+		self.batch_no = batch_no
+		self.manufacturing_operation = "MOP-TEST"
+		self.pcs = None
+		self.stock_uom = "Gram"
+
+
+def _pending(row, inventory_type, customer):
+	return {
+		"row": row,
+		"qty": 0.001,
+		"mwo": "MWO-TEST",
+		"s_warehouse": "Karigar RM - T",
+		"t_warehouse": "Karigar RM - T",
+		"loss_item": "M-G-22KT-91.75-Y-L",
+		"inventory_type": inventory_type,
+		"customer": customer,
+	}
+
+
+class TestProcessLossHeaderVoucherType(IntegrationTestCase):
+	"""EMP-IR-Labh-2026-84172: one 0.001 g loss row on a customer's Customer Repair batch made
+	the combined Process Loss SE copy "Customer Repair" onto its header, and
+	validate_customer_voucher then rejected every batch item ("Batch items not allowd in this
+	Customer Voucher Type"), so the whole Receive could never submit. The header stays blank;
+	the scrap batch takes its voucher type from its own source batch instead."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _build(self, voucher_type):
+		from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
+			loss_stock_entry as lse,
+		)
+
+		eir = MagicMock(
+			company="KG GK Jewellers Private Limited",
+			department="Model Making - T",
+			subcontracting="No",
+			employee="EMP-T",
+		)
+		eir.name = "EMP-IR-TEST"
+		pending = [
+			_pending(_LossRow("M-G-22KT-91.75-Y", "REG-BATCH"), "Regular Stock", None),
+			_pending(
+				_LossRow("M-G-22KT-91.75-Y", "REPAIR-BATCH"),
+				"Customer Goods",
+				"GJCU0009",
+			),
+		]
+
+		def get_value(doctype, name, field, *args, **kwargs):
+			if doctype == "Batch" and field == "custom_customer_voucher_type":
+				return voucher_type
+			if doctype == "Manufacturing Work Order":
+				return "PMO-TEST"
+			return None
+
+		def new_doc(_doctype):
+			se = _FakeSE(stock_entry_type=None)
+			se.customer_voucher_type = None  # a new Stock Entry's default
+			return se
+
+		fake_frappe = MagicMock()
+		fake_frappe.new_doc.side_effect = new_doc
+		fake_frappe.db.get_value.side_effect = get_value
+		with patch(f"{_LSE}.frappe", fake_frappe), patch(f"{_LSE}._stamp_loss_tree"):
+			return lse._build_combined_loss_se(eir, pending)
+
+	def test_customer_repair_batch_leaves_header_blank(self):
+		se = self._build("Customer Repair")
+		self.assertFalse(getattr(se, "customer_voucher_type", None))
+		# Both loss pairs are still built, and the repair pair keeps its owner.
+		self.assertEqual(len(se.items), 4)
+		repair_produce = se.items[3]
+		self.assertEqual(repair_produce["inventory_type"], "Customer Goods")
+		self.assertEqual(repair_produce["customer"], "GJCU0009")
+
+	def test_other_voucher_types_also_leave_header_blank(self):
+		for voucher_type in ("Customer Subcontracting", "Customer Sample Goods"):
+			with self.subTest(voucher_type=voucher_type):
+				self.assertFalse(
+					getattr(self._build(voucher_type), "customer_voucher_type", None)
+				)
+
+	def test_built_entry_passes_customer_voucher_validation(self):
+		from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.inventory_utils import (
+			validate_customer_voucher,
+		)
+
+		se = self._build("Customer Repair")
+		se.items = [SimpleNamespace(**row) for row in se.items]
+		# Every loss item is batched; with the old "Customer Repair" header this threw
+		# "Batch items not allowd in this Customer Voucher Type".
+		with patch(
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events."
+			"inventory_utils.frappe.db.get_value",
+			return_value=1,
+		):
+			validate_customer_voucher(se)
+
+	def test_scrap_batch_still_marked_from_its_source_batch(self):
+		from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events import (
+			utils as batch_utils,
+		)
+
+		scrap = MagicMock(reference_name="MAT-STE-TEST", custom_customer="GJCU0009")
+		scrap.name = "SCRAP-BATCH"
+		fake_frappe = MagicMock()
+		fake_frappe.db.get_all.return_value = ["REPAIR-BATCH"]
+		fake_frappe.db.get_value.return_value = "Customer Repair"
+		with patch.object(batch_utils, "frappe", fake_frappe):
+			self.assertEqual(
+				batch_utils._source_batch_voucher_type(scrap), "Customer Repair"
+			)
