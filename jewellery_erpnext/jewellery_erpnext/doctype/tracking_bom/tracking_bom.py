@@ -6,6 +6,10 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import flt
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	zero_bom_values,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	get_diamond_rate,
 	get_gemstone_rate,
@@ -111,6 +115,12 @@ class TrackingBom(Document):
 
 	def calculate_rates(self):
 		"""Calculate all pricing: gold, diamond, gemstone, making charges, totals."""
+		if is_demo_customer(self.customer):
+			# Demo customer: the piece carries no value, so nothing is priced (and no price
+			# master is needed). The Quotation row rate built from these totals becomes 0.
+			zero_bom_values(self)
+			return
+
 		# Calculate gold/metal rate
 		gold_amount = get_gold_rate(self)
 		self.gold_bom_amount = gold_amount

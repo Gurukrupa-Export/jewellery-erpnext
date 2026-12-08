@@ -24,6 +24,11 @@ from frappe.utils import (
 from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils import (
 	carry_rates_from_source_batches,
 )
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	is_demo_pmo,
+	zero_bom_values,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
 	bold,
 	enforcing,
@@ -939,6 +944,10 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 	pmo = frappe.db.get_value(
 		"Manufacturing Work Order", doc.manufacturing_work_order, "manufacturing_order"
 	)
+	# Demo customer's piece: received into stock at 0 with no labour / Purchase Invoice cost on
+	# it, so it moves no other stock's valuation. The raw material it consumes still leaves at
+	# its own rate; that value goes to the rows' expense (Stock Adjustment) account.
+	demo_piece = is_demo_pmo(pmo)
 	pmo_det = frappe.db.get_value(
 		"Parent Manufacturing Order",
 		pmo,
@@ -1157,6 +1166,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 			"custom_gross_wt": doc.total_weight,
 		},
 	)
+	if demo_piece:
+		se.items[-1].allow_zero_valuation_rate = 1
 
 	if not hasattr(frappe.local, "snc_pmo_cache"):
 		frappe.local.snc_pmo_cache = {}
@@ -1190,7 +1201,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 
 	pmo_cache = frappe.local.snc_pmo_cache[pmo]
 
-	for parent in pmo_cache["missing_pi_parents"]:
+	# A demo piece carries no Purchase Invoice cost, so a missing invoice doesn't block it.
+	for parent in [] if demo_piece else pmo_cache["missing_pi_parents"]:
 		msg = _("Purchase Invoice is NOT created for {0}").format(parent)
 		if doc.doctype == "Serial Number Creator":
 			frappe.msgprint(msg)
@@ -1280,6 +1292,11 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 		desc = row.get("description") or row.get("manufacturing_operation")
 		if desc:
 			operation_descriptions.append(desc)
+
+	if demo_piece:
+		# No additional cost: ERPNext would spread it over the zero-rated finished row.
+		total_operating_cost = 0
+		pi_expense = 0
 
 	if total_operating_cost > 0:
 		se.append(
@@ -2017,7 +2034,8 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	ref_gemstone_price_list_type = frappe.db.get_value(
 		"Customer", ref_customer, "custom_gemstone_price_list_type"
 	)
-	if new_bom.customer and not gemstone_price_list_type:
+	demo_bom = is_demo_customer(new_bom.customer)
+	if new_bom.customer and not gemstone_price_list_type and not demo_bom:
 		frappe.throw(_("Gemstone Price list type not mentioned into customer"))
 
 	se_qty_pcs_totals = {}
@@ -3601,6 +3619,10 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 			flt(row.se_rate) * flt(row.quantity)
 			for row in new_bom.get("other_detail", [])
 		)
+
+	if demo_bom:
+		# Demo customer: the finished piece's BOM carries no value (weights are kept).
+		zero_bom_values(new_bom)
 
 	new_bom.insert(ignore_mandatory=True, ignore_links=True)
 	new_bom.submit()
