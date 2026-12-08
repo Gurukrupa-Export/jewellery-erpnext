@@ -294,6 +294,12 @@ class _SIBase(IntegrationTestCase):
 		# cached; the mock then only has to stand in for the lookups the tests actually
 		# want to suppress. Same failure 0b4e638d fixed in the refining suite.
 		frappe.get_system_settings("rounding_method")
+		# Not a demo customer. The real check loads the Customer meta (and the flag) through
+		# frappe.db, which in a cold process would consume the tests' get_value side_effect
+		# lists. test_demo_customer covers the demo path.
+		patcher = patch.object(si_events, "is_demo_customer", return_value=False)
+		patcher.start()
+		self.addCleanup(patcher.stop)
 
 
 class TestSoGoldRateChanged(_SIBase):
