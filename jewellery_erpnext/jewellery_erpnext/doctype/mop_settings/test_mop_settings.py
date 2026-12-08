@@ -3831,7 +3831,7 @@ class TestEodPlansFromTheOperationBalance(IntegrationTestCase):
 		)
 		with patch(_BALANCE_READER, return_value=canonical), patch(
 			f"{_MOD}._mwo_realized_by_artifact", return_value=None
-		), patch(f"{_MOD}._open_non_pointer_operations", return_value=(mop, [])), patch(
+		), patch(f"{_MOD}._find_last_operation", return_value=mop_data_list[0]), patch(
 			f"{_MOD}._preload_sre_warehouse_map", return_value=sre_map or {}
 		), patch(f"{_MOD}._preload_active_sre_warehouse_map", return_value=live), patch(
 			f"{_MOD}._eod_physical_batch_qty",
