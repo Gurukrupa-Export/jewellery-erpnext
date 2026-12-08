@@ -29,6 +29,18 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority 
 	loss_rank,
 	tiered_allocate,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
+	block_closed_mwo_operations,
+	without_closed_mwo_operations,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.cad_cam_receive import (
+	cad_cam_values_for_operation,
+	get_receive_detail_fields,
+	get_receive_details_type,
+	sync_item_master_for_receive,
+	validate_cad_cam_receive_details,
+	validate_cad_cam_required_on_submit,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.employee_ir_utils import (
 	get_po_rates,
 )
@@ -121,6 +133,7 @@ class EmployeeIR(Document):
 			},
 			["name", "gross_wt"],
 		)
+		records = without_closed_mwo_operations(records)
 		self.employee_ir_operations = []
 		if records:
 			for row in records:
@@ -128,12 +141,39 @@ class EmployeeIR(Document):
 					"employee_ir_operations", {"manufacturing_operation": row.name}
 				)
 
+	def before_save(self):
+		self.set_parent_manufacturing_order_count()
+
+	def set_parent_manufacturing_order_count(self):
+		# The rows carry no PMO of their own: read it off each row's work order (fetched
+		# from its operation during validate). Rebuilt from the whole table each time, so
+		# added, edited and deleted rows all count.
+		work_orders = {
+			row.manufacturing_work_order
+			for row in self.employee_ir_operations
+			if row.manufacturing_work_order
+		}
+		pmos = (
+			frappe.get_all(
+				"Manufacturing Work Order",
+				filters={"name": ["in", list(work_orders)]},
+				pluck="manufacturing_order",
+			)
+			if work_orders
+			else []
+		)
+		self.parent_manufacturing_order_count = len({pmo for pmo in pmos if pmo})
+
 	def before_submit(self):
+		# An insert-and-submit (REST, docstatus=1) runs before_submit instead of before_save.
+		self.set_parent_manufacturing_order_count()
 		if self.type == "Issue":
 			self.issue_submitted_on = now_datetime()
 			validate_casting_group_complete(self)
 		else:
 			validate_employee_ir_receive_delay(self)
+			# The CAD / CAM fields are required on submit only; a draft may hold them empty.
+			validate_cad_cam_required_on_submit(self)
 
 	def on_submit(self):
 		# Runs before validate_loss_tables_required so that when the blanket
@@ -184,6 +224,7 @@ class EmployeeIR(Document):
 		validate_duplication_and_gr_wt(self)
 
 	def validate(self):
+		block_closed_mwo_operations(self, "employee_ir_operations")
 		# self.validate_gross_wt()
 		# self.validate_main_slip()
 		# self.update_main_slip()
@@ -210,6 +251,7 @@ class EmployeeIR(Document):
 		validate_casting_tree(self)
 		validate_casting_receive(self)
 		validate_finding_repack(self)
+		validate_cad_cam_receive_details(self)
 		self.validate_fg_bom_fields()
 		self.set_repeat_receive_flag()
 
@@ -362,10 +404,22 @@ class EmployeeIR(Document):
 			)
 		if not (to_warehouse and from_warehouse):
 			frappe.throw(_("To Warehouse or From Warehouse not available"))
+		# Stamped with the operation: frappe.db.set_value skips the fetch_from, and the
+		# operation's CAD / CAM fields show off this flag while the work is in progress.
+		receive_details_type = (
+			None if cancel else get_receive_details_type(self.operation)
+		)
+		receive_detail_fields = (
+			None
+			if cancel or not receive_details_type
+			else ",".join(get_receive_detail_fields(self.operation))
+		)
 		for row in self.employee_ir_operations:
 			values.update(
 				{
 					"operation": operation,
+					"receive_details_type": receive_details_type,
+					"receive_detail_fields": receive_detail_fields,
 					"rpt_wt_issue": row.rpt_wt_issue,
 					"start_time": start_time,
 				}
@@ -723,9 +777,14 @@ class EmployeeIR(Document):
 				res["rpt_wt_receive"] = row.rpt_wt_receive
 				res["rpt_wt_loss"] = flt(row.rpt_wt_receive - issue_wt, 3)
 
+			# CAD / CAM details entered on the row (cleared again on cancel).
+			res.update(cad_cam_values_for_operation(self, row, cancel=cancel))
+
 			frappe.db.set_value(
 				"Manufacturing Operation", row.manufacturing_operation, res
 			)
+			if res.get("receive_details_type") and not cancel:
+				sync_item_master_for_receive(row.manufacturing_operation)
 
 			if time_log_args and not cancel:
 				batch_add_time_logs(self, time_log_args)

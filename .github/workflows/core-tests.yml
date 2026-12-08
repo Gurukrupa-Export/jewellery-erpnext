@@ -52,6 +52,8 @@ jobs:
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Sketch Order Form"
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Department IR"
           bench --site test_site run-tests --app jewellery_erpnext --doctype "Employee IR"
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.test_cad_cam_receive
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_parent_manufacturing_order_count
 
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_quotation
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_sales_order
@@ -65,9 +67,19 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_loss_row_ownership
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_supplier_allowed_items
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_purchase_order
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_repair_bom_carry_forward
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_purchase_invoice
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_sales_invoice
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bulk_map
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_reference
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_item
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bom_do_not_explode
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_not_allowed_attribute_values
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_data_export
+          # Added 2026-12-03: test modules that existed but were never listed here.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_loss_gate
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_sales_inventory_dimension
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_backfill_non_stock_entry_dimensions
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_delivery_note_einvoice
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.customization.sales_order.doc_events.test_branch_utils
+          bench --site test_site run-tests --module jewellery_erpnext.gurukrupa_exports.doctype.sketch_order.test_sketch_order

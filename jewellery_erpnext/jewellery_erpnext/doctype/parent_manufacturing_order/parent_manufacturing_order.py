@@ -4,11 +4,16 @@
 import frappe
 from erpnext.controllers.item_variant import create_variant, get_variant
 from frappe import _
+from frappe.model import no_value_fields, table_fields
 from frappe.model.document import Document
 from frappe.model.mapper import get_mapped_doc
 from frappe.query_builder.functions import Max
 from frappe.utils import cint, flt, get_link_to_form
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership import (
+	CUSTOMER_GOODS_INVENTORY_TYPE,
+	pmo_expects_customer_goods,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom import set_item_variant
 from jewellery_erpnext.jewellery_erpnext.doctype.customer_product_tolerance_master.tolerance_utils import (
 	diamond_group_key,
@@ -19,6 +24,14 @@ from jewellery_erpnext.jewellery_erpnext.doctype.customer_product_tolerance_mast
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.mould.doc_events.utils import (
 	get_current_mould_id,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
+	CLOSED_DRAFT_STATE,
+	CLOSED_STATE,
+	HOLD_DRAFT_STATE,
+	HOLD_STATE,
+	on_workflow_state_change,
+	refuse_while_blocked,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
 	custom_override_grades,
@@ -34,7 +47,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.utils import (
 	update_parent_details,
 )
-from jewellery_erpnext.utils import update_existing
+from jewellery_erpnext.utils import get_serial_bom, update_existing
 
 _VARIANT_TO_ITEM_TYPE = {
 	"M": "metal_item",
@@ -264,6 +277,11 @@ def _validate_metal_item_attributes(item_code, row, bom_table):
 		)
 
 
+# What a Hold / Open / Close of the PMO writes besides its state: the reason row and the
+# snapshot, both by the action itself (doc_events/close_open.py).
+STATE_CHANGE_FIELDS = {"workflow_state", "status_reasons", "hold_snapshot"}
+
+
 class ParentManufacturingOrder(Document):
 	def before_save(self):
 		is_new = self.is_new()
@@ -298,6 +316,14 @@ class ParentManufacturingOrder(Document):
 		self.metal_details()
 
 	def before_submit(self):
+		# A held or closed draft is submitted only through its workflow action, which has
+		# already moved the state to Submitted by now; a direct submit still carries the old one.
+		if self.get("workflow_state") == HOLD_DRAFT_STATE:
+			frappe.throw(
+				_("{0} is on Hold: submit it with the Submit action.").format(self.name)
+			)
+		if self.get("workflow_state") == CLOSED_DRAFT_STATE:
+			frappe.throw(_("{0} is Closed and cannot be submitted.").format(self.name))
 		# frappe runs validate + before_submit on submit and skips before_save, so the grade has
 		# to be resolved here too: without it a PMO that reached submit without a stored grade
 		# silently skips the tracking BOM update below.
@@ -436,8 +462,12 @@ class ParentManufacturingOrder(Document):
 					self.custom_tracking_bom,
 					{"reference_doctype": self.doctype, "reference_docname": self.name},
 				)
-		if self.serial_no:
-			if serial_bom := frappe.db.exists("BOM", {"tag_no": self.serial_no}):
+		# The serial's BOM is the BOM of THAT serial -- the one tagged to it (as kggk_prod
+		# always did) -- not whatever the quotation / plan row carried, which for a repair
+		# is usually the item's design BOM. The row's value is kept only when the serial
+		# has no BOM of its own.
+		if serial_bom := get_serial_bom(self.serial_no):
+			if serial_bom != self.serial_id_bom:
 				self.db_set("serial_id_bom", serial_bom)
 
 	def validate(self):
@@ -487,9 +517,66 @@ class ParentManufacturingOrder(Document):
 			}
 		)
 
+	def _state_change_only(self):
+		"""True for a save that only moves the workflow state.
+
+		apply_workflow reloads the PMO and changes nothing but its state, so a Hold, Open or
+		Close carries no edit that the PMO's own validation has to see -- and must not be
+		refused by it: a draft whose Sales Order or Manufacturing Plan has been cancelled since
+		is exactly the one to close. Only saves and updates after submit qualify; a submit
+		always runs the full validation.
+		"""
+		if getattr(self, "_action", None) not in ("save", "update_after_submit"):
+			return False
+		before = self.get_doc_before_save()
+		if not before or before.get("workflow_state") == self.get("workflow_state"):
+			return False
+		for df in self.meta.fields:
+			if df.fieldname in STATE_CHANGE_FIELDS:
+				continue
+			if df.fieldtype in table_fields:
+				rows = [row.name for row in self.get(df.fieldname) or []]
+				if rows != [row.name for row in before.get(df.fieldname) or []]:
+					return False
+			elif df.fieldtype not in no_value_fields:
+				if self.get(df.fieldname) != before.get(df.fieldname):
+					return False
+		return True
+
+	def _validate_links(self):
+		if self._state_change_only():
+			return
+		return super()._validate_links()
+
+	def before_validate(self):
+		if self._state_change_only():
+			self.flags.ignore_validate = True
+			self.flags.ignore_mandatory = True
+
+	def before_update_after_submit(self):
+		if self._state_change_only():
+			self.flags.ignore_mandatory = True
+
+	def on_update(self):
+		on_workflow_state_change(self)
+
 	def on_update_after_submit(self):
+		if self._state_change_only():
+			on_workflow_state_change(self)
+			return
 		update_due_days(self)
 		validate_mfg_date(self)
+		on_workflow_state_change(self)
+
+	def before_cancel(self):
+		# Hold has to be undone (Open) before a cancel, and a Close is final. A cancel through
+		# the API (or Hybrid Cancel) skips the workflow, so it is refused here.
+		if self.get("workflow_state") == HOLD_STATE:
+			frappe.throw(
+				_("{0} is on Hold: Open it before cancelling.").format(self.name)
+			)
+		if self.get("workflow_state") == CLOSED_STATE:
+			frappe.throw(_("{0} is Closed and cannot be cancelled.").format(self.name))
 
 	def on_submit(self):
 		if not self.order_form_type or self.order_form_type == "Order":
@@ -730,14 +817,50 @@ class ParentManufacturingOrder(Document):
 			mr_doc.schedule_date = frappe.utils.nowdate()
 			mr_doc.manufacturing_order = self.name
 			mr_doc.custom_manufacturer = self.manufacturer
-			if (
-				self.customer_gold == "Yes"
-				and self.customer_diamond == "Yes"
-				and self.customer_stone == "Yes"
-				and self.customer_good == "Yes"
-			):
-				mr_doc._customer = self.customer
-				mr_doc.inventory_type = "Customer Goods"
+
+			# OWNERSHIP IS DECIDED PER MATERIAL TYPE, NOT ALL-OR-NOTHING.
+			#
+			# This used to require customer_gold AND customer_diamond AND customer_stone AND
+			# customer_good to all read "Yes", so an order where the customer supplied only the
+			# diamonds -- the ordinary case for a customer-diamond order -- got no ownership stamp
+			# at all and its stones were requested as company stock. Each request carries exactly
+			# one material type, so the flag for THAT type is the one that decides it:
+			# ``_ITEM_TYPE_PREFIX`` already maps the bucket to the same M/F/D/G/O letter
+			# ``VARIANT_CUSTOMER_FLAG`` is keyed on.
+			#
+			# Read off the ``is_customer_*`` checkboxes rather than the Yes/No Data strings beside
+			# them: the checkboxes are the normalised form (``is_customer_diamond_flag`` handles
+			# "yes" as well as "Yes") and they are what every other reader in the app uses --
+			# ``se_utils.get_fifo_batches`` and ``validate_customer_diamond_grade`` among them.
+			customer_owned = pmo_expects_customer_goods(self, prefix)
+
+			# A BOM row ticked ``is_customer_item`` is the customer's even when the order-level
+			# flag is clear, which is how ownership was expressed before the PMO flags existed.
+			# ``cint`` rather than ``== 1``: the BOM stores a Check, but the bucket dicts these
+			# rows are built from also carry the string "0" for other_item.
+			def _row_is_customer_owned(bom_row):
+				return customer_owned or bool(cint(bom_row.get("is_customer_item")))
+
+			# Customer Goods with no customer is worse than no stamp: ``normalize_ownership``
+			# rule 3 silently downgrades it back to Regular Stock, which is how a customer's
+			# stones end up booked as the company's. Refuse to write the half-stamp instead.
+			if not self.customer and any(_row_is_customer_owned(i) for i in val):
+				frappe.throw(
+					_(
+						"{0} requests customer-supplied {1}, but the order has no Customer. "
+						"Material booked as Customer Goods without an owner is booked as the "
+						"company's, so the request cannot be raised."
+					).format(frappe.bold(self.name), item_type.replace("_", " "))
+				)
+
+			if customer_owned:
+				# ``customer``, NOT ``_customer``. Material Request HAS a real ``customer``
+				# field; the leading underscore made this a throwaway Python attribute that
+				# ``get_valid_dict`` dropped, so the header has never once been stamped. Same
+				# bug class as the ``custom_inventory_type`` -> ``inventory_type`` fix on the
+				# rows below, which sat one line away and was found first.
+				mr_doc.customer = self.customer
+				mr_doc.inventory_type = CUSTOMER_GOODS_INVENTORY_TYPE
 			mr_doc.custom_department = frappe.db.get_value(
 				"Warehouse", val[0]["from_warehouse"], "department"
 			)
@@ -758,8 +881,37 @@ class ParentManufacturingOrder(Document):
 							"custom_is_customer_item": i.get("is_customer_item", 0),
 							"custom_sub_setting_type": i.get("sub_setting_type"),
 							"pcs": i.get("pcs"),
-							"custom_inventory_type": "Customer Stock"
-							if i.get("is_customer_item") == 1
+							# ``inventory_type``, NOT ``custom_inventory_type``. Material
+							# Request Item has no field by the latter name -- verified in
+							# tabCustom Field on kg-gk as well as the test site -- and
+							# ``get_valid_dict`` drops unknown child keys without a word, so
+							# this ownership stamp has never once reached the database.
+							# ``custom_is_customer_item`` above IS a real field and did land,
+							# which is why the row looked half-tagged rather than untagged.
+							# "Customer Goods", NOT "Customer Stock". ``inventory_type`` is a
+							# LINK to Inventory Type, so the value has to exist as a record or
+							# the insert hard-throws LinkValidationError. Only kg-gk, alfarsi
+							# and gk were checked, and all three hold exactly two records:
+							# "Customer Goods" and "Regular Stock". "Customer Stock" exists
+							# only on a disposable test site whose fixtures create it.
+							#
+							# This never mattered while the key was ``custom_inventory_type``:
+							# get_valid_dict dropped it before any link check ran. Landing the
+							# stamp makes the value real, so it has to be a real one -- and
+							# "Customer Goods" is what the header stamp above writes on the
+							# parent Material Request, so the header and its rows agree.
+							"inventory_type": CUSTOMER_GOODS_INVENTORY_TYPE
+							if _row_is_customer_owned(i)
+							else None,
+							# The owner has to travel WITH the type. ``inventory_type`` alone is a
+							# half-stamp: the reserve Stock Entry copies both fields off this row
+							# (``doc_events/material_request.create_stock_entry``), and
+							# ``normalize_ownership`` rule 3 turns "Customer Goods, owner unknown"
+							# straight back into Regular Stock -- the customer's stones booked as
+							# the company's. The blank-customer guard above is what lets this be
+							# unconditional.
+							"customer": self.customer
+							if _row_is_customer_owned(i)
 							else None,
 							"description": i["item_code"]
 							if item_type == "gemstone_item"
@@ -776,6 +928,7 @@ class ParentManufacturingOrder(Document):
 
 	@frappe.whitelist()
 	def send_to_customer_for_approval(self):
+		refuse_while_blocked(self.name, _("It cannot be sent for customer approval."))
 		mwo_list = frappe.db.get_all(
 			"Manufacturing Work Order",
 			{"manufacturing_order": self.name, "docstatus": 1},
@@ -833,12 +986,16 @@ def make_manufacturing_order(
 		doc.metal_colour = so_det.get("metal_colour")
 		doc.customer_sample = row.customer_sample
 		doc.customer_voucher_no = row.customer_voucher_no
-		doc.is_customer_gold = 1 if row.customer_gold == "Yes" else 0
+		# All four read the Yes/No text through the SAME case-insensitive helper. Only
+		# is_customer_diamond did, so a plan row saved as "yes" set the diamond flag and
+		# silently cleared the other three -- and a cleared is_customer_gemstone is an order
+		# whose customer's stones get requested as company stock.
+		doc.is_customer_gold = is_customer_diamond_flag(row.customer_gold)
 		# Shared with Manufacturing Plan's own reading of the same string, so the grade the plan
 		# computes for a row and the one this PMO resolves on save agree on the flag.
 		doc.is_customer_diamond = is_customer_diamond_flag(row.customer_diamond)
-		doc.is_customer_gemstone = 1 if row.customer_stone == "Yes" else 0
-		doc.is_customer_material = 1 if row.customer_good == "Yes" else 0
+		doc.is_customer_gemstone = is_customer_diamond_flag(row.customer_stone)
+		doc.is_customer_material = is_customer_diamond_flag(row.customer_good)
 		doc.customer_weight = row.customer_weight
 		doc.repair_type = row.repair_type
 		doc.product_type = row.product_type
@@ -1606,6 +1763,7 @@ def hold_mop(self):
 
 @frappe.whitelist()
 def create_mwo(pmo, doc, reason=None):
+	refuse_while_blocked(pmo, _("No new work order can be created for it."))
 	cad_mwo = frappe.db.get_value(
 		"Manufacturing Work Order", {"manufacturing_order": pmo, "for_cad_cam": 1}
 	)

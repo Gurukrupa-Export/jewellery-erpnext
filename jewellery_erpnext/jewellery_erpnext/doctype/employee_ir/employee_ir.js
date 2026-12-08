@@ -238,6 +238,7 @@ frappe.ui.form.on("Employee IR", {
 									tree_number: tree_number,
 								});
 								frm.refresh_field("employee_ir_operations");
+								fill_estimated_rpt_wt(frm, row);
 								apply_tree_header(frm);
 								load_repeat_flag(frm);
 							}
@@ -537,6 +538,7 @@ function set_html(frm) {
 			<thead>
 				<tr style = "text-align:center">
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Gross WT</th>
+					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Received Gross WT</th>
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Net WT</th>
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Finding WT</th>
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Diamond WT</th>
@@ -549,6 +551,7 @@ function set_html(frm) {
 			{% for item in data %}
 				<tr style = "text-align:center">
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.gross_wt }}</td>
+					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.received_gross_wt }}</td>
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.net_wt }}</td>
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.finding_wt }}</td>
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.diamond_wt }}</td>
@@ -900,4 +903,22 @@ async function validate_employee_ir_wo_limit(frm) {
 			])
 		);
 	}
+}
+
+// CAD receive: pre-fill Estimated RPT WT from the Item. The user can still change it.
+// Off a CAD Receive, or on an operation that does not ask for it, the column is hidden, so
+// there is nothing to fill. An empty list means every field of the type.
+function fill_estimated_rpt_wt(frm, row) {
+	if (frm.doc.type != "Receive" || frm.doc.receive_details_type != "CAD") return;
+	const fields = frm.doc.receive_detail_fields;
+	if (fields && !fields.split(",").includes("estimated_rpt_wt")) return;
+	frappe.call({
+		method: "jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.cad_cam_receive.get_estimated_rpt_wt",
+		args: { manufacturing_operation: row.manufacturing_operation },
+		callback(r) {
+			if (r.message) {
+				frappe.model.set_value(row.doctype, row.name, "estimated_rpt_wt", r.message);
+			}
+		},
+	});
 }

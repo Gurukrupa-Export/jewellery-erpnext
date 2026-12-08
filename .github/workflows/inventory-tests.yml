@@ -59,14 +59,27 @@ jobs:
 
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_mop_weight_recalc
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_snc_submit_guard
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_snc_serial_customer_stamp
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_repack
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_validate_pcs_batch_split
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_batch_rate
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_sample_goods_guard
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_entered_metal_rate
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_row_ownership
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_warehouse_filters
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_customer_gold_receipt
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_make_receive_entry_mop_cap
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_serial_bom_weights
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_weight_totals
+          # PMO customer-goods ownership on Material Requests and Stock Entry rows. Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_company_material_ownership
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_customer_goods_material_requests
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_customer_ownership_guard
+          # Added 2026-12-03: test modules that existed but were never listed here.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.department_ir.tests.test_pc_tagging_stock_sync
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_finding_repack
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_type_restriction
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stamping_no
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_batch_bundle_transfer
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.customization.stock.test_batch_valuation_ledger
