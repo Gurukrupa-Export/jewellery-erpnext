@@ -4022,6 +4022,58 @@ class TestEodPlansFromTheOperationBalance(IntegrationTestCase):
 		self.assertEqual(row["status"], "Synced")
 		self.assertTrue(row["error_message"].startswith("Nothing left to move"))
 
+	def _ne00913(self):
+		# MWO-KGJPL-NE00913-001-7-91.75-Y-03 (MOP-EOD-SYNC-2026-00146): the Department IR
+		# receive left 65.12; MAT-STE-108081 (Material Receive (WORK ORDER), synced) returned
+		# 37.42; the later Employee IR issue carries 27.70 but a LOWER flow_index (1) than the
+		# receive (2), so the gathered (flow_index, creation) pick is the stale 65.12.
+		b, pp, ds = (
+			"KG2F121-MGL229175Y0-83Z3R",
+			"Pre Polish WO - KGJPL",
+			"Diamond Setting WO - KGJPL",
+		)
+		gathered = [
+			_log(
+				name="9kto24bvb9",
+				item_code=self._GOLD,
+				batch_no=b,
+				flow_index=2,
+				creation="2026-12-07 11:17:11",
+				voucher_type="Department IR",
+				qty_after_transaction_batch_based=65.12,
+				to_warehouse=ds,
+			),
+			_log(
+				name="etjtcn50l0",
+				item_code=self._GOLD,
+				batch_no=b,
+				flow_index=1,
+				creation="2026-12-07 16:05:05",
+				voucher_type="Employee IR",
+				qty_after_transaction_batch_based=27.70,
+				to_warehouse="Hammer WIP WH 27 - KGJPL",
+			),
+		]
+		live = {(self._GOLD, b): {pp: 27.70}}
+		phys = {(b, pp): 27.70}
+		return gathered, live, phys, pp, ds
+
+	def test_a_return_earlier_in_the_day_moves_what_is_left(self):
+		gathered, live, phys, pp, ds = self._ne00913()
+		result, failures, mark = self._plan(gathered, [gathered[1]], live, phys)
+		self.assertEqual(failures, [])
+		self.assertEqual(result["kind"], "resolvable")
+		self.assertEqual(
+			[(r["s_warehouse"], r["t_warehouse"], r["qty"]) for r in result["items"]],
+			[(pp, ds, 27.70)],
+		)
+		mark.assert_not_called()
+		# Control: the gathered snapshot alone asks for 65.12 and is held short 37.42 (00146).
+		result, failures, _mark = self._plan(gathered, [], live, phys)
+		self.assertEqual(result["kind"], "failed")
+		self.assertEqual([f["step"] for f in failures], ["batch_short"])
+		self.assertIn("short 37.42", failures[0]["error_message"])
+
 	def test_a_balance_key_without_a_live_reservation_takes_the_legacy_pick(self):
 		# A finding issued by a Stock Entry whose reservation is not batch-scoped: the row
 		# still plans, from the reservation warehouse that physically covers it.
