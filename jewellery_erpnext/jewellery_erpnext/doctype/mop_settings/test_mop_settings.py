@@ -3841,13 +3841,17 @@ class TestEodPlansFromTheOperationBalance(IntegrationTestCase):
 			[("D-1", 0.25), ("M-TEST", 4.3)],
 		)
 		kwargs = get_all.call_args.kwargs
-		self.assertEqual(kwargs["order_by"], "creation desc, name desc")
+		self.assertEqual(kwargs["order_by"], "creation desc")
 		self.assertEqual(kwargs["filters"]["manufacturing_operation"], "MOP-1")
 		self.assertIn("qty_after_transaction_batch_based", kwargs["fields"])
 
-	def _plan(
-		self, gathered, canonical, live, phys, mop="MOP-2611-GOYHNZ", sre_map=None
-	):
+	def _plan(self, gathered, canonical, sre_map, phys, mop="MOP-2611-GOYHNZ"):
+		"""Run gurukrupa-uat's real ``_plan_mwo_group`` over faked ledgers.
+
+		``sre_map`` is ``{(item_code, batch_no): [warehouse, ...]}`` (the MWO's reservation
+		warehouses) and ``phys`` is ``{(batch_no, warehouse): qty}``. The source-stock check is
+		left real, so an over-asked row fails as ``batch_short`` the way a live run does.
+		"""
 		mop_data_list = [{"mop_name": mop, "mop_doc": _mop_doc(), "logs": gathered}]
 		failures, stats = (
 			[],
@@ -3855,125 +3859,110 @@ class TestEodPlansFromTheOperationBalance(IntegrationTestCase):
 		)
 		with patch(_BALANCE_READER, return_value=canonical), patch(
 			f"{_MOD}._mwo_realized_by_artifact", return_value=None
-		), patch(f"{_MOD}._open_non_pointer_operations", return_value=(mop, [])), patch(
-			f"{_MOD}._preload_sre_warehouse_map", return_value=sre_map or {}
-		), patch(f"{_MOD}._preload_active_sre_warehouse_map", return_value=live), patch(
+		), patch(f"{_MOD}._find_last_operation", return_value=mop_data_list[0]), patch(
+			f"{_MOD}._preload_sre_warehouse_map", return_value=sre_map
+		), patch(
 			f"{_MOD}._eod_physical_batch_qty",
 			side_effect=lambda item_code, batch_no, warehouse: phys.get(
 				(batch_no, warehouse), 0.0
 			),
 		), patch(f"{_MOD}._eod_batch_ownership", return_value={}), patch(
-			f"{_MOD}._check_eod_source_batch_stock", return_value={}
-		), patch(f"{_MOD}._validate_eod_items_for_mwo_reservation"), patch(
-			f"{_MOD}._mark_all_mwo_mop_logs_synced"
-		) as mark, patch(f"{_MOD}._stamp_last_eod_sync"), patch(
-			f"{_MOD}._gathered_snapshot_is_stale", return_value=False
-		), patch(_REFINING_CUTOFF, return_value=None), patch(
-			f"{_MOD}._insert_sync_log_item"
-		) as log_row:
+			f"{_MOD}._validate_eod_items_for_mwo_reservation"
+		), patch(f"{_MOD}._mark_all_mwo_mop_logs_synced") as mark, patch(
+			f"{_MOD}._stamp_last_eod_sync"
+		), patch(f"{_MOD}._gathered_snapshot_is_stale", return_value=False), patch(
+			_REFINING_CUTOFF, return_value=None
+		), patch(f"{_MOD}._insert_sync_log_item") as log_row:
 			result = _plan_mwo_group(
 				("KG GK", "MWO-1"), mop_data_list, failures, stats, sync_log_name=None
 			)
 		self.sync_log_rows = [c.args[1] for c in log_row.call_args_list]
 		return result, failures, mark
 
-	# MWO-KGJPL-RI05630-004-3-91.75-Y-01 (MOP-EOD-SYNC-2026-00133).
-	_GOLD, _B = "M-G-22KT-91.75-Y", "KG2F092-MGL229175Y0-701DJ"
-	_WAX, _MM = "Waxing WO - KGJPL", "Model Making WO - KGJPL"
+	@staticmethod
+	def _moves(result):
+		return [(r["s_warehouse"], r["t_warehouse"], r["qty"]) for r in result["items"]]
 
-	def _incident_gathered(self):
-		return [
+	# MWO-KGJPL-NE00913-001-7-91.75-Y-03 (MOP-EOD-SYNC-2026-00146): the Department IR receive
+	# left 65.12; MAT-STE-108081 (Material Receive (WORK ORDER), synced) returned 37.42; the
+	# later Employee IR issue carries 27.70 but a LOWER flow_index than the receive.
+	_G, _B83 = "M-G-22KT-91.75-Y", "KG2F121-MGL229175Y0-83Z3R"
+	_PP, _DS = "Pre Polish WO - KGJPL", "Diamond Setting WO - KGJPL"
+
+	def _ne00913(self):
+		gathered = [
 			_log(
-				name="fehl6nn28k",
-				item_code=self._GOLD,
-				batch_no=self._B,
-				flow_index=1,
-				creation="2026-11-24 18:10:50",
-				qty_after_transaction_batch_based=2.0,
-				to_warehouse="Model Making Transit - KGJPL",
-			),
-			_log(
-				name="0ejor102si",
-				item_code=self._GOLD,
-				batch_no=self._B,
+				name="9kto24bvb9",
+				item_code=self._G,
+				batch_no=self._B83,
 				flow_index=2,
-				creation="2026-11-24 18:10:56",
-				qty_after_transaction_batch_based=2.0,
-				to_warehouse=self._MM,
+				creation="2026-12-07 11:17:11",
+				voucher_type="Department IR",
+				qty_after_transaction_batch_based=65.12,
+				to_warehouse=self._DS,
+			),
+			_log(
+				name="etjtcn50l0",
+				item_code=self._G,
+				batch_no=self._B83,
+				flow_index=1,
+				creation="2026-12-07 16:05:05",
+				voucher_type="Employee IR",
+				qty_after_transaction_batch_based=27.70,
+				to_warehouse="Hammer WIP WH 27 - KGJPL",
 			),
 		]
+		canonical = [gathered[1]]
+		sre_map = {(self._G, self._B83): [self._PP]}
+		phys = {(self._B83, self._PP): 27.70}
+		return gathered, canonical, sre_map, phys
 
-	def _incident_world(self):
-		live = {(self._GOLD, self._B): {self._WAX: 2.0, self._MM: 2.3}}
-		phys = {(self._B, self._WAX): 2.0, (self._B, self._MM): 2.3}
-		return live, phys
-
-	def test_metal_issued_after_the_receive_moves_the_previous_departments_gold(self):
-		# MAT-STE-74000 (Material Transfer (WORK ORDER), synced) raised the balance to 4.3.
-		canonical = [
-			_log(
-				name="2f0qvut4o1",
-				item_code=self._GOLD,
-				batch_no=self._B,
-				flow_index=0,
-				creation="2026-11-24 18:11:38",
-				voucher_type="Stock Entry",
-				voucher_no="MAT-STE-74000",
-				qty_after_transaction_batch_based=4.3,
-				to_warehouse=self._MM,
-			)
-		]
-		result, failures, mark = self._plan(
-			self._incident_gathered(), canonical, *self._incident_world()
-		)
+	def test_a_return_earlier_in_the_day_moves_what_is_left(self):
+		gathered, canonical, sre_map, phys = self._ne00913()
+		result, failures, mark = self._plan(gathered, canonical, sre_map, phys)
 		self.assertEqual(failures, [])
 		self.assertEqual(result["kind"], "resolvable")
-		self.assertEqual(
-			[(r["s_warehouse"], r["t_warehouse"], r["qty"]) for r in result["items"]],
-			[(self._WAX, self._MM, 2.0)],
-		)
+		self.assertEqual(self._moves(result), [(self._PP, self._DS, 27.70)])
 		mark.assert_not_called()
 
-	def test_control_the_gathered_snapshot_alone_is_the_false_noop(self):
-		# What kggk_uat did: the gathered 2.0 is "covered" by the MWO's own 2.3 at the target.
-		result, failures, mark = self._plan(
-			self._incident_gathered(), [], *self._incident_world()
-		)
-		self.assertIsNone(result)
-		mark.assert_called_once()
+	def test_control_the_gathered_snapshot_asks_for_the_returned_metal(self):
+		# What gurukrupa-uat did: the (flow_index, creation) pick is the 65.12 receive.
+		gathered, _canonical, sre_map, phys = self._ne00913()
+		result, failures, _mark = self._plan(gathered, [], sre_map, phys)
+		self.assertEqual(result["kind"], "failed")
+		self.assertEqual([f["step"] for f in failures], ["batch_short"])
+		self.assertIn("require 65.12, have 27.7", failures[0]["error_message"])
 
 	def test_a_return_after_the_receive_is_not_asked_for_again(self):
 		# MWO-KGJPL-NE00655-002-4-91.75-Y-03: Employee IR receive cloned 5.123, then
 		# MAT-STE-72475 returned 1.0 g to Model Making RM (synced) -> balance 4.123.
 		b, assembly = "GJCU0009-2F10-M-G-22KT-91.75-Y-31-A", "Assembly WIP WH 9 - KGJPL"
+		mm = "Model Making WO - KGJPL"
 		gathered = [
 			_log(
-				item_code=self._GOLD,
+				item_code=self._G,
 				batch_no=b,
 				qty_after_transaction_batch_based=5.123,
 				voucher_type="Employee IR",
-				to_warehouse=self._MM,
+				to_warehouse=mm,
 			)
 		]
 		canonical = [
 			_log(
-				item_code=self._GOLD,
+				item_code=self._G,
 				batch_no=b,
 				qty_after_transaction_batch_based=4.123,
 				voucher_type="Stock Entry",
 				to_warehouse="Model Making RM - KGJPL",
 			)
 		]
-		live = {(self._GOLD, b): {assembly: 4.123}}
+		sre_map = {(self._G, b): [assembly]}
 		phys = {(b, assembly): 4.123}
-		result, failures, _mark = self._plan(gathered, canonical, live, phys)
+		result, failures, _mark = self._plan(gathered, canonical, sre_map, phys)
 		self.assertEqual(failures, [])
-		self.assertEqual(
-			[(r["s_warehouse"], r["t_warehouse"], r["qty"]) for r in result["items"]],
-			[(assembly, self._MM, 4.123)],
-		)
-		# Control: the gathered 5.123 cannot be covered by the 4.123 held -> held as short.
-		result, failures, _mark = self._plan(gathered, [], live, phys)
+		self.assertEqual(self._moves(result), [(assembly, mm, 4.123)])
+		# Control: the gathered 5.123 is more than the 4.123 held -> held as short.
+		result, failures, _mark = self._plan(gathered, [], sre_map, phys)
 		self.assertEqual(result["kind"], "failed")
 
 	def test_a_settle_swap_moves_the_replacing_batch_not_the_returned_one(self):
@@ -3984,96 +3973,97 @@ class TestEodPlansFromTheOperationBalance(IntegrationTestCase):
 			"GJCU0009-2F10-M-G-22KT-91.75-Y-03-A",
 			"KG2F081-MGL229175Y0-50H1H",
 		)
-		tagging = "Tagging WO - KGJPL"
+		wax, tagging = "Waxing WO - KGJPL", "Tagging WO - KGJPL"
 		gathered = [
 			_log(
-				item_code=self._GOLD,
+				item_code=self._G,
 				batch_no=a,
 				qty_after_transaction_batch_based=3.422,
 				to_warehouse=tagging,
 			),
 			_log(
-				item_code=self._GOLD,
+				item_code=self._G,
 				batch_no=c,
 				qty_after_transaction_batch_based=1.538,
 				to_warehouse=tagging,
 			),
 		]
 		canonical = [
+			_log(item_code=self._G, batch_no=a, qty_after_transaction_batch_based=0.0),
+			_log(item_code=self._G, batch_no=c, qty_after_transaction_batch_based=0.0),
 			_log(
-				item_code=self._GOLD, batch_no=a, qty_after_transaction_batch_based=0.0
-			),
-			_log(
-				item_code=self._GOLD, batch_no=c, qty_after_transaction_batch_based=0.0
-			),
-			_log(
-				item_code=self._GOLD,
-				batch_no=reg,
-				qty_after_transaction_batch_based=4.96,
+				item_code=self._G, batch_no=reg, qty_after_transaction_batch_based=4.96
 			),
 		]
-		live = {(self._GOLD, reg): {self._WAX: 4.96}}
-		phys = {(reg, self._WAX): 4.96, (a, self._WAX): 50.0, (c, self._WAX): 50.0}
+		sre_map = {
+			(self._G, reg): [wax],
+			(self._G, a): [wax],
+			(self._G, c): [wax],
+		}
+		phys = {(reg, wax): 4.96, (a, wax): 50.0, (c, wax): 50.0}
 		result, failures, _mark = self._plan(
-			gathered, canonical, live, phys, mop="MOP-2610-3AP7T1"
+			gathered, canonical, sre_map, phys, mop="MOP-2610-3AP7T1"
 		)
 		self.assertEqual(failures, [])
 		self.assertEqual(
-			[
-				(r["batch_no"], r["s_warehouse"], r["t_warehouse"], r["qty"])
-				for r in result["items"]
-			],
-			[(reg, self._WAX, tagging, 4.96)],
+			[(r["batch_no"], r["s_warehouse"], r["qty"]) for r in result["items"]],
+			[(reg, wax, 4.96)],
 		)
 
-	def test_a_zero_balance_says_nothing_is_left_to_move(self):
-		# Every batch was returned to the store after the receive: nothing to move, and the
-		# sync log must not claim the stock is at the target.
+	def test_a_zero_balance_moves_nothing_and_syncs(self):
+		# Every batch went back to the store after the receive: nothing is asked for.
+		gathered, _canonical, sre_map, phys = self._ne00913()
 		canonical = [
 			_log(
-				item_code=self._GOLD,
-				batch_no=self._B,
+				item_code=self._G,
+				batch_no=self._B83,
 				qty_after_transaction_batch_based=0.0,
-			),
+			)
 		]
-		result, failures, mark = self._plan(
-			self._incident_gathered(), canonical, {}, {}
-		)
+		result, failures, mark = self._plan(gathered, canonical, sre_map, phys)
 		self.assertIsNone(result)
 		self.assertEqual(failures, [])
 		mark.assert_called_once()
-		(row,) = self.sync_log_rows
-		self.assertEqual(row["status"], "Synced")
-		self.assertTrue(row["error_message"].startswith("Nothing left to move"))
+		self.assertEqual([r["status"] for r in self.sync_log_rows], ["Synced"])
 
-	def test_a_balance_key_without_a_live_reservation_takes_the_legacy_pick(self):
-		# A finding issued by a Stock Entry whose reservation is not batch-scoped: the row
-		# still plans, from the reservation warehouse that physically covers it.
-		finding, fb = "F-G-22KT-91.75-Y-SW", "KG2F103-FSW-1"
+	def test_a_balance_split_over_two_warehouses_is_held_not_buried(self):
+		# MWO-KGJPL-RI05630-004-3-91.75-Y-01: 2.0 g still in Waxing WO, 2.3 g issued straight
+		# to Model Making (synced Stock Entry) -> balance 4.3. gurukrupa-uat's picker sources a
+		# row from one warehouse, so the true 4.3 is held as short (visible, logs stay unsynced)
+		# instead of the gathered 2.0 being "already at the target" and buried as synced.
+		b, wax, mm = (
+			"KG2F092-MGL229175Y0-701DJ",
+			"Waxing WO - KGJPL",
+			"Model Making WO - KGJPL",
+		)
+		gathered = [
+			_log(
+				item_code=self._G,
+				batch_no=b,
+				flow_index=2,
+				qty_after_transaction_batch_based=2.0,
+				to_warehouse=mm,
+			)
+		]
 		canonical = [
 			_log(
-				item_code=self._GOLD,
-				batch_no=self._B,
+				item_code=self._G,
+				batch_no=b,
+				voucher_type="Stock Entry",
 				qty_after_transaction_batch_based=4.3,
-			),
-			_log(item_code=finding, batch_no=fb, qty_after_transaction_batch_based=1.0),
+				to_warehouse=mm,
+			)
 		]
-		live, phys = self._incident_world()
-		phys = {**phys, (fb, "Waxing RM - KGJPL"): 5.0}
-		result, failures, _mark = self._plan(
-			self._incident_gathered(),
-			canonical,
-			live,
-			phys,
-			sre_map={(finding, fb): ["Waxing RM - KGJPL"]},
-		)
-		self.assertEqual(failures, [])
-		self.assertEqual(
-			sorted(
-				(r["item_code"], r["s_warehouse"], r["qty"]) for r in result["items"]
-			),
-			[(finding, "Waxing RM - KGJPL", 1.0), (self._GOLD, self._WAX, 2.0)],
-		)
+		sre_map = {(self._G, b): [wax, mm]}
+		phys = {(b, wax): 2.0, (b, mm): 2.3}
+		result, failures, mark = self._plan(gathered, canonical, sre_map, phys)
+		self.assertEqual(result["kind"], "failed")
+		self.assertEqual([f["step"] for f in failures], ["batch_short"])
+		mark.assert_not_called()
+		# Control: the gathered 2.0 alone is the false no-op.
+		result, failures, mark = self._plan(gathered, [], sre_map, phys)
+		self.assertIsNone(result)
+		mark.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
