@@ -2340,7 +2340,9 @@ class RefiningEntry(Document):
 			# appears only when the loss is exactly zero.
 			if self.refining_loss > 0 and pct > 99.99:
 				pct = 99.99
-			self.recovery_percentage = pct
+			# Store it at the field's 2 dp, as _recalculate_and_persist_totals does: since
+			# Frappe 16.64 a precision-only Float column keeps 9 decimals instead of rounding.
+			self.recovery_percentage = flt(pct, 2)
 		else:
 			self.recovery_percentage = 0.0
 
