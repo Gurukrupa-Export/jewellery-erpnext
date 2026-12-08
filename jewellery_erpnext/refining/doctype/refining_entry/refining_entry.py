@@ -4,6 +4,9 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, flt, getdate
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_serial,
+)
 from jewellery_erpnext.refining import kggk_po
 from jewellery_erpnext.refining.constants import (
 	BATCH_TYPE_UNUSED,
@@ -1252,6 +1255,17 @@ class RefiningEntry(Document):
 		)
 		if metal_batch:
 			metal_row["batch_no"] = metal_batch
+		if any(is_demo_serial(item.serial_no) for item in serial_rows):
+			# A demo customer's piece was received into stock at 0. Costed from it, real metal
+			# would come back at 0 and dilute the batch it joins: take the metal's own rate
+			# instead. The difference posts to the stock adjustment account.
+			metal_rate = self._returned_stone_rate(
+				self.refined_metal_item, batch_no=metal_batch
+			)
+			if metal_rate:
+				metal_row.update(
+					{"set_basic_rate_manually": 1, "basic_rate": metal_rate}
+				)
 		se.append("items", metal_row)
 
 		# Return the diamonds and gemstones intact. The refiner melts the gold alloy —
@@ -4591,6 +4605,12 @@ class RefiningEntry(Document):
 			if output_customer
 			else {}
 		)
+		# se.items holds only the consumed rows here: a demo customer's piece among them was
+		# received into stock at 0, so the gold costed from it would start a 0-value batch.
+		demo_rate = {}
+		if any(is_demo_serial(row.get("serial_no")) for row in se.items):
+			if metal_rate := self._returned_stone_rate(pure_gold_item):
+				demo_rate = {"set_basic_rate_manually": 1, "basic_rate": metal_rate}
 		if total_gold_weight > 0 and pure_gold_item:
 			new_batch = self._auto_create_batch(
 				pure_gold_item, customer=output_customer
@@ -4606,6 +4626,7 @@ class RefiningEntry(Document):
 					"is_finished_item": 1,
 					"use_serial_batch_fields": 1,
 					**output_owner_row,
+					**demo_rate,
 				},
 			)
 			batch_tracking_rows.append(
