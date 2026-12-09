@@ -1547,6 +1547,259 @@ class TestCurrentOperationGuardDepartmentDraftBlock(IntegrationTestCase):
 		get_all.assert_not_called()
 
 
+def _dir_row(name, parent, mwo="MWO-1", docstatus=0, idx=1):
+	return dict(
+		name=name,
+		parent=parent,
+		parenttype="Department IR",
+		parentfield="department_ir_operation",
+		manufacturing_work_order=mwo,
+		idx=idx,
+		docstatus=docstatus,
+	)
+
+
+def _dir_head(name, type="Issue", docstatus=0, owner="maker@example.com"):
+	return dict(
+		name=name,
+		type=type,
+		docstatus=docstatus,
+		owner=owner,
+		creation=frappe.utils.now_datetime(),
+	)
+
+
+class _DepartmentDraftReadFake:
+	"""``frappe.db.sql`` for the Department Issue draft reads, by statement. ``locked_*``: names
+	another transaction is writing (SKIP LOCKED skips them)."""
+
+	def __init__(self, children=(), heads=(), locked_rows=(), locked_heads=()):
+		self.children = [FrappeDict(c) for c in children]
+		self.heads = [FrappeDict(h) for h in heads]
+		self.locked_rows = set(locked_rows)
+		self.locked_heads = set(locked_heads)
+		self.statements = []
+
+	def __call__(self, query, values=None, *args, **kwargs):
+		q = " ".join(str(query).split())
+		self.statements.append((q, values))
+		if "`tabEmployee IR" in q:
+			raise AssertionError(
+				f"Department draft read touched Employee IR: {q[:200]}"
+			)
+		if q.startswith("SELECT name FROM `tabDepartment IR Operation` FORCE INDEX"):
+			wanted = set(values["mwos"])
+			return [
+				(c.name,) for c in self.children if c.manufacturing_work_order in wanted
+			]
+		if (
+			"FROM `tabDepartment IR Operation` WHERE name IN %(names)s "
+			"LOCK IN SHARE MODE SKIP LOCKED"
+			in q
+			or "FROM `tabDepartment IR Operation` WHERE name IN %(rows)s "
+			"LOCK IN SHARE MODE SKIP LOCKED"
+			in q
+		):
+			names = values.get("names") or values.get("rows")
+			return [
+				c
+				for c in self.children
+				if c.name in names and c.name not in self.locked_rows
+			]
+		if (
+			"FROM `tabDepartment IR` WHERE name IN %(parents)s LOCK IN SHARE MODE SKIP LOCKED"
+			in q
+		):
+			return [
+				h
+				for h in self.heads
+				if h.name in values["parents"] and h.name not in self.locked_heads
+			]
+		if "o.parent AS draft" in q and "INNER JOIN `tabDepartment IR` e" in q:
+			hits = []
+			for c in self.children:
+				head = next((h for h in self.heads if h.name == c.parent), None)
+				if (
+					head
+					and head.type == "Issue"
+					and head.docstatus == 0
+					and c.manufacturing_work_order in values["mwos"]
+					and c.parent != values["exclude"]
+				):
+					hits.append(
+						FrappeDict(
+							draft=c.parent,
+							mwo=c.manufacturing_work_order,
+							idx=c.idx,
+							owner=head.owner,
+							creation=head.creation,
+							row_name=c.name,
+						)
+					)
+			return hits
+		raise AssertionError(f"statement the fake does not know: {q[:200]}")
+
+
+class TestCurrentOperationGuardDepartmentIssueDrafts(IntegrationTestCase):
+	"""A Department Issue draft holds its work order like an Employee Issue draft (decision of
+	2026-12-09). On 2026-12-08 Department-IR-Labh-2026-08872 (Issue, draft) and, 17 s later,
+	EMP-IR-Labh-2026-55556 (Issue, draft) were both saved for MWO-KGJPL-EA10819-001-4-91.75-Y-01:
+	the draft rule read only Employee Issue drafts."""
+
+	@classmethod
+	def setUpClass(cls):
+		super().setUpClass()
+		_warm_guard_caches()
+
+	CHILDREN = (
+		_dir_row("d-1", "DIR-D-0001", "MWO-1"),
+		_dir_row("d-2", "DIR-SELF", "MWO-1"),
+		_dir_row("d-3", "DIR-RECEIVE", "MWO-2", idx=2),
+		_dir_row("d-4", "DIR-SUBMITTED", "MWO-2", docstatus=1),
+	)
+	HEADS = (
+		_dir_head("DIR-D-0001"),
+		_dir_head("DIR-SELF"),
+		_dir_head("DIR-RECEIVE", type="Receive"),
+		_dir_head("DIR-SUBMITTED", docstatus=1),
+	)
+
+	def _read(
+		self,
+		mwos,
+		*,
+		exclude=None,
+		locking=False,
+		index="manufacturing_work_order",
+		**fake,
+	):
+		fake.setdefault("children", self.CHILDREN)
+		fake.setdefault("heads", self.HEADS)
+		self.fake = _DepartmentDraftReadFake(**fake)
+		with (
+			patch.object(guard, "_draft_index_name", return_value=index) as index_probe,
+			patch.object(guard, "_logged_missing_dir_index", False),
+			patch.object(guard.frappe.db, "sql", side_effect=self.fake),
+			patch.object(guard.frappe, "log_error") as log_error,
+		):
+			self.log_error = log_error
+			drafts = guard.outstanding_department_issue_drafts(
+				mwos, exclude=exclude, locking=locking
+			)
+			self.index_probe = index_probe
+		return drafts
+
+	def test_plain_read_finds_department_issue_drafts_only(self):
+		drafts = self._read(["MWO-2", "MWO-1"], exclude="DIR-SELF")
+		self.assertEqual([(d.draft, d.mwo) for d in drafts], [("DIR-D-0001", "MWO-1")])
+		self.assertEqual(drafts[0].label, "Department Issue")
+		((query, values),) = self.fake.statements
+		self.assertEqual(values, {"mwos": ["MWO-1", "MWO-2"], "exclude": "DIR-SELF"})
+		self.assertIn("o.parenttype = 'Department IR'", query)
+		for clause in ("LOCK IN SHARE MODE", "FOR UPDATE", "FORCE INDEX"):
+			self.assertNotIn(clause, query)
+
+	def test_terminal_recheck_reads_the_department_tables_and_never_waits(self):
+		drafts = self._read(["MWO-1", "MWO-2"], exclude="DIR-SELF", locking=True)
+		self.assertEqual(
+			[(d.draft, d.row_name) for d in drafts], [("DIR-D-0001", "d-1")]
+		)
+		self.assertEqual(drafts[0].label, "Department Issue")
+		self.index_probe.assert_called_once_with(guard.DIR_DRAFTS)
+		scan, rows, heads = (q for q, _v in self.fake.statements)
+		self.assertEqual(
+			scan,
+			"SELECT name FROM `tabDepartment IR Operation` FORCE INDEX "
+			"(`manufacturing_work_order`) WHERE manufacturing_work_order IN %(mwos)s "
+			"LOCK IN SHARE MODE NOWAIT",
+		)
+		self.assertIn("LOCK IN SHARE MODE SKIP LOCKED", rows)
+		self.assertIn("FROM `tabDepartment IR` WHERE name IN %(parents)s", heads)
+		self.assertIn("LOCK IN SHARE MODE SKIP LOCKED", heads)
+
+	def test_terminal_recheck_falls_back_to_a_logged_plain_read_without_the_index(self):
+		drafts = self._read(["MWO-1"], locking=True, index=None)
+		self.assertEqual({d.draft for d in drafts}, {"DIR-D-0001", "DIR-SELF"})
+		self.assertEqual(len(self.fake.statements), 1)
+		self.log_error.assert_called_once()
+		self.assertIn("Department IR", self.log_error.call_args.kwargs["title"])
+
+	def test_confirmation_reads_the_department_tables_and_drops_a_submitted_draft(self):
+		hits = [
+			FrappeDict(
+				draft="DIR-D-0001",
+				mwo="MWO-1",
+				idx=1,
+				owner="maker@example.com",
+				creation=None,
+				row_name="d-1",
+				label="Department Issue",
+			),
+			FrappeDict(
+				draft="DIR-SUBMITTED",
+				mwo="MWO-2",
+				idx=1,
+				owner="x@example.com",
+				creation=None,
+				row_name="d-4",
+				label="Department Issue",
+			),
+		]
+		fake = _DepartmentDraftReadFake(children=self.CHILDREN, heads=self.HEADS)
+		with patch.object(guard.frappe.db, "sql", side_effect=fake):
+			confirmed = guard._confirm_department_drafts(hits, {"MWO-1", "MWO-2"})
+		self.assertEqual([d.draft for d in confirmed], ["DIR-D-0001"])
+		self.assertEqual(confirmed[0].label, "Department Issue")
+
+	def test_the_message_names_the_department_issue(self):
+		hit = FrappeDict(
+			draft="DIR-D-0001",
+			mwo="MWO-1",
+			idx=1,
+			owner="maker@example.com",
+			creation=frappe.utils.now_datetime(),
+			row_name="d-1",
+			label="Department Issue",
+		)
+		((error, message),) = guard._draft_problems([hit])
+		self.assertIs(error, guard.OutstandingDraftError)
+		self.assertIn("already on Department Issue", message)
+		self.assertIn("DIR-D-0001", message)
+		# an Employee Issue hit carries no label and keeps its wording
+		hit.pop("label")
+		((_error, message),) = guard._draft_problems([hit])
+		self.assertIn("already on Employee Issue", message)
+
+	def test_the_terminal_check_refuses_on_a_department_issue_draft(self):
+		hit = FrappeDict(
+			draft="DIR-D-0001",
+			mwo="MWO-1",
+			idx=1,
+			owner="maker@example.com",
+			creation=frappe.utils.now_datetime(),
+			row_name="d-1",
+			label="Department Issue",
+		)
+		doc = _guard_dir("Issue", name="DIR-T-0009", docstatus=1)
+		doc.flags.current_operation_guarded = {
+			"phase": "submit",
+			"docstatus": 1,
+			"mwos": ["MWO-1"],
+		}
+		with (
+			patch.object(guard, "outstanding_issue_drafts", return_value=[]) as eir,
+			patch.object(
+				guard, "outstanding_department_issue_drafts", return_value=[hit]
+			) as dir_,
+			patch.object(guard.frappe, "msgprint"),
+		):
+			with self.assertRaises(guard.OutstandingDraftError) as cm:
+				guard.final_draft_check(doc)
+		self.assertIn("DIR-D-0001", str(cm.exception))
+		eir.assert_called_once_with(["MWO-1"], exclude="DIR-T-0009", locking=True)
+		dir_.assert_called_once_with(["MWO-1"], exclude="DIR-T-0009", locking=True)
+
+
 class TestCurrentOperationGuardDepartmentCancel(IntegrationTestCase):
 	"""guard_cancel: a Department IR cancel may only undo a transfer that is still current."""
 
