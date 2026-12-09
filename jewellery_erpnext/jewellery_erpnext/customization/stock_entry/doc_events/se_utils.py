@@ -281,6 +281,26 @@ def row_variant_of(row, item_map=None):
 	return frappe.db.get_value("Item", item_code, "variant_of")
 
 
+#: Stock Entry Types that move general store stock between warehouses. A row of one of these that
+#: names no order is FIFO-filled from company stock only (see ``is_store_transfer_row``).
+STORE_TRANSFER_SE_TYPES = ("Material Transfer", "Material Transfer (DEPARTMENT)")
+
+
+def is_store_transfer_row(doc, row):
+	"""True when ``row`` is a store / department transfer row that no process owns.
+
+	Rows tied to an operation (department moves of work in progress carry no order of their own)
+	and Refining Entry transfers, which choose and stamp their own batches, are left alone; so is
+	every other Stock Entry Type -- Customer Goods Transfer, subcontracting and the rest move
+	customer goods on purpose.
+	"""
+	return bool(
+		doc.get("stock_entry_type") in STORE_TRANSFER_SE_TYPES
+		and not row.get("manufacturing_operation")
+		and not doc.get("custom_refining_entry")
+	)
+
+
 def get_fifo_batches(self, row, consumed=None, item_map=None):
 	rows_to_append = []
 	# `consumed` tracks how much has already been allocated per (warehouse, batch)
@@ -340,19 +360,23 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 	if pmo:
 		# ``or frappe._dict()``: a row pointing at a deleted order returns None here, and every
 		# ``.get`` below would then raise AttributeError instead of simply finding no flags.
-		customer_item_data = frappe.db.get_value(
-			"Parent Manufacturing Order",
-			pmo,
-			[
-				"is_customer_gold",
-				"is_customer_diamond",
-				"is_customer_gemstone",
-				"is_customer_material",
-				"customer",
-				"manufacturer",
-			],
-			as_dict=1,
-		) or frappe._dict()
+		customer_item_data = (
+			frappe.db.get_value(
+				"Parent Manufacturing Order",
+				pmo,
+				[
+					"is_customer_gold",
+					"is_customer_diamond",
+					"is_customer_gemstone",
+					"is_customer_material",
+					"customer",
+					"manufacturer",
+					"order_type",
+				],
+				as_dict=1,
+			)
+			or frappe._dict()
+		)
 	if not manufacturer_data.get(customer_item_data.get("manufacturer")):
 		manufacturer_data[customer_item_data.get("manufacturer")] = frappe.db.get_value(
 			"Manufacturer",
@@ -369,9 +393,10 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 	strict = pmo_requires_customer_goods(customer_item_data, variant_of)
 	if strict:
 		allow_customer_goods = 0
-	# ...and the same two on an order that does NOT say the customer supplied them take ONLY
-	# company stock. KGJPL-MR-MF-26-34479's reserve drew GJCU0009's diamonds for
-	# PMO-KGJPL-EA10929-001-0006, whose order says "No", because FIFO took the first batch it saw.
+	# ...and metal, findings, diamonds and gemstones on an order that does NOT say the customer
+	# supplied them take ONLY company stock. KGJPL-MR-MF-26-34479's reserve drew GJCU0009's
+	# diamonds for PMO-KGJPL-EA10929-001-0006, whose order says "No", because FIFO took the first
+	# batch it saw; GJCU0009's repair gold went into Stock Order jobs the same way (Nov 2026).
 	company_only = pmo_requires_company_stock(customer_item_data, variant_of)
 
 	if pmo_expects_customer_goods(customer_item_data, variant_of):
@@ -391,9 +416,24 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 	if hybrid:
 		row.inventory_type = "Customer Goods"
 		row.customer = hybrid.customer
+		# A listed Hybrid finding is the customer's even on an order whose customer-gold box is
+		# clear, so the company-only rule above does not apply to it.
+		company_only = False
 
 	if not row.inventory_type:
 		row.inventory_type = "Regular Stock"
+	# A store / department transfer that names no order and does not say Customer Goods moves
+	# company stock only. KGJPL-MR-MT-26-04779 asked for gold with no inventory type, and its
+	# transfer MAT-STE-85595 took GJCU0009's repair gold out of Central RM along with the
+	# company's. To move a customer's goods, the row says Customer Goods and the customer (the
+	# first lane below takes exactly those batches), or names the batch.
+	store_regular_only = bool(
+		not pmo
+		and not hybrid
+		and row.inventory_type not in CUSTOMER_INVENTORY_TYPES
+		and is_store_transfer_row(self, row)
+	)
+	skipped_customer_qty = 0
 	# Prefetch the Batch fields read per batch in the loop below (custom_inventory_type
 	# is read up to 3x per batch across the branches, custom_customer once) in a single
 	# query instead of 2-3 get_value calls per batch. Same None/missing semantics as
@@ -409,6 +449,7 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 		row.inventory_type in ["Customer Goods", "Customer Stock"]
 		or self.flags.only_regular_stock_allowed
 		or company_only
+		or store_regular_only
 	):
 		batch_info = bulk_map(
 			"Batch",
@@ -548,9 +589,17 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 					total_qty -= batch.qty
 
 		elif expected_type not in ["Customer Goods", "Customer Stock"]:
-			if (self.flags.only_regular_stock_allowed or company_only) and (
-				batch_info.get(batch.batch_no) or {}
-			).get("custom_inventory_type") in ["Customer Goods", "Customer Stock"]:
+			if (
+				self.flags.only_regular_stock_allowed
+				or company_only
+				or store_regular_only
+			) and (batch_info.get(batch.batch_no) or {}).get(
+				"custom_inventory_type"
+			) in [
+				"Customer Goods",
+				"Customer Stock",
+			]:
+				skipped_customer_qty += batch.qty
 				continue
 
 			if total_qty > 0 and batch.qty > 0:
@@ -598,7 +647,13 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 			title=_("Customer Goods Not Available"),
 		)
 
-	if company_only and round(total_qty, 3) > 0:
+	# Diamonds and gemstones were always refused when short. Metal and findings only when a
+	# customer's batch was passed over: a plain shortage of company gold keeps the message below.
+	if (
+		company_only
+		and round(total_qty, 3) > 0
+		and (variant_of in STRICT_CUSTOMER_GOODS_VARIANTS or skipped_customer_qty > 0)
+	):
 		frappe.throw(
 			_(
 				"Row #{0} ({1}): {2} does not say the customer supplied this material, so only "
@@ -612,6 +667,24 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 				fmt3(flt(row_qty) - total_qty),
 				fmt3(row_qty),
 				frappe.bold(warehouse),
+			),
+			title=_("Company Stock Not Available"),
+		)
+
+	if store_regular_only and round(total_qty, 3) > 0 and skipped_customer_qty > 0:
+		frappe.throw(
+			_(
+				"Row #{0} ({1}): only {2} of {3} company Regular Stock is available in {4}. "
+				"{5} of Customer Goods there was not picked, because the row does not say "
+				"Customer Goods. To move a customer's goods, set Inventory Type to Customer "
+				"Goods and the Customer on the row, or select the batch."
+			).format(
+				row.get("idx"),
+				row.item_code,
+				fmt3(flt(row_qty) - total_qty),
+				fmt3(row_qty),
+				frappe.bold(warehouse),
+				fmt3(skipped_customer_qty),
 			),
 			title=_("Company Stock Not Available"),
 		)

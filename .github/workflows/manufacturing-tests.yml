@@ -89,6 +89,10 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_close_open
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_loss_rollup
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_bom_items
+          # SNC FG BOM: an item consumed from Customer Goods AND Regular Stock becomes two rows, so
+          # only the customer's share is is_customer_item (MAT-STE-98740 priced 7.982 g at 0).
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_bom_customer_split
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.test_serial_number_creator --case TestSNCSeDetailMaps
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.test_serial_number_creator --case TestTrackingBomStaysThePlan
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.mop_log.test_mop_log
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.mop_log.test_mop_lineage_stock_entry_bridge

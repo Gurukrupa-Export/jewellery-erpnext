@@ -24,17 +24,26 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events im
 from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.stock_entry import (
 	lane_from_batch,
 )
+from jewellery_erpnext.jewellery_erpnext.customization.utils import row_ownership
 
 CUSTOMER = "GJCU0009"
 PMO = "PMO-1"
 CUSTOMER_DIAMOND = "B-CUST-DIA"
 COMPANY_DIAMOND = "B-CO-DIA"
+CUSTOMER_GOLD = "KG2F102-MGL229175Y0-48K6E"
+COMPANY_GOLD = "KG2F113-MGL229175Y0-6IW20"
 
 BATCHES = {
 	CUSTOMER_DIAMOND: frappe._dict(
 		custom_inventory_type="Customer Goods", custom_customer=CUSTOMER
 	),
 	COMPANY_DIAMOND: frappe._dict(
+		custom_inventory_type="Regular Stock", custom_customer=None
+	),
+	CUSTOMER_GOLD: frappe._dict(
+		custom_inventory_type="Customer Goods", custom_customer=CUSTOMER
+	),
+	COMPANY_GOLD: frappe._dict(
 		custom_inventory_type="Regular Stock", custom_customer=None
 	),
 }
@@ -69,9 +78,13 @@ class _FifoCase(unittest.TestCase):
 		order=None,
 		row_inventory_type=None,
 		row_customer=None,
+		se_type="Material Transfer (WORK ORDER)",
+		mop=None,
+		refining=None,
 	):
 		se = _Doc(
-			stock_entry_type="Material Transfer (WORK ORDER)",
+			stock_entry_type=se_type,
+			custom_refining_entry=refining,
 			date=None,
 			posting_time=None,
 			posting_date=None,
@@ -90,7 +103,7 @@ class _FifoCase(unittest.TestCase):
 			customer=row_customer,
 			custom_parent_manufacturing_order=row_pmo,
 			custom_variant_of=row_variant,
-			manufacturing_operation=None,
+			manufacturing_operation=mop,
 			batch_no=None,
 		)
 		order = order or frappe._dict(
@@ -238,7 +251,9 @@ class TestDiamondsAndGemstonesAreNeverSubstituted(_FifoCase):
 	def test_an_order_named_only_in_the_header_is_read(self):
 		"""The MAT-STE-57381 shape: row order empty, header order set."""
 		lanes = self._diamond(
-			[(COMPANY_DIAMOND, 1.0), (CUSTOMER_DIAMOND, 1.0)], row_pmo=None, header_pmo=PMO
+			[(COMPANY_DIAMOND, 1.0), (CUSTOMER_DIAMOND, 1.0)],
+			row_pmo=None,
+			header_pmo=PMO,
 		)
 		self.assertEqual(self.pmo_reads, [PMO])
 		self.assertEqual(lanes, {CUSTOMER_DIAMOND: ("Customer Goods", CUSTOMER)})
@@ -361,9 +376,7 @@ class TestTheLaneDoesNotNeedTheFetchedVariantLetter(unittest.TestCase):
 			patch.object(se_utils, "bulk_map", return_value=batch_map),
 			patch("frappe.db.get_value", side_effect=get_value),
 		):
-			rows = se_utils.get_fifo_batches(
-				se, row, item_map=kwargs.get("item_map")
-			)
+			rows = se_utils.get_fifo_batches(se, row, item_map=kwargs.get("item_map"))
 		return {
 			r.get("batch_no"): (r.get("inventory_type"), r.get("customer"))
 			for r in rows
@@ -514,7 +527,9 @@ class TestCompanyOrdersTakeOnlyCompanyStock(_FifoCase):
 
 	def test_a_gemstone_on_a_diamond_only_order_is_company_stock(self):
 		"""Per material type: the diamond tick says nothing about the gemstones."""
-		with patch.dict(BATCHES, GEM_BATCHES), self.assertRaises(frappe.ValidationError):
+		with patch.dict(BATCHES, GEM_BATCHES), self.assertRaises(
+			frappe.ValidationError
+		):
 			self._allocate(
 				[(CUSTOMER_GEM, 1.0)],
 				qty=0.5,
@@ -523,12 +538,170 @@ class TestCompanyOrdersTakeOnlyCompanyStock(_FifoCase):
 				order=self._company_order(is_customer_diamond=1),
 			)
 
-	def test_a_finding_on_a_company_order_is_unchanged(self):
-		lanes = self._allocate([(CUSTOMER_DIAMOND, 1.0)], qty=0.3, order=self._company_order())
-		self.assertIn(CUSTOMER_DIAMOND, lanes)
+	def test_a_finding_on_a_company_order_takes_only_company_stock(self):
+		lanes = self._allocate(
+			[(CUSTOMER_DIAMOND, 1.0), (COMPANY_DIAMOND, 1.0)],
+			qty=0.3,
+			order=self._company_order(),
+		)
+		self.assertEqual(lanes, {COMPANY_DIAMOND: ("Regular Stock", None)})
+
+	def _gold(self, batches, qty=0.42, **kwargs):
+		kwargs.setdefault("row_variant", "M")
+		kwargs.setdefault("item_variant", "M")
+		kwargs.setdefault("order", self._company_order())
+		return self._allocate(batches, qty=qty, **kwargs)
+
+	def test_metal_on_a_company_order_passes_over_the_customers_gold(self):
+		"""GJCU0009's repair gold first in FIFO; a Stock Order job takes the company's instead."""
+		lanes = self._gold([(CUSTOMER_GOLD, 6.106), (COMPANY_GOLD, 7.862)])
+		self.assertEqual(lanes, {COMPANY_GOLD: ("Regular Stock", None)})
+
+	def test_only_the_customers_gold_in_stock_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._gold([(CUSTOMER_GOLD, 6.106)])
+		self.assertIn("Regular Stock", str(raised.exception))
+
+	def test_a_plain_shortage_of_company_gold_keeps_the_message(self):
+		"""No customer batch was passed over, so the old shortfall message stands, not a refusal."""
+		with patch("frappe.msgprint") as msgprint:
+			lanes = self._gold([(COMPANY_GOLD, 0.2)])
+		self.assertEqual(lanes, {COMPANY_GOLD: ("Regular Stock", None)})
+		msgprint.assert_called_once()
+
+	def test_a_customer_gold_order_may_still_draw_company_gold(self):
+		"""The manufacturer's allowance (company gold in the customer's place) is unchanged."""
+		lanes = self._gold(
+			[(COMPANY_GOLD, 7.862)], order=self._company_order(is_customer_gold=1)
+		)
+		self.assertEqual(lanes, {COMPANY_GOLD: ("Regular Stock", None)})
+
+	def test_a_repair_job_still_finds_the_repaired_pieces_gold(self):
+		"""Repair Unpack books the piece's gold as the customer's; the repair job may draw it."""
+		lanes = self._gold(
+			[(CUSTOMER_GOLD, 6.106)], order=self._company_order(order_type="Repair")
+		)
+		self.assertIn(CUSTOMER_GOLD, lanes)
+
+	def test_a_hybrid_finding_still_draws_its_customers_batch(self):
+		"""Hybrid findings are the customer's on a company-gold order; no company-only refusal."""
+		hybrid = frappe._dict(customer=CUSTOMER, ref_customer=None, pmo=PMO)
+		with (
+			patch.object(se_utils, "hybrid_requirement", return_value=hybrid),
+			patch.object(se_utils, "batch_is_eligible", return_value=True),
+			patch.object(se_utils, "get_batch_ownership_map", return_value=BATCHES),
+			patch.object(se_utils, "shortfall_hint", return_value=""),
+			patch("frappe.msgprint"),
+		):
+			lanes = self._allocate(
+				[(CUSTOMER_DIAMOND, 0.1)], qty=0.3, order=self._company_order()
+			)
+		self.assertEqual(lanes, {CUSTOMER_DIAMOND: ("Customer Goods", CUSTOMER)})
 
 	def test_a_row_with_no_order_is_not_judged(self):
 		"""An ordinary transfer of a customer's stones must still find them."""
 		lanes = self._diamond([(CUSTOMER_DIAMOND, 12.15)], row_pmo=None)
 		self.assertEqual(self.pmo_reads, [])
 		self.assertIn(CUSTOMER_DIAMOND, lanes)
+
+
+class TestCompanyOnlyVariants(unittest.TestCase):
+	"""``pmo_requires_company_stock``: the order decides, for metal and findings too."""
+
+	COMPANY = frappe._dict(
+		is_customer_gold=0,
+		is_customer_diamond=0,
+		is_customer_gemstone=0,
+		customer=CUSTOMER,
+	)
+
+	def test_every_material_on_a_company_order_is_company_only(self):
+		for variant in ("M", "F", "D", "G"):
+			self.assertTrue(
+				row_ownership.pmo_requires_company_stock(self.COMPANY, variant)
+			)
+
+	def test_a_customer_gold_order_is_not(self):
+		order = frappe._dict(self.COMPANY, is_customer_gold=1)
+		self.assertFalse(row_ownership.pmo_requires_company_stock(order, "M"))
+		self.assertFalse(row_ownership.pmo_requires_company_stock(order, "F"))
+
+	def test_no_order_is_not_judged(self):
+		self.assertFalse(row_ownership.pmo_requires_company_stock(None, "M"))
+		self.assertFalse(row_ownership.pmo_requires_company_stock(frappe._dict(), "M"))
+
+	def test_a_repair_order_keeps_metal_and_findings_open(self):
+		"""The repaired piece's own gold is the customer's on a repair order with the box clear."""
+		repair = frappe._dict(self.COMPANY, order_type="Repair")
+		self.assertFalse(row_ownership.pmo_requires_company_stock(repair, "M"))
+		self.assertFalse(row_ownership.pmo_requires_company_stock(repair, "F"))
+		# Diamonds and gemstones were company-only on repairs before, and still are.
+		self.assertTrue(row_ownership.pmo_requires_company_stock(repair, "D"))
+		self.assertTrue(row_ownership.pmo_requires_company_stock(repair, "G"))
+
+	def test_customer_goods_only_stays_strict_for_stones(self):
+		"""The allowance (company metal for a customer's) still applies to metal and findings."""
+		order = frappe._dict(self.COMPANY, is_customer_gold=1, is_customer_diamond=1)
+		self.assertFalse(row_ownership.pmo_requires_customer_goods(order, "M"))
+		self.assertTrue(row_ownership.pmo_requires_customer_goods(order, "D"))
+
+
+class TestStoreTransfersTakeNoCustomerBatchUnlessAsked(_FifoCase):
+	"""A store / department transfer row with no order and no Customer Goods stamp takes company stock.
+
+	KGJPL-MR-MT-26-04779 asked for gold with no inventory type; its transfer MAT-STE-85595 moved
+	GJCU0009's repair gold (KG2F102-MGL229175Y0-48K6E) out of Central RM with the company's.
+	"""
+
+	def _store(self, batches, qty=0.42, **kwargs):
+		kwargs.setdefault("row_variant", "M")
+		kwargs.setdefault("item_variant", "M")
+		kwargs.setdefault("row_pmo", None)
+		kwargs.setdefault("se_type", "Material Transfer (DEPARTMENT)")
+		return self._allocate(batches, qty=qty, **kwargs)
+
+	def test_a_department_transfer_passes_over_the_customers_gold(self):
+		lanes = self._store([(CUSTOMER_GOLD, 6.106), (COMPANY_GOLD, 7.862)])
+		self.assertEqual(self.pmo_reads, [])
+		self.assertEqual(lanes, {COMPANY_GOLD: ("Regular Stock", None)})
+
+	def test_a_plain_material_transfer_does_too(self):
+		lanes = self._store(
+			[(CUSTOMER_GOLD, 6.106), (COMPANY_GOLD, 7.862)], se_type="Material Transfer"
+		)
+		self.assertEqual(lanes, {COMPANY_GOLD: ("Regular Stock", None)})
+
+	def test_a_row_that_says_customer_goods_takes_that_customers_batch(self):
+		lanes = self._store(
+			[(COMPANY_GOLD, 7.862), (CUSTOMER_GOLD, 6.106)],
+			row_inventory_type="Customer Goods",
+			row_customer=CUSTOMER,
+			# No order, so no manufacturer and no allowance to substitute company stock.
+			allow_substitution=None,
+		)
+		self.assertEqual(lanes, {CUSTOMER_GOLD: ("Customer Goods", CUSTOMER)})
+
+	def test_only_customer_gold_in_the_store_is_refused_with_the_way_out(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._store([(CUSTOMER_GOLD, 6.106)])
+		self.assertIn("Inventory Type", str(raised.exception))
+
+	def test_a_plain_shortage_keeps_the_message(self):
+		with patch("frappe.msgprint") as msgprint:
+			self._store([(COMPANY_GOLD, 0.2)])
+		msgprint.assert_called_once()
+
+	def test_other_entry_types_are_not_restricted(self):
+		"""Work-order and customer-goods movements keep finding customer batches by FIFO."""
+		for se_type in ("Material Transfer (WORK ORDER)", "Customer Goods Transfer"):
+			lanes = self._store([(CUSTOMER_GOLD, 6.106)], se_type=se_type)
+			self.assertIn(CUSTOMER_GOLD, lanes, se_type)
+
+	def test_a_row_tied_to_an_operation_is_not_restricted(self):
+		"""Department moves of work in progress name an operation but no order."""
+		lanes = self._store([(CUSTOMER_GOLD, 6.106)], mop="MOP-2612-XVLE9O")
+		self.assertIn(CUSTOMER_GOLD, lanes)
+
+	def test_a_refining_transfer_is_not_restricted(self):
+		lanes = self._store([(CUSTOMER_GOLD, 6.106)], refining="REF-0001")
+		self.assertIn(CUSTOMER_GOLD, lanes)
