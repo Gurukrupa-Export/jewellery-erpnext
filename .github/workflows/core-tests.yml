@@ -69,6 +69,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_process_control_foundation
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_process_transfer_workflow
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_process_enforcement
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_process_e2e
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_current_operation_guard
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_current_operation_audit_repair
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_mwo_mop_link_repair
