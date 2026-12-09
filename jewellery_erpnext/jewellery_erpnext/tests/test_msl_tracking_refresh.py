@@ -370,9 +370,6 @@ class TestRecomputeUnchanged(IntegrationTestCase):
 		docs = []
 		real_get_doc = frappe.get_doc
 
-		def _tracking(filters, *args, **kwargs):
-			return self.MONTH if filters.get("from_date") else self.CUMULATIVE
-
 		def _get_doc(doctype, name=None, *args, **kwargs):
 			if doctype != "Warehouse":
 				return real_get_doc(doctype, name, *args, **kwargs)
@@ -386,7 +383,10 @@ class TestRecomputeUnchanged(IntegrationTestCase):
 		), patch("frappe.get_precision", return_value=3), patch.object(
 			wt, "today", return_value="2026-11-17"
 		), patch.object(
-			wt, "get_warehouse_item_tracking", side_effect=_tracking
+			# One ledger scan gives both views (month, cumulative).
+			wt,
+			"_msl_tracking_views",
+			return_value=(self.MONTH, self.CUMULATIVE),
 		), patch("frappe.get_doc", side_effect=_get_doc), patch(
 			"frappe.db.commit"
 		), patch.object(frappe, "cache", _FakeCache()):

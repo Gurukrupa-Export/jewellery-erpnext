@@ -36,6 +36,14 @@ frappe.ui.form.on("Metal Conversions", {
 			set_alloy_filter(frm, "alloy");
 		}
 	},
+	onload(frm) {
+		// The desk's Amend copies no-copy fields, so an amendment arrives naming the Stock
+		// Entry its cancelled original made. Frappe checks links before any server hook runs
+		// and will not save a link to a cancelled document; only a submit writes this one.
+		if (frm.is_new() && frm.doc.stock_entry) {
+			frm.set_value("stock_entry", null);
+		}
+	},
 	employee(frm) {
 		get_detail_tab_value(frm);
 	},
@@ -293,14 +301,15 @@ function calculate_metal(frm) {
 					if (r.message[1] < 0) {
 						clear_alloy(frm);
 						frm.set_value("target_alloy_check", 1);
-						frm.set_value("target_alloy_qty", Math.abs(r.message[1]));
+						frm.set_value("target_alloy_qty", flt(Math.abs(r.message[1]), 3));
 						frm.refresh_field("target_alloy_check");
 						frm.refresh_field("target_alloy_qty");
 						// frm.save();
 					} else if (r.message[1] > 0) {
 						clear_alloy(frm);
 						frm.set_value("source_alloy_check", 1);
-						frm.set_value("source_alloy_qty", r.message[1]);
+						// Data field: keep the 3-decimal text the rest of the form shows.
+						frm.set_value("source_alloy_qty", flt(r.message[1], 3).toFixed(3));
 
 						frm.refresh_field("source_alloy_check");
 						frm.refresh_field("source_alloy_qty");

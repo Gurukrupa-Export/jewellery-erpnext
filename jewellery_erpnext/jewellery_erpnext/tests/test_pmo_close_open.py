@@ -161,6 +161,14 @@ class _Base(IntegrationTestCase):
 		# Build the translation cache before any frappe.get_all stub is active.
 		frappe._("Work Order Closed or on Hold")
 
+	def setUp(self):
+		super().setUp()
+		# No Close Department in MOP Settings: a Close needs Manufacturing Plan & Management.
+		# TestCloseDepartment sets one.
+		stub = patch(f"{CO}.close_department", return_value=None)
+		stub.start()
+		self.addCleanup(stub.stop)
+
 
 class TestIRGuardChecksSubmitToo(_Base):
 	def _ir(self, docstatus):
@@ -845,7 +853,7 @@ class TestProblems(_Base):
 		self.assertEqual(self._problems("Hold", docs), [])
 		(problem,) = self._problems("Close", docs)
 		self.assertIn(
-			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the Manufacturing Plan and Management Department.",
+			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the <strong>Manufacturing Plan & Management</strong> Department.",
 			problem,
 		)
 		self.assertIn("MWO-1", problem)
@@ -1526,6 +1534,152 @@ class TestNextCloseStep(_Base):
 					self._step(doc, frappe._dict(entries=[], stopped=[]))
 
 
+def _sed(mr, se, mop=None):
+	return frappe._dict(material_request=mr, parent=se, manufacturing_operation=mop)
+
+
+class TestCloseStockPlan(_Base):
+	"""A request whose stock was issued to a work order keeps its entries: a Close needs the
+	work orders back with no metal, so that stock has already left by the work order's own
+	entries, and cancelling the issue would take it out a second time
+	(PMO-GEPL-BR01005-002-0014: MAT-STE-36511 after MAT-STE-40154)."""
+
+	# TestProblems._problems, borrowed for the readiness check, reads it.
+	DEPARTMENTS = TestProblems.DEPARTMENTS
+
+	def _plan(self, rows, stopped=()):
+		asked = {}
+
+		def stock_entry(*args, **kwargs):
+			filters = kwargs.get("filters") or {}
+			if "outgoing_stock_entry" in filters:
+				return []
+			return sorted(filters["name"][1], reverse=True)
+
+		def material_request(*args, **kwargs):
+			asked["stopped_from"] = kwargs["filters"]["name"][1]
+			return [mr for mr in stopped if mr in asked["stopped_from"]]
+
+		with patch(
+			"frappe.get_all",
+			side_effect=_keyed_get_all(
+				{
+					"Stock Entry Detail": list(rows),
+					"Stock Entry": stock_entry,
+					"Material Request": material_request,
+				}
+			),
+		):
+			plan = close_open._close_stock_plan(
+				sorted({r.material_request for r in rows})
+			)
+		return plan, asked
+
+	def test_a_request_issued_to_a_work_order_keeps_its_whole_chain(self):
+		# The PMO-0014 shape: MR-A to reserve, from reserve, then to the work order; MR-B's
+		# stock never left reserve.
+		rows = [
+			_sed("MR-A", "SE-1"),
+			_sed("MR-A", "SE-3"),
+			_sed("MR-A", "SE-5", mop="MOP-1"),
+			_sed("MR-B", "SE-2"),
+			_sed("MR-B", "SE-4"),
+		]
+		plan, asked = self._plan(rows, stopped=("MR-A", "MR-B"))
+		self.assertEqual(plan.entries, ["SE-4", "SE-2"])
+		self.assertEqual(plan.issued, ["MR-A"])
+		# Only a request whose entries are cancelled is re-opened.
+		self.assertEqual(asked["stopped_from"], ["MR-B"])
+		self.assertEqual(plan.stopped, ["MR-B"])
+
+	def test_a_request_sharing_an_entry_with_an_issued_one_is_left_too(self):
+		# SE-2 carries rows of MR-A (issued) and MR-B: it cannot be cancelled for MR-B alone,
+		# and MR-C joins through SE-3, which it shares with MR-B.
+		rows = [
+			_sed("MR-A", "SE-1", mop="MOP-1"),
+			_sed("MR-A", "SE-2"),
+			_sed("MR-B", "SE-2"),
+			_sed("MR-B", "SE-3"),
+			_sed("MR-C", "SE-3"),
+			_sed("MR-D", "SE-4"),
+		]
+		plan, _asked = self._plan(rows)
+		self.assertEqual(plan.issued, ["MR-A", "MR-B", "MR-C"])
+		self.assertEqual(plan.entries, ["SE-4"])
+
+	def test_requests_that_never_reached_a_work_order_are_cancelled_as_before(self):
+		rows = [_sed("MR-A", "SE-1"), _sed("MR-A", "SE-2"), _sed("MR-B", "SE-3")]
+		plan, _asked = self._plan(rows)
+		self.assertEqual(plan.entries, ["SE-3", "SE-2", "SE-1"])
+		self.assertEqual(plan.issued, [])
+
+	def test_everything_issued_leaves_nothing_to_cancel(self):
+		rows = [_sed("MR-A", "SE-1"), _sed("MR-A", "SE-2", mop="MOP-1")]
+		plan, asked = self._plan(rows)
+		self.assertEqual(plan.entries, [])
+		self.assertEqual(plan.issued, ["MR-A"])
+		self.assertNotIn("stopped_from", asked)
+
+	def test_issued_stock_does_not_block_the_synchronous_close(self):
+		"""Nothing left to cancel: the plain Close action closes the PMO and its requests."""
+		docs = _docs(mrs=[_mr("MR-A", "Material Transferred", docstatus=1)])
+		moved = [
+			{"material_request": "MR-A", "parent": "SE-1"},
+			{
+				"material_request": "MR-A",
+				"parent": "SE-2",
+				"manufacturing_operation": "MOP-1",
+			},
+		]
+		self.assertEqual(TestProblems._problems(self, "Close", docs, moved=moved), [])
+
+	def test_the_queued_close_and_the_dialog_name_the_requests_left_as_they_are(self):
+		plan = frappe._dict(entries=["SE-4"], stopped=[], issued=["MR-A"])
+		doc = _FakePMO(state="Submitted")
+		p = TestCheckActionAndEnqueue._patches(self, doc, plan)
+		with (
+			p[0],
+			p[1],
+			p[2],
+			p[3],
+			p[4],
+			p[5],
+			p[6],
+			patch(f"{CO}._check_close_rights"),
+			patch(f"{CO}.apply_workflow"),
+			patch("frappe.enqueue"),
+			patch("frappe.msgprint") as msgprint,
+		):
+			close_open.enqueue_close("PMO-1", "Customer cancelled")
+		message = msgprint.call_args.args[0]
+		self.assertIn("SE-4", message)
+		self.assertIn("Material Request MR-A issued stock to work orders", message)
+		self.assertEqual(_stored_snapshot(doc)["close"]["entries"], ["SE-4"])
+
+		with (
+			p[0],
+			p[1],
+			p[2],
+			p[3],
+			p[4],
+			p[5],
+			p[6],
+			patch(
+				"frappe.get_all",
+				side_effect=_keyed_get_all(
+					{
+						"Stock Entry": [
+							frappe._dict(name="SE-4", posting_date="2026-11-25")
+						]
+					}
+				),
+			),
+			patch(f"{CO}.close_hold_departments", return_value=[]),
+		):
+			result = close_open.check_action("PMO-1", "Close")
+		self.assertEqual(result["issued"], ["MR-A"])
+
+
 class TestGuards(_Base):
 	def test_a_material_request_of_a_blocked_pmo_is_refused(self):
 		doc = frappe._dict(name="MR-1", manufacturing_order="PMO-1")
@@ -1788,7 +1942,9 @@ class TestRequestReadiness(_Base):
 		with no metal and the PMO closed. A Close needs Manufacturing Plan & Management."""
 		docs = _docs(mwos=[_mwo("MWO-1", department="Central - T")])
 		(problem,) = self._problems("Close", docs, departments=["Central - T", MPM])
-		self.assertIn("must be in the Manufacturing Plan and Management", problem)
+		self.assertIn(
+			"must be in the <strong>Manufacturing Plan & Management</strong>", problem
+		)
 		self.assertIn("MWO-1 (Central - T)", problem)
 		self.assertNotIn("accepted too", problem)
 
@@ -3101,3 +3257,44 @@ class TestCloseTakesTheRequestReason(_Base):
 				frappe.ValidationError, "Choose one of the reasons"
 			):
 				close_open.apply_action("PMO-1", "Hold")
+
+
+class TestCloseDepartment(_Base):
+	"""MOP Settings > Close Department: where a Close needs the work orders, instead of
+	Manufacturing Plan & Management."""
+
+	DEPARTMENTS = TestProblems.DEPARTMENTS
+	_problems = TestProblems._problems
+
+	def setUp(self):
+		super().setUp()
+		stub = patch(f"{CO}.close_department", return_value="Central - T")
+		stub.start()
+		self.addCleanup(stub.stop)
+
+	def test_the_close_department_is_where_a_close_needs_the_work_orders(self):
+		docs = _docs(mwos=[_mwo("MWO-1", department="Central - T")])
+		self.assertEqual(self._problems("Close", docs), [])
+		# Manufacturing Plan & Management no longer counts once a Close Department is set.
+		docs = _docs(mwos=[_mwo("MWO-1")])
+		(problem,) = self._problems("Close", docs)
+		self.assertIn("must be in the <strong>Central - T</strong> Department", problem)
+
+	def test_label_and_transfer_targets_use_it(self):
+		self.assertEqual(close_open._planning_label(), "Central - T")
+		self.assertEqual(
+			close_open._transfer_targets(["Returns - T"]),
+			["Returns - T", "Central - T"],
+		)
+		self.assertEqual(close_open._transfer_targets(["Central - T"]), ["Central - T"])
+
+	def test_the_setting_is_read_from_mop_settings(self):
+		with patch("frappe.db.get_single_value", return_value="Central - T") as single:
+			self.assertEqual(_REAL_CLOSE_DEPARTMENT(), "Central - T")
+		single.assert_called_once_with("MOP Settings", "pmo_close_department")
+		with patch("frappe.db.get_single_value", return_value=""):
+			self.assertIsNone(_REAL_CLOSE_DEPARTMENT())
+
+
+# Taken at import, before _Base.setUp stubs it.
+_REAL_CLOSE_DEPARTMENT = close_open.close_department
