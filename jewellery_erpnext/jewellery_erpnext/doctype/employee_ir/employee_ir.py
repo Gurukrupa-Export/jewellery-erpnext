@@ -22,12 +22,22 @@ from frappe.utils import (
 	today,
 )
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.default_manufacturer import (
+	set_default_manufacturer,
+)
 from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority import (
 	tiered_allocate,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events import current_operation_guard
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
 	block_closed_mwo_operations,
 	without_closed_mwo_operations,
+)
+from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
+	check_rows,
+	refetch_from_work_order,
+	report,
+	set_current_operation,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.cad_cam_receive import (
 	cad_cam_values_for_operation,
@@ -36,13 +46,6 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.cad_cam_
 	sync_item_master_for_receive,
 	validate_cad_cam_receive_details,
 	validate_cad_cam_required_on_submit,
-)
-from jewellery_erpnext.jewellery_erpnext.doc_events import current_operation_guard
-from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
-	check_rows,
-	refetch_from_work_order,
-	report,
-	set_current_operation,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.customer_finding_loss_gate import (
 	get_blocked_finding_batches,
@@ -206,6 +209,8 @@ class EmployeeIR(Document):
 		current_operation_guard.begin_attempt(self)
 		prelock_receive_submit(self)
 		current_operation_guard.on_before_insert(self)
+		# Before Frappe names the document from its Manufacturer (EMP-IR-.manufacturer.-...).
+		set_default_manufacturer(self)
 
 	def on_update(self):
 		# Terminal NOWAIT re-check that no other Employee Issue draft holds these work orders.
@@ -282,6 +287,7 @@ class EmployeeIR(Document):
 		# already took its Tree / Series / Bin pre-locks -- in check_if_latest, or in
 		# before_insert for a REST insert-and-submit -- so the guard may take its block now.)
 		current_operation_guard.on_before_validate(self)
+		set_default_manufacturer(self)
 		# A row that arrived with only its operation gets that operation's own work order (an
 		# insert without link validation skips fetch_from), on every path the guard covers and
 		# before anything below or in validate reads a row's work order. A row naming ANOTHER
