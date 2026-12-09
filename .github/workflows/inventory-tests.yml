@@ -123,6 +123,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_hybrid_finding_batches
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_finding_repack
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_type_restriction
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_wo_transfer_pcs_guard
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stamping_no
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_batch_bundle_transfer
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_warehouse_msl_tracking_layout
