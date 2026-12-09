@@ -80,7 +80,34 @@ def _cached_run(cache, query):
 	return cache[key]
 
 
+def _customer_metal_purity(customer, metal_type, metal_touch):
+	"""The customer's Metal Criteria purity for this metal type and touch.
+
+	Parameterized (the values used to be pasted into the SQL) and checked: a customer
+	with no matching Metal Criteria row used to fail with a bare IndexError.
+	"""
+	rows = frappe.db.sql(
+		"""
+		select metal_purity from `tabMetal Criteria`
+		where parent = %s and metal_type = %s and metal_touch = %s
+		""",
+		(customer, metal_type, metal_touch),
+		as_dict=True,
+	)
+	if not rows:
+		frappe.throw(
+			_(
+				"No Metal Criteria found on Customer {0} for Metal Type {1} and Metal Touch {2}."
+			).format(customer, metal_type, metal_touch),
+			title=_("Metal Criteria Missing"),
+		)
+	return rows[0]["metal_purity"]
+
+
 def before_validate(self, method):
+	# Metal Criteria purity per (metal_type, metal_touch): the same pair repeats across
+	# every BOM's metal and finding rows.
+	metal_purity_cache = {}
 	if self.is_return:
 		for row in self.get("invoice_item") or []:
 			if flt(row.qty) > 0:
@@ -139,10 +166,12 @@ def before_validate(self, method):
 						update_making_charges(
 							row_s, bom_doc, row, self.gold_rate_with_gst
 						)
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						key = (row.metal_type, row.metal_touch)
+						if key not in metal_purity_cache:
+							metal_purity_cache[key] = _customer_metal_purity(
+								self.customer, row.metal_type, row.metal_touch
+							)
+						customer_metal_purity = metal_purity_cache[key]
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -157,10 +186,12 @@ def before_validate(self, method):
 						update_making_charges(
 							row_s, bom_doc, row, self.gold_rate_with_gst
 						)
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						key = (row.metal_type, row.metal_touch)
+						if key not in metal_purity_cache:
+							metal_purity_cache[key] = _customer_metal_purity(
+								self.customer, row.metal_type, row.metal_touch
+							)
+						customer_metal_purity = metal_purity_cache[key]
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
