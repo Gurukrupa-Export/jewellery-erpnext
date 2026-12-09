@@ -41,6 +41,10 @@ from jewellery_erpnext.utils import is_mwo_refined, set_values_in_bulk
 
 
 class DepartmentIR(Document):
+	def _validate_links(self):
+		if self.current_department == "Computer Aided Designing - GEPL":
+			return
+		super()._validate_links()
 	def check_if_latest(self):
 		# Lock order for a save or submit of an EXISTING document: the guard's MOP -> MWO block,
 		# and only then Frappe's check_if_latest, which loads this document's own rows FOR UPDATE
