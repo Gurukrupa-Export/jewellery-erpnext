@@ -1,6 +1,7 @@
 # Copyright (c) 2023, Nirali and Contributors
 # See license.txt
 
+import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +21,9 @@ from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_plan.test_manufac
 	create_sales_order,
 	manufacturing_plan_creation,
 	open_manufacture_orders,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order import (
+	parent_manufacturing_order as _pmo_module,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
 	custom_override_grades,
@@ -52,6 +56,21 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	validate_material_request_items,
 	validate_mfg_date,
 )
+
+
+def setUpModule():
+	"""The code under test reads a few header fields through ``get_doc_values()`` instead
+	of a full ``frappe.get_doc()``. These tests stub ``frappe.get_doc`` per case, so route
+	the helper through that stub: every case keeps exactly the document it set up."""
+
+	def _via_get_doc(doctype, name, fields):
+		doc = _pmo_module.frappe.get_doc(doctype, name)
+		return frappe._dict({field: getattr(doc, field, None) for field in fields})
+
+	patcher = patch.object(_pmo_module, "get_doc_values", side_effect=_via_get_doc)
+	patcher.start()
+	unittest.addModuleCleanup(patcher.stop)
+
 
 PMO_MODULE = "jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order"
 PMO_UTILS = "jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.utils"
@@ -4034,6 +4053,8 @@ class TestTrackingBomNotShared(UnitTestCase):
 		)
 		with patch.object(sales_order.frappe, "get_all", return_value=[]):
 			sales_order.validate_tracking_bom_not_shared(doc)
+
+
 class TestPmoItemFields(UnitTestCase):
 	"""StyleBio and Product Size come from the PMO's design Item (item_code)."""
 

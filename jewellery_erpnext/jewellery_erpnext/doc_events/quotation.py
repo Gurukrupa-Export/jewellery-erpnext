@@ -8,6 +8,9 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom import update_totals
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	calculate_gst_rate,
@@ -1343,7 +1346,7 @@ def _apply_customer_pricing(
 				purity = row.metal_purity
 			if purity:
 				metal.metal_purity = purity
-			else:
+			elif not is_demo_customer(tracking_bom.customer):
 				frappe.throw(
 					f"Tracking BOM Metal Detail Row #{idx}: Value missing for: Metal Purity for Metal Touch '{touch}'"
 				)
@@ -1356,7 +1359,7 @@ def _apply_customer_pricing(
 				purity = row.metal_purity
 			if purity:
 				find.metal_purity = purity
-			else:
+			elif not is_demo_customer(tracking_bom.customer):
 				frappe.throw(
 					f"Tracking BOM Finding Detail Row #{idx}: Value missing for: Metal Purity for Metal Touch '{touch}'"
 				)

@@ -923,6 +923,59 @@ def _plan_mwo_group(
 					)
 		return None
 
+	# Hold an MWO whose unsynced logs sit on an OPEN operation that is not its current one.
+	# _find_last_operation picks the operation owning the newest unsynced log and never looks at
+	# the work order's pointer, so a stale transaction (an Employee Issue draft submitted after
+	# the work order moved on) would otherwise take over the plan and move stale balances.
+	pointer, stale_ops = _open_non_pointer_operations(mwo, mop_data_list)
+	if stale_ops:
+		stale_names = [md["mop_name"] for md in stale_ops]
+		failures.append(
+			{
+				"step": "ambiguous_current_operation",
+				"mwo": mwo,
+				"company": company,
+				"last_mop": pointer,
+				"affected_mops": all_mop_names,
+				"error_message": (
+					f"Open operation(s) {', '.join(stale_names)} are not work order {mwo}'s current "
+					f"operation {pointer}; the MWO is held (no transfer, logs stay unsynced) until the "
+					"stale transaction is repaired."
+				),
+				"suggested_fix": (
+					"Run jewellery_erpnext.mop_lineage_audit.audit_current_operation_conflicts and the "
+					"reviewed repair, then a selective EOD for this MWO."
+				),
+			}
+		)
+		stats["failed_mwos"] += 1
+		if sync_log_name:
+			for md in stale_ops:
+				for log in md.get("logs") or []:
+					_insert_sync_log_item(
+						sync_log_name,
+						{
+							"manufacturing_work_order": mwo,
+							"manufacturing_operation": md["mop_name"],
+							"company": company,
+							"item_code": log.item_code,
+							"batch_no": log.batch_no,
+							"qty": flt(log.qty_after_transaction_batch_based, 3),
+							"status": "Failed",
+							"sync_stage": "Collect MOP Log",
+							"error_type": "Validation Failed",
+							"error_message": (
+								f"Operation {md['mop_name']} is open but is not the current "
+								f"operation {pointer} of {mwo}."
+							),
+							"suggested_fix": (
+								"Repair the stale transaction (current-operation audit), then run a "
+								"selective EOD."
+							),
+						},
+					)
+		return None
+
 	last_mop_data = _find_last_operation(mop_data_list)
 	if not last_mop_data:
 		_mark_all_mwo_mop_logs_synced([mwo], selective=selective)
@@ -1000,10 +1053,17 @@ def _plan_mwo_group(
 				)
 		return None
 
+	# What to move is the operation's balance, not the gathered logs' last snapshot: those
+	# are only the unsynced ones, and every Stock Entry writes its MOP Logs already synced.
+	# The target stays the gathered logs' (where the Department / Employee IR put the job).
+	balance_logs = _current_balance_logs(
+		mwo, last_mop_name, last_mop_data["logs"], last_logs
+	)
+
 	# One query for all (item_code, batch_no) → warehouse for this MWO
 	sre_map = _preload_sre_warehouse_map(mwo)
 	items, skipped_rows = _build_eod_se_rows(
-		mwo, last_mop_name, last_logs, t_warehouse, sre_map
+		mwo, last_mop_name, balance_logs, t_warehouse, sre_map
 	)
 
 	if skipped_rows and _heal_missing_sre_in_plan(
@@ -1012,7 +1072,7 @@ def _plan_mwo_group(
 		# At least one reservation was created; re-resolve once with the new SREs.
 		sre_map = _preload_sre_warehouse_map(mwo)
 		items, skipped_rows = _build_eod_se_rows(
-			mwo, last_mop_name, last_logs, t_warehouse, sre_map
+			mwo, last_mop_name, balance_logs, t_warehouse, sre_map
 		)
 
 	# Missing-SRE rows have no source warehouse and cannot be transferred or even placed
@@ -2903,6 +2963,9 @@ def _group_logs_by_company_and_mwo(logs):
 				"manufacturing_order",
 				"department",
 				"loss_wt",
+				# read by _open_non_pointer_operations (stale current-operation hold)
+				"status",
+				"department_ir_status",
 			],
 			limit_page_length=0,
 		):
@@ -3085,6 +3148,49 @@ def _apply_mwo_filter_rows(logs, filter_rows):
 	return included, excluded
 
 
+def _open_non_pointer_operations(mwo, mop_data_list):
+	"""``(pointer, [mop_data])`` for gathered operations that are OPEN but not the work order's
+	current operation (``Manufacturing Work Order.manufacturing_operation``).
+
+	Only those MWOs are held: logs on a FINISHED predecessor are normal (an Employee IR Receive
+	writes audit copies on its source operation) and keep today's behaviour. On the kggk-prod
+	copy of 2026-10-05 this matched 2 of the 571 MWOs with unsynced logs -- exactly the two whose
+	finished operations a stale Employee Issue had reopened.
+
+	Returns ``(None, [])`` whenever the answer cannot be established (no such MWO, not submitted,
+	no pointer, an operation without a known status), so edge states and DB-free planner tests
+	keep the existing behaviour.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard import (
+		is_open_operation,
+	)
+
+	if not mwo or not mop_data_list:
+		return None, []
+	mwo_row = frappe.db.get_value(
+		"Manufacturing Work Order",
+		mwo,
+		["docstatus", "manufacturing_operation"],
+		as_dict=True,
+	)
+	if not mwo_row or cint(mwo_row.get("docstatus")) != 1:
+		return None, []
+	pointer = mwo_row.get("manufacturing_operation")
+	if not pointer or not isinstance(pointer, str):
+		return None, []
+	stale = []
+	for md in mop_data_list:
+		mop_doc = md.get("mop_doc") or {}
+		status = mop_doc.get("status") if hasattr(mop_doc, "get") else None
+		if not isinstance(status, str) or not status:
+			return None, []
+		if md.get("mop_name") != pointer and is_open_operation(
+			status, mop_doc.get("department_ir_status")
+		):
+			stale.append(md)
+	return pointer, stale
+
+
 def _find_last_operation(mop_data_list):
 	"""Return the mop_data entry whose logs have the highest creation timestamp."""
 	if not mop_data_list:
@@ -3111,6 +3217,93 @@ def _get_last_logs_per_item_batch(logs):
 		if cur_sort is None or new_sort > cur_sort:
 			latest[key] = log
 	return list(latest.values())
+
+
+# Voucher types whose MOP Logs copy the balance onto an operation: a Department / Employee IR
+# hop, or the opening balance of a new operation or work order. A copy carries qty_change 0;
+# the loss rows an Employee IR also posts carry a negative one.
+_CLONE_VOUCHER_TYPES = (
+	"Department IR",
+	"Employee IR",
+	"Manufacturing Operation",
+	"Manufacturing Work Order",
+)
+
+
+def _gathered_snapshot_is_stale(operation, gathered_logs):
+	"""True when an already-synced balance copy on ``operation`` is newer than every gathered log.
+
+	The gathered logs are then leftovers of an earlier hop: a later Department / Employee IR
+	(or opening balance) on the same operation was already synced by a run whose window did
+	not cover them.
+	"""
+	newest = max(
+		(str(log.get("creation") or "") for log in gathered_logs or []), default=""
+	)
+	if not newest:
+		return False
+	return bool(
+		frappe.db.exists(
+			"MOP Log",
+			{
+				"manufacturing_operation": operation,
+				"is_cancelled": 0,
+				"is_synced": 1,
+				"voucher_type": ["in", list(_CLONE_VOUCHER_TYPES)],
+				"qty_change": 0,
+				"creation": [">", newest],
+			},
+		)
+	)
+
+
+def _current_balance_logs(mwo, operation, gathered_logs, gathered_last_logs):
+	"""The operation's balance per (item_code, batch_no): what EOD must have moved.
+
+	EOD gathers only UNSYNCED MOP Logs, but every Stock Entry writes its MOP Logs already
+	synced (``doc_events/stock_entry.sync_mop_log_for_stock_entry``: the Stock Entry moved
+	its own stock). A Material Transfer (WORK ORDER), a Material Receive (WORK ORDER) return
+	or a Customer Gold Settle swap posted after a Department / Employee IR is therefore
+	invisible in the gather, and its last snapshot is stale:
+
+	* MWO-KGJPL-RI05630-004-3-91.75-Y-01: the Department IR receive cloned 2.0 g onto Model
+	  Making; MAT-STE-74000 then issued 2.3 g more (balance 4.3, synced). EOD moved "2.0",
+	  found the MWO's own 2.3 g reserved at the target, called it done, and left the waxing
+	  2.0 g in Waxing WO.
+	* A return after the receive made EOD ask for metal already back in the store and hold
+	  the MWO as short; a Settle swap made it plan the returned customer batch and never move
+	  the Regular Stock batch that replaced it.
+
+	The canonical balance (``mop_log.get_current_mop_balance_rows``, the MOP balance view's
+	reader) includes those rows; ``_plan_owned_batch_legs`` then credits only what this MWO
+	already holds at the target and moves the rest. Two limits keep it to that case:
+
+	* Fresh snapshot only. The target comes from the gathered IR logs, so the balance may only
+	  be read when those logs are the operation's latest hop. If an already-synced balance
+	  copy on the operation is newer than every gathered log, the gathered rows are leftovers that a
+	  later run moved past (unsynced logs outside an earlier run's window): reading the
+	  balance would add rows of that later hop and send them to the old target. Such an MWO
+	  keeps the gathered snapshot, as before.
+	* Refining. Rows from before the MWO's Work Order Refining describe metal that refining
+	  took away; ``drop_pre_refining_rows`` removes them, as the IR clone writers do.
+
+	Falls back to the gathered snapshot when the operation has no readable balance.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
+		drop_pre_refining_rows,
+		get_current_mop_balance_rows,
+	)
+
+	if _gathered_snapshot_is_stale(operation, gathered_logs):
+		return gathered_last_logs
+
+	rows = drop_pre_refining_rows(
+		get_current_mop_balance_rows(
+			operation, include_fields=list(_MOP_LOG_GATHER_FIELDS)
+		),
+		mwo,
+	)
+	return rows or gathered_last_logs
 
 
 def _get_t_warehouse_from_logs(logs):

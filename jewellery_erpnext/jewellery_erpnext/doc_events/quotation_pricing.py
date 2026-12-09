@@ -7,6 +7,9 @@ They apply diamond, metal, finding, gemstone pricing based on customer price lis
 """
 import frappe
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import run_cached
 
 
@@ -125,7 +128,11 @@ def _apply_standard_pricing(
 			elif item.parentfield != "finding_detail":
 				item.is_customer_item = 1
 		if item.metal_touch:
-			item.metal_purity = metal_criteria.get((item.metal_type, item.metal_touch))
+			purity = metal_criteria.get((item.metal_type, item.metal_touch))
+			# Demo customer without Metal Criteria: keep the purity copied from the source BOM
+			# (fine weight still needs it) instead of blanking it.
+			if purity or not is_demo_customer(doc.customer):
+				item.metal_purity = purity
 
 	# Metal pricing
 	for metal in doc.metal_detail:

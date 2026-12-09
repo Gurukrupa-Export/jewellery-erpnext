@@ -4,6 +4,10 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, flt, getdate
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_serial,
+)
+from jewellery_erpnext.refining import kggk_po
 from jewellery_erpnext.refining.constants import (
 	BATCH_TYPE_UNUSED,
 	CONSOLIDATED_REFINING_TYPES,
@@ -27,7 +31,6 @@ from jewellery_erpnext.refining.doctype.refinery_price_list.refinery_price_list 
 	refining_line_terms,
 	resolve_from_index,
 )
-from jewellery_erpnext.refining import kggk_po
 from jewellery_erpnext.utils import (
 	bulk_map,
 	get_item_from_attribute,
@@ -406,7 +409,9 @@ class RefiningEntry(Document):
 	def set_from_kggk_purchase_order(self, purchase_order):
 		"""Fill this draft from KGGK's ``purchase_order``: PO details, customer, materials."""
 		if self.docstatus != 0:
-			frappe.throw(_("Only a draft Refining Entry can be filled from a Purchase Order."))
+			frappe.throw(
+				_("Only a draft Refining Entry can be filled from a Purchase Order.")
+			)
 		if cint(self.is_external):
 			frappe.throw(
 				_(
@@ -422,9 +427,9 @@ class RefiningEntry(Document):
 		received_by = data.get("gk_refining_entry")
 		if received_by and received_by != self.name:
 			frappe.throw(
-				_("KGGK Purchase Order {0} is already received by Refining Entry {1}.").format(
-					frappe.bold(purchase_order), frappe.bold(received_by)
-				)
+				_(
+					"KGGK Purchase Order {0} is already received by Refining Entry {1}."
+				).format(frappe.bold(purchase_order), frappe.bold(received_by))
 			)
 		materials = [frappe._dict(row) for row in data.get("materials") or []]
 		if not materials:
@@ -434,11 +439,17 @@ class RefiningEntry(Document):
 				)
 			)
 		missing = sorted(
-			{row.item_code for row in materials if not frappe.db.exists("Item", row.item_code)}
+			{
+				row.item_code
+				for row in materials
+				if not frappe.db.exists("Item", row.item_code)
+			}
 		)
 		if missing:
 			frappe.throw(
-				_("These items are not on this site yet: {0}").format(", ".join(missing))
+				_("These items are not on this site yet: {0}").format(
+					", ".join(missing)
+				)
 			)
 
 		# Scrap and Unused/Loose Material keep their type; a Work Order or Serial Number
@@ -503,7 +514,9 @@ class RefiningEntry(Document):
 				_(
 					"Refining Entry {0} receives KGGK Purchase Order {1}; it cannot also be "
 					"an External Refining entry."
-				).format(frappe.bold(self.name), frappe.bold(self.source_purchase_order))
+				).format(
+					frappe.bold(self.name), frappe.bold(self.source_purchase_order)
+				)
 			)
 		if not self.customer:
 			frappe.throw(
@@ -527,9 +540,9 @@ class RefiningEntry(Document):
 		)
 		if other:
 			frappe.throw(
-				_("KGGK Purchase Order {0} is already used by Refining Entry {1}.").format(
-					frappe.bold(self.source_purchase_order), frappe.bold(other)
-				)
+				_(
+					"KGGK Purchase Order {0} is already used by Refining Entry {1}."
+				).format(frappe.bold(self.source_purchase_order), frappe.bold(other))
 			)
 
 	def before_submit_po_receipt(self):
@@ -570,16 +583,18 @@ class RefiningEntry(Document):
 		se.custom_refining_entry = self.name
 		se.auto_created = 1
 		se.manufacturer = self.manufacturer
-		se.remarks = _("Received against KGGK Purchase Order {0} (Refining Entry {1})").format(
-			self.source_purchase_order, self.source_refining_entry or "-"
-		)
+		se.remarks = _(
+			"Received against KGGK Purchase Order {0} (Refining Entry {1})"
+		).format(self.source_purchase_order, self.source_refining_entry or "-")
 
 		batches = {}
 		for row in self.material_items:
 			qty = flt(row.qty, 3)
 			if not row.item_code or qty < 0.001:
 				continue
-			owned = bool(self.customer) and self._item_allows_customer_goods(row.item_code)
+			owned = bool(self.customer) and self._item_allows_customer_goods(
+				row.item_code
+			)
 			customer = self.customer if owned else None
 			batch_no = None
 			if frappe.db.get_value("Item", row.item_code, "has_batch_no"):
@@ -598,7 +613,9 @@ class RefiningEntry(Document):
 				"allow_zero_valuation_rate": 1,
 			}
 			if not batch_no:
-				line["inventory_type"] = "Customer Goods" if customer else "Regular Stock"
+				line["inventory_type"] = (
+					"Customer Goods" if customer else "Regular Stock"
+				)
 				line["customer"] = customer
 			se.append("items", line)
 
@@ -1238,6 +1255,17 @@ class RefiningEntry(Document):
 		)
 		if metal_batch:
 			metal_row["batch_no"] = metal_batch
+		if any(is_demo_serial(item.serial_no) for item in serial_rows):
+			# A demo customer's piece was received into stock at 0. Costed from it, real metal
+			# would come back at 0 and dilute the batch it joins: take the metal's own rate
+			# instead. The difference posts to the stock adjustment account.
+			metal_rate = self._returned_stone_rate(
+				self.refined_metal_item, batch_no=metal_batch
+			)
+			if metal_rate:
+				metal_row.update(
+					{"set_basic_rate_manually": 1, "basic_rate": metal_rate}
+				)
 		se.append("items", metal_row)
 
 		# Return the diamonds and gemstones intact. The refiner melts the gold alloy —
@@ -1994,7 +2022,9 @@ class RefiningEntry(Document):
 			# appears only when the loss is exactly zero.
 			if self.refining_loss > 0 and pct > 99.99:
 				pct = 99.99
-			self.recovery_percentage = pct
+			# Store it at the field's 2 dp, as _recalculate_and_persist_totals does: since
+			# Frappe 16.64 a precision-only Float column keeps 9 decimals instead of rounding.
+			self.recovery_percentage = flt(pct, 2)
 		else:
 			self.recovery_percentage = 0.0
 
@@ -2213,7 +2243,8 @@ class RefiningEntry(Document):
 					},
 				)[0]
 				qty = flt(
-					min(flt(received[0]), flt(b.actual_qty) - flt(received[1])), precision
+					min(flt(received[0]), flt(b.actual_qty) - flt(received[1])),
+					precision,
 				)
 				rows = [(None, qty)] if qty > 0 else []
 			if rows:
@@ -2242,7 +2273,8 @@ class RefiningEntry(Document):
 			):
 				continue
 			batches = {
-				b for b, _q in self._scrap_in_range(row.warehouse).get(row.item_code, [])
+				b
+				for b, _q in self._scrap_in_range(row.warehouse).get(row.item_code, [])
 			}
 			if row.batch_no not in batches:
 				outside.append(
@@ -2296,6 +2328,7 @@ class RefiningEntry(Document):
 			fields=["item_code"],
 		)
 		restricted = self._blocked_item_codes(b.item_code for b in bins)
+		candidates = []
 		for b in bins:
 			if b.item_code in restricted:
 				continue
@@ -2307,14 +2340,32 @@ class RefiningEntry(Document):
 				aq = flt(a.get("qty"), 3)
 				if aq <= 0:
 					continue
-				if (
-					frappe.db.get_value("Batch", a.get("batch_no"), "custom_employee")
-					!= self.employee
-				):
-					continue
-				rows.append(
-					{"item_code": b.item_code, "batch_no": a.get("batch_no"), "qty": aq}
+				candidates.append((b.item_code, a.get("batch_no"), aq))
+
+		# Batch.custom_employee for every candidate in one query, not one per batch.
+		batch_names = {batch_no for _item, batch_no, _qty in candidates if batch_no}
+		batch_employee = (
+			dict(
+				frappe.get_all(
+					"Batch",
+					filters={"name": ["in", list(batch_names)]},
+					fields=["name", "custom_employee"],
+					as_list=True,
 				)
+			)
+			if batch_names
+			else {}
+		)
+		for item_code, batch_no, aq in candidates:
+			if batch_no in batch_employee:
+				employee = batch_employee[batch_no]
+			else:
+				# Not returned by the bulk query (missing, or matched only by the
+				# database's case-insensitive collation): look it up as before.
+				employee = frappe.db.get_value("Batch", batch_no, "custom_employee")
+			if employee != self.employee:
+				continue
+			rows.append({"item_code": item_code, "batch_no": batch_no, "qty": aq})
 		return rows
 
 	@frappe.whitelist()
@@ -2649,6 +2700,8 @@ class RefiningEntry(Document):
 
 			sre_wh_map = self._mwo_sre_warehouse_map(keys=wanted_keys)
 
+			# Thousands of balance rows share a few items: read each stock_uom once.
+			stock_uoms = {}
 			for mwo, last_mop, mop_warehouse, balance_rows in mwo_balances:
 				for row in balance_rows:
 					qty = flt(row.get("qty"), 3)
@@ -2662,7 +2715,11 @@ class RefiningEntry(Document):
 								"Metal Purity is mandatory for Item {0}. Please check Item Variant Attribute details."
 							).format(frappe.bold(item_code))
 						)
-					uom = frappe.db.get_value("Item", item_code, "stock_uom")
+					if item_code not in stock_uoms:
+						stock_uoms[item_code] = frappe.db.get_value(
+							"Item", item_code, "stock_uom"
+						)
+					uom = stock_uoms[item_code]
 					self.append(
 						"material_items",
 						{
@@ -3740,7 +3797,9 @@ class RefiningEntry(Document):
 					window = (
 						{
 							b
-							for b, _q in self._scrap_in_range(s_wh).get(item.item_code, [])
+							for b, _q in self._scrap_in_range(s_wh).get(
+								item.item_code, []
+							)
 						}
 						if item.get("source_type") == SOURCE_TYPE_SCRAP
 						and self._scrap_date_range()
@@ -4548,6 +4607,12 @@ class RefiningEntry(Document):
 			if output_customer
 			else {}
 		)
+		# se.items holds only the consumed rows here: a demo customer's piece among them was
+		# received into stock at 0, so the gold costed from it would start a 0-value batch.
+		demo_rate = {}
+		if any(is_demo_serial(row.get("serial_no")) for row in se.items):
+			if metal_rate := self._returned_stone_rate(pure_gold_item):
+				demo_rate = {"set_basic_rate_manually": 1, "basic_rate": metal_rate}
 		if total_gold_weight > 0 and pure_gold_item:
 			new_batch = self._auto_create_batch(
 				pure_gold_item, customer=output_customer
@@ -4563,6 +4628,7 @@ class RefiningEntry(Document):
 					"is_finished_item": 1,
 					"use_serial_batch_fields": 1,
 					**output_owner_row,
+					**demo_rate,
 				},
 			)
 			batch_tracking_rows.append(
@@ -5168,8 +5234,10 @@ class RefiningEntry(Document):
 		if not self.auto_create_batch and not force:
 			return None
 
-		item = frappe.get_doc("Item", item_code)
-		if not item.has_batch_no:
+		item = frappe.get_cached_value(
+			"Item", item_code, ["has_batch_no", "batch_number_series"], as_dict=True
+		)
+		if not item or not item.has_batch_no:
 			return None
 
 		batch = frappe.new_doc("Batch")

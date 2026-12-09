@@ -802,27 +802,7 @@ def operation(mop):
 
 
 def open_operations(mwo):
-	"""Operations that are still live work: an open status and not marked Revert.
-
-	kggk_uat keeps the operation a cancelled Department Issue / Employee Receive minted, marked
-	``department_ir_status = "Revert"`` with status Not Started. That row is history, not an open
-	operation -- the rule of ``current_operation_guard.is_open_operation`` (not imported here:
-	see the module docstring).
-	"""
-	return [
-		r.name
-		for r in operations(mwo)
-		if r.status in OPEN_STATUSES and r.department_ir_status != "Revert"
-	]
-
-
-def reverted_operations(mwo):
-	"""Operations a cancel left behind as Revert history (kggk_uat), oldest first."""
-	return [
-		r.name
-		for r in operations(mwo)
-		if r.department_ir_status == "Revert" or r.status == "Revert"
-	]
+	return [r.name for r in operations(mwo) if r.status in OPEN_STATUSES]
 
 
 def time_logs(mop):
