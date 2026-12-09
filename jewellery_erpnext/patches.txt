@@ -171,5 +171,4 @@ jewellery_erpnext.patches.clear_bom_no_on_self_item_bom_rows #2026-11-27 clear B
 jewellery_erpnext.patches.set_pmo_stylebio_product_size
 jewellery_erpnext.patches.lock_material_request_items_only #2026-12-01 MR: lock only Items after Draft, not the whole form
 jewellery_erpnext.patches.move_warehouse_msl_tracking_below_transit #2026-12-02 Warehouse: MSL Tracking section no longer hides Default In-Transit Warehouse
-jewellery_erpnext.patches.split_mixed_customer_gold_fg_bom_rows #2026-12-08 split FG BOM gold rows wholly flagged as customer gold when the piece used both company and customer gold
 jewellery_erpnext.patches.ensure_read_path_indexes
