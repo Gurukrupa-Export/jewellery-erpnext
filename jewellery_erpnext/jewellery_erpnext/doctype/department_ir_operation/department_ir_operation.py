@@ -6,5 +6,4 @@ from frappe.model.document import Document
 
 
 class DepartmentIROperation(Document):
-	def get_invalid_links(self, is_submittable=False):
-		pass
+	pass
