@@ -11,6 +11,9 @@ from frappe.query_builder import CustomFunction
 from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import cint, flt, get_datetime
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.default_manufacturer import (
+	set_default_manufacturer,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
 	block_closed_mwo_operations,
 	without_closed_mwo_operations,
@@ -30,7 +33,12 @@ from jewellery_erpnext.utils import is_mwo_refined, set_values_in_bulk
 
 
 class DepartmentIR(Document):
+	def before_insert(self):
+		# Before Frappe names the document from its Manufacturer (Department-IR-.manufacturer.-...).
+		set_default_manufacturer(self)
+
 	def before_validate(self):
+		set_default_manufacturer(self)
 		if self.docstatus != 1:
 			if self.company != frappe.db.get_value(
 				"Department", self.current_department, "company"

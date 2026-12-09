@@ -14,11 +14,12 @@ on_update_after_submit (a submitted PMO's):
 
 Hold has no readiness check: it freezes the work wherever it is, in progress or in transit
 included -- while held, no IR (Issue or Receive), Stock Entry or Material Request moves for
-it, and Open puts every record back. Close needs every open work order back in planning -- the department a Split is allowed in
-(SPLIT_ALLOWED_DEPARTMENT), whatever the company suffix -- with no material on it or its
-current operation and no draft transaction for them. The Close / Hold Request Departments
-of MOP Settings are only where a requested PMO's work orders may be transferred; they do not
-count as planning.
+it, and Open puts every record back. Close needs every open work order in the Close
+Department of MOP Settings -- or, when none is set, in planning: the department a Split is
+allowed in (SPLIT_ALLOWED_DEPARTMENT), whatever the company suffix -- with no material on it
+or its current operation and no draft transaction for them. The Close / Hold Request
+Departments of MOP Settings are only where a requested PMO's work orders may be transferred;
+they do not count for a Close.
 
 Close requests. The buttons are only Hold, Open and Close. When the only reason a Close is
 refused is that the work orders are not back yet (elsewhere, in progress or in transit,
@@ -134,6 +135,7 @@ REASON_LIST_OF = {REQUEST_CLOSE: CLOSE, WITHDRAW: OPEN}
 # raw material to them.
 CLOSE_HOLD_DEPARTMENTS_DOCTYPE = "PMO Close Hold Department"
 CLOSE_HOLD_DEPARTMENTS_FIELD = "pmo_close_hold_departments"
+CLOSE_DEPARTMENT_FIELD = "pmo_close_department"
 BLOCKED_TYPES_DOCTYPE = "PMO Request Blocked Stock Entry Type"
 BLOCKED_TYPES_FIELD = "pmo_request_blocked_stock_entry_types"
 
@@ -774,8 +776,8 @@ def _problem_list(pmo_name, action, docs, stock=True):
 		elsewhere = [r for r in submitted if r.department not in allowed]
 	if elsewhere:
 		message = _(
-			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the Manufacturing Plan and Management Department."
-		)
+			"PMO cannot be closed because all linked Manufacturing Work Orders must be in the {0} Department."
+		).format(frappe.bold(_planning_label()))
 		problems.append(
 			(
 				PROBLEM_DEPARTMENT,
@@ -873,15 +875,24 @@ def _problem_list(pmo_name, action, docs, stock=True):
 	return problems
 
 
+def close_department():
+	"""MOP Settings > Close Department: where a Close needs the work orders, or None."""
+	return frappe.db.get_single_value(REASONS_SETTINGS, CLOSE_DEPARTMENT_FIELD) or None
+
+
 def _planning_departments(departments):
-	"""Those of ``departments`` that are the planning department (by its name, whatever the
-	company suffix): where a Close needs the work orders. The Close / Hold Request
-	Departments of MOP Settings do not count -- they are transfer destinations only."""
+	"""Those of ``departments`` where a Close needs the work orders: the Close Department of
+	MOP Settings, or -- when none is set -- the planning department (by its name, whatever the
+	company suffix). The Close / Hold Request Departments do not count -- they are transfer
+	destinations only."""
 	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order import (
 		SPLIT_ALLOWED_DEPARTMENT,
 	)
 
 	departments = sorted(d for d in departments if d)
+	configured = close_department()
+	if configured:
+		return {d for d in departments if d == configured}
 	allowed = set()
 	if departments:
 		names = dict(
@@ -1099,6 +1110,7 @@ def check_action(pmo, action):
 		"request_reason": request_reason,
 		"entries": [details[se] for se in plan.entries if se in details],
 		"stopped": plan.stopped,
+		"issued": plan.issued,
 	}
 
 
@@ -1117,7 +1129,11 @@ def _request_plan(doc, action, docs=None):
 		frappe.throw(
 			"<br><br>".join(transfers), title=_("{0} Refused").format(_(action))
 		)
-	return {"departments": departments, "pending": _work_orders_to_return(target, docs)}
+	return {
+		"departments": departments,
+		"close_department": _planning_label(),
+		"pending": _work_orders_to_return(target, docs),
+	}
 
 
 def _request_offer(doc, action, docs):
@@ -1141,6 +1157,7 @@ def _request_offer(doc, action, docs):
 		"problems": [message for _kind, message in problems],
 		"reasons": _configured_reasons(request),
 		"departments": departments,
+		"close_department": _planning_label(),
 		"pending": _work_orders_to_return(action, docs),
 	}
 
@@ -1483,6 +1500,8 @@ def enqueue_close(pmo, reason=None):
 		message += " " + _("Material Request {0} will be re-opened first.").format(
 			", ".join(plan.stopped)
 		)
+	if plan.issued:
+		message += " " + _issued_message(plan.issued)
 	message += " " + _("It closes once they are all cancelled; you will be notified.")
 	doc.add_comment("Info", _with_reason(message, reason))
 	frappe.msgprint(message, title=_("Close Queued"), indicator="blue")
@@ -1569,12 +1588,28 @@ def _close_job_id(pmo_name):
 	return f"pmo_close::{pmo_name}"
 
 
+def _issued_message(requests):
+	return _(
+		"Material Request {0} issued stock to work orders, which has already come back by their own entries: its Stock Entries are left as they are and it is only closed."
+	).format(", ".join(requests))
+
+
 def _close_stock_plan(material_requests):
 	"""The submitted Stock Entries that moved stock for these requests, latest first, plus
-	their End Transit receipts; and the Stopped requests among their owners.
+	their End Transit receipts; the Stopped requests among their owners; and the requests
+	left as they are because their stock was issued to a work order (``issued``).
 
 	Ownership is read from the Stock Entry rows, not the requests' custom_*_se links: those are
 	copied between requests (copy_doc, desk Duplicate).
+
+	Issued stock is never cancelled. A Close needs every work order back with no metal, so
+	what a request issued to a work order (a row with a manufacturing_operation) has already
+	left the work order's warehouse by the work order's own entries (a Material Receive, a
+	loss). Cancelling that issue, or the reserve legs before it, would take the same stock
+	out again: from another order's stock of the batch when there is some, silently, or as a
+	negative-batch error when it is reserved (PMO-GEPL-BR01005-002-0014: MAT-STE-36511 after
+	MAT-STE-40154). So such a request keeps its entries and is only closed -- and so is every
+	request sharing an entry with it, since an entry is cancelled whole.
 	"""
 	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order import (
 		_entries_in_cancel_order,
@@ -1588,15 +1623,31 @@ def _close_stock_plan(material_requests):
 				"material_request": ["in", sorted(material_requests)],
 				"docstatus": 1,
 			},
-			fields=["material_request", "parent"],
+			fields=["material_request", "parent", "manufacturing_operation"],
 		)
 		if material_requests
 		else []
 	)
+	issued = _requests_issued_to_work_orders(moved)
+	kept = [r for r in moved if r.material_request not in issued]
 	return frappe._dict(
-		entries=_entries_in_cancel_order({r.parent for r in moved}) if moved else [],
-		stopped=_stopped_requests(sorted({r.material_request for r in moved})),
+		entries=_entries_in_cancel_order({r.parent for r in kept}) if kept else [],
+		stopped=_stopped_requests(sorted({r.material_request for r in kept})),
+		issued=sorted(issued),
 	)
+
+
+def _requests_issued_to_work_orders(rows):
+	"""The requests among ``rows`` (Stock Entry Detail: material_request, parent,
+	manufacturing_operation) whose stock reached a work order, plus every request tied to
+	one of them through a shared entry, and so on until nothing more joins."""
+	issued = {r.material_request for r in rows if r.manufacturing_operation}
+	while True:
+		held = {r.parent for r in rows if r.material_request in issued}
+		joined = {r.material_request for r in rows if r.parent in held} - issued
+		if not joined:
+			return issued
+		issued |= joined
 
 
 def _check_close_rights(doc, plan):
@@ -1986,11 +2037,12 @@ def _required_close_hold_departments():
 
 
 def _planning_label():
+	"""The department a Close needs the work orders in, for a message."""
 	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order import (
 		SPLIT_ALLOWED_DEPARTMENT,
 	)
 
-	return SPLIT_ALLOWED_DEPARTMENT
+	return close_department() or SPLIT_ALLOWED_DEPARTMENT
 
 
 def _transfer_targets(departments):
