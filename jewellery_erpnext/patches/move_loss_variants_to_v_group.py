@@ -2,15 +2,19 @@
 
 Client Script Item-Form-118 moves a variant of M, ML, D, DL, DBK, G, GL, F, FL, O, OL from
 "<group> - T" to "<group> - V" when its Item form opens. Variants created on the server --
-the loss variants ``set_items_from_attribute`` makes during a loss entry -- never opened the
-form, so they stayed on "- T": no batch number series, and every batch got ERPNext's random
+the loss variants ``main_slip.create_loss_item`` / ``set_items_from_attribute`` make during
+loss posting -- never opened the form, so they stayed on "- T": no batch number series, and every batch got ERPNext's random
 7-character name (FL-G-18KT-75.4-Y-SW-PBS-6.20*1.10*10.50 MM: E3ECD0B, B6C9198, ...). New
 variants now get "- V" in ``doc_events/item.before_insert``; this moves the ones made before.
 
 Each item gets the "- V" group and the batch number series ``before_insert`` would have
-given it, and is saved. Batches that already exist keep their names; new ones get KG-style
-names. "Other Material - T" items are left alone: the batch naming has no code for
-"Other Material - V".
+given it. The fields are written straight to the row with ``update_modified=False``, not
+through ``doc.save()``: the item's "Last edited by" / ``modified`` stay as they were, and no
+Version entry is added -- a data repair, not a user's edit. ERPNext's own guard against
+turning on Has Batch No for an item that already has stock is applied here instead.
+
+Batches that already exist keep their names; new ones get KG-style names. "Other
+Material - T" items are left alone: the batch naming has no code for "Other Material - V".
 
 Only batched items are moved by default (``batched_only=1``): they are the ones getting random
 batch names. The non-batched "- T" loss variants (GL on GEPL) are left as they are; moving them
@@ -34,7 +38,7 @@ Apply -- tick "Commit":
         print(line)
 
 Nothing is committed here: the Console's "Commit" checkbox decides, so with it unticked even
-``dry_run=0`` saves nothing. Each item is saved under its own savepoint; one that fails is
+``dry_run=0`` saves nothing. Each item is written under its own savepoint; one that fails is
 undone alone and reported, and the run goes on. Pass ``names=[...]`` to limit it to some items.
 
 From a shell, ``bench --site <site> execute
@@ -43,11 +47,22 @@ does the same and commits at the end.
 """
 
 import frappe
+from frappe import _
 from frappe.utils import cint
 
 from jewellery_erpnext.jewellery_erpnext.doc_events import item as item_events
 
 SAVEPOINT = "move_loss_variant_to_v_group"
+
+# What set_variant_v_group + set_v_group_batch_series change on the item.
+REPAIRED_FIELDS = (
+	"item_group",
+	"batch_number_series",
+	"has_batch_no",
+	"create_new_batch",
+	"is_stock_item",
+	"include_item_in_manufacturing",
+)
 
 
 @frappe.whitelist()
@@ -65,13 +80,27 @@ def execute(dry_run=1, names=None, batched_only=1):
 		if not item_events.set_variant_v_group(doc):
 			skipped.append(f"{name} ({old_group}): no batch-named '- V' group")
 			continue
+		was_batched = doc.has_batch_no
 		messages = len(getattr(frappe.local, "message_log", None) or [])
 		try:
 			if not dry_run:
 				frappe.db.savepoint(SAVEPOINT)
 			item_events.set_v_group_batch_series(doc)
+			if not was_batched and _has_stock(name):
+				# The check ERPNext's Item.validate does (cant_change); set_value skips it.
+				frappe.throw(
+					_(
+						"Has Batch No can't be turned on: the item has stock transactions"
+					)
+				)
 			if not dry_run:
-				doc.save()
+				# Not doc.save(): that stamps modified / modified_by and adds a Version.
+				frappe.db.set_value(
+					"Item",
+					name,
+					{field: doc.get(field) for field in REPAIRED_FIELDS},
+					update_modified=False,
+				)
 		except Exception as e:
 			if not dry_run:
 				frappe.db.rollback(save_point=SAVEPOINT)
@@ -91,6 +120,14 @@ def execute(dry_run=1, names=None, batched_only=1):
 		"skipped": skipped,
 		"failed": failed,
 	}
+
+
+def _has_stock(item_code):
+	return bool(
+		frappe.db.exists(
+			"Stock Ledger Entry", {"item_code": item_code, "is_cancelled": 0}
+		)
+	)
 
 
 def _candidates(names=None, batched_only=1):

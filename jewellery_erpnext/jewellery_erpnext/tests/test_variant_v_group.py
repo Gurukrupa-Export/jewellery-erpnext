@@ -206,11 +206,14 @@ class TestMoveLossVariantsRepair(IntegrationTestCase):
 	def setUpClass(cls):
 		pass
 
-	def _run(self, docs, dry_run, user="Administrator", **kwargs):
+	def _run(
+		self, docs, dry_run, user="Administrator", stocked=(), set_value=None, **kwargs
+	):
 		by_name = {d.name: d for d in docs}
 		real_get_doc = frappe.get_doc
 		self.item_filters = []
 		db = MagicMock()
+		db.set_value.side_effect = set_value
 		with ExitStack() as stack:
 			stack.enter_context(_abbreviations())
 			# Taken after _abbreviations, so Attribute Value reads still reach its stub.
@@ -234,6 +237,10 @@ class TestMoveLossVariantsRepair(IntegrationTestCase):
 				patch.object(frappe.db, "commit", db.commit),
 				patch.object(frappe.db, "rollback", db.rollback),
 				patch.object(frappe.db, "savepoint", db.savepoint),
+				patch.object(frappe.db, "set_value", db.set_value),
+				patch.object(
+					repair, "_has_stock", side_effect=lambda name: name in stocked
+				),
 				patch.object(frappe.local, "session", frappe._dict(user=user)),
 				patch("builtins.print"),
 			):
@@ -266,6 +273,7 @@ class TestMoveLossVariantsRepair(IntegrationTestCase):
 		self.assertTrue(result["skipped"][0].startswith("OL-1 (Other Material - T)"))
 		self.assertIn("NO-ABBR", result["failed"][0])
 		ok.save.assert_not_called()
+		db.set_value.assert_not_called()
 		db.savepoint.assert_not_called()
 		db.rollback.assert_not_called()
 		db.commit.assert_not_called()
@@ -291,29 +299,73 @@ class TestMoveLossVariantsRepair(IntegrationTestCase):
 		self.assertTrue(result["dry_run"])
 		ok.save.assert_not_called()
 
-	def test_apply_saves_each_movable_item_and_leaves_the_commit_to_the_caller(self):
+	def test_apply_writes_each_movable_item_and_leaves_the_commit_to_the_caller(self):
 		ok, other, bad = self._docs()
 		result, db = self._run([ok, other, bad], dry_run="0")
 		self.assertFalse(result["dry_run"])
 		self.assertEqual(result["counts"], {"moved": 1, "skipped": 1, "failed": 1})
-		ok.save.assert_called_once_with()
-		other.save.assert_not_called()
-		bad.save.assert_not_called()
-		self.assertEqual(ok.item_group, "Finding - V")
-		self.assertEqual(ok.batch_number_series, "GEY6L2-F22KC-.##.")
+		db.set_value.assert_called_once_with(
+			"Item",
+			"FL-OK",
+			{
+				"item_group": "Finding - V",
+				"batch_number_series": "GEY6L2-F22KC-.##.",
+				"has_batch_no": 1,
+				"create_new_batch": 1,
+				"is_stock_item": 1,
+				"include_item_in_manufacturing": 1,
+			},
+			update_modified=False,
+		)
 		# The Console's "Commit" checkbox (or bench execute) commits; the script never does.
 		db.commit.assert_not_called()
 
-	def test_a_failed_save_is_undone_alone_and_the_run_goes_on(self):
+	def test_apply_leaves_last_edited_and_versions_alone(self):
+		# doc.save() would stamp modified / modified_by and add a Version entry.
+		ok, other, bad = self._docs()
+		_result, db = self._run([ok, other, bad], dry_run=0)
+		for doc in (ok, other, bad):
+			doc.save.assert_not_called()
+		self.assertFalse(db.set_value.call_args.kwargs["update_modified"])
+
+	def test_has_batch_no_is_not_turned_on_for_an_item_with_stock(self):
+		# batched_only=0 takes non-batched items; ERPNext's cant_change guard still holds.
+		stocked = _variant("GL", "Gemstone - T", [_row("Metal Touch", "22KT")])
+		stocked.name, stocked.save, stocked.has_batch_no = "GL-STOCK", MagicMock(), 0
+		fresh = _variant("GL", "Gemstone - T", [_row("Metal Touch", "22KT")])
+		fresh.name, fresh.save, fresh.has_batch_no = "GL-FRESH", MagicMock(), 0
+		result, db = self._run(
+			[stocked, fresh], dry_run=0, batched_only=0, stocked={"GL-STOCK"}
+		)
+		self.assertEqual(result["counts"], {"moved": 1, "skipped": 0, "failed": 1})
+		self.assertIn("GL-STOCK", result["failed"][0])
+		self.assertIn("stock transactions", result["failed"][0])
+		db.rollback.assert_called_once_with(save_point=repair.SAVEPOINT)
+		db.set_value.assert_called_once()
+		self.assertEqual(db.set_value.call_args.args[1], "GL-FRESH")
+		self.assertEqual(db.set_value.call_args.args[2]["has_batch_no"], 1)
+
+	def test_an_already_batched_item_with_stock_still_moves(self):
 		ok, _other, _bad = self._docs()
-		ok.save.side_effect = frappe.ValidationError("cannot change")
+		result, db = self._run([ok], dry_run=0, stocked={"FL-OK"})
+		self.assertEqual(result["counts"], {"moved": 1, "skipped": 0, "failed": 0})
+		db.set_value.assert_called_once()
+
+	def test_a_failed_write_is_undone_alone_and_the_run_goes_on(self):
+		ok, _other, _bad = self._docs()
 		second = _variant("FL", "Finding - T")
 		second.name, second.save = "FL-2", MagicMock()
-		result, db = self._run([ok, second], dry_run=0)
+
+		def set_value(doctype, name, *args, **kwargs):
+			if name == "FL-OK":
+				raise frappe.ValidationError("cannot write")
+
+		result, db = self._run([ok, second], dry_run=0, set_value=set_value)
 		self.assertEqual(result["counts"], {"moved": 1, "skipped": 0, "failed": 1})
+		self.assertIn("FL-OK", result["failed"][0])
 		db.rollback.assert_called_once_with(save_point=repair.SAVEPOINT)
 		self.assertEqual(db.savepoint.call_count, 2)
-		second.save.assert_called_once_with()
+		self.assertEqual(db.set_value.call_count, 2)
 		db.commit.assert_not_called()
 
 	def test_only_a_system_manager_can_run_it(self):
