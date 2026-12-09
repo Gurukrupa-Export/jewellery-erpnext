@@ -130,5 +130,6 @@ jobs:
           # create_gold_repack_entry taking the company from the source warehouse, not the user default.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_weight_totals
           # PMO customer-goods ownership on Material Requests and Stock Entry rows. Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.subcontracting.test_subcontracting
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_customer_goods_material_requests
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_customer_ownership_guard
