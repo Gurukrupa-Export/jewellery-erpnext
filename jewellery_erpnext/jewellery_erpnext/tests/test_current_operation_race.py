@@ -1896,12 +1896,14 @@ class _TwinRace(_RaceCase):
 
 
 class TestIssueSubmitVersusDepartmentSubmit(_TwinRace):
-	"""Exactly one of the two commits and the loser leaves no MOP / MOP Log / MWO change.
+	"""Never both committed, and a loser leaves no MOP / MOP Log / MWO change. The Department Issue
+	draft is saved first, so it holds the work order (decision of 2026-12-09).
 
-	``draft``: the Employee Issue is a saved draft (the production path: draft, then a queued
-	submit). Its draft blocks the Department Issue, so the Employee Issue wins in BOTH orders.
-	``rest``: the Employee Issue is inserted with docstatus 1 (REST insert-and-submit), so
-	whoever takes the lock block first wins.
+	``draft``: a LEGACY pair -- the Employee Issue draft was saved next to the Department Issue
+	draft before that rule (emulated with ``fixtures.hidden``). Each draft blocks the other's
+	submit, so NEITHER commits, in both orders: one of them has to be discarded.
+	``rest``: the Employee Issue is inserted with docstatus 1 (REST insert-and-submit). The
+	Department Issue draft refuses it in both orders, so the Department Issue wins.
 	"""
 
 	def _history(self, eir_mode):
@@ -1912,10 +1914,10 @@ class TestIssueSubmitVersusDepartmentSubmit(_TwinRace):
 			roles = {transfer.name: "DIR"}
 			name = self.doc_name(f"EIR-{tag}")
 			if eir_mode == "draft":
-				# After the Department Issue draft: Department IR drafts never block.
 				draft = fx.employee_ir(self.world, "Issue", [mwo], employee="MM1")
 				draft.flags.fixture_name = name
-				fx.insert_ir(draft)
+				with fx.hidden("Department IR", transfer.name):
+					fx.insert_ir(draft)
 			roles[name] = "EIR"
 			return roles
 
@@ -1951,57 +1953,72 @@ class TestIssueSubmitVersusDepartmentSubmit(_TwinRace):
 	def _run(self, eir_mode, first):
 		second = "D" if first == "E" else "E"
 		x, y = self.twins(self._history(eir_mode))
-		winner = "E" if eir_mode == "draft" else first
+		winner = None if eir_mode == "draft" else "D"
 		reports, evidence = self.run_race(
 			x,
 			y,
 			first=first,
 			second=second,
 			actions=self._actions(x, eir_mode),
-			reference=[self._actions(y, eir_mode)[winner]],
+			reference=[self._actions(y, eir_mode)[winner]] if winner else [],
 			needles=("FOR UPDATE", "tabManufacturing Operation", x.mop),
 		)
-		loser = "D" if winner == "E" else "E"
-		won, lost = self.attempt(reports, winner), self.attempt(reports, loser)
-		self.assert_ok(won)
-		error = self.assert_refused(lost, *GUARD_ERRORS)
 		eir = next(n for n, r in x.roles.items() if r == "EIR")
 		dir_ = next(n for n, r in x.roles.items() if r == "DIR")
+		errors = {}
+		for side in ("E", "D"):
+			if side == winner:
+				self.assert_ok(self.attempt(reports, side))
+			else:
+				errors[side] = self.assert_refused(
+					self.attempt(reports, side), *GUARD_ERRORS
+				)
 		committed = {
 			"E": self.docstatus("Employee IR", eir) == 1,
 			"D": self.docstatus("Department IR", dir_) == 1,
 		}
-		self.assertEqual(committed, {winner: True, loser: False})
-		self.assertEqual(fx.mop_logs(voucher_no=eir if loser == "E" else dir_), [])
+		self.assertEqual(committed, {"E": winner == "E", "D": winner == "D"})
+		for side in errors:
+			self.assertEqual(fx.mop_logs(voucher_no=eir if side == "E" else dir_), [])
 		self.summary(
 			mode=eir_mode,
 			first=first,
 			winner=winner,
-			loser=error["type"],
-			raised_in=_where(error),
+			losers={k: v["type"] for k, v in errors.items()},
+			raised_in={k: _where(v) for k, v in errors.items()},
 			lock_wait=evidence,
 		)
-		return error
+		return errors
 
-	def test_saved_eir_draft_takes_the_block_first(self):
-		error = self._run("draft", first="E")
-		# D's snapshot predates E's commit, so its plain read still shows E as a draft; the
-		# confirmation sees E submitted and drops it. D is refused on the fresh operation
-		# (WIP now), before any side effect.
-		self.assertEqual(error["type"], "CurrentOperationError")
-		self.assertNotIn("final_draft_check", error["frames"])
+	def test_legacy_drafts_eir_submit_takes_the_block_first_and_neither_commits(self):
+		errors = self._run("draft", first="E")
+		# Each submit is refused by the other's draft, before any side effect.
+		self.assertEqual(
+			{k: v["type"] for k, v in errors.items()},
+			{"E": "OutstandingDraftError", "D": "OutstandingDraftError"},
+		)
+		for error in errors.values():
+			self.assertNotIn("final_draft_check", error["frames"])
 
-	def test_department_issue_takes_the_block_first_and_is_refused_by_the_draft(self):
-		error = self._run("draft", first="D")
+	def test_legacy_drafts_department_submit_takes_the_block_first_and_neither_commits(
+		self,
+	):
+		errors = self._run("draft", first="D")
+		self.assertEqual(
+			{k: v["type"] for k, v in errors.items()},
+			{"E": "OutstandingDraftError", "D": "OutstandingDraftError"},
+		)
+
+	def test_rest_eir_issue_takes_the_block_first_and_is_refused_by_the_department_draft(
+		self,
+	):
+		error = self._run("rest", first="E")["E"]
 		self.assertEqual(error["type"], "OutstandingDraftError")
 		self.assertNotIn("final_draft_check", error["frames"])
-
-	def test_rest_eir_issue_takes_the_block_first_and_wins(self):
-		error = self._run("rest", first="E")
-		self.assertEqual(error["type"], "CurrentOperationError")
+		self.assertIn("Department Issue", error["message"])
 
 	def test_department_issue_takes_the_block_first_and_wins(self):
-		error = self._run("rest", first="D")
+		error = self._run("rest", first="D")["E"]
 		self.assertEqual(error["type"], "StaleOperationError")
 
 
@@ -2011,10 +2028,11 @@ class TestIssueSubmitVersusDepartmentSubmit(_TwinRace):
 
 
 class TestIssueDraftVersusDepartmentSubmit(_TwinRace):
-	"""Never both committed: a new Employee Issue draft and a Department Issue submit of the same
-	work order. When the draft wins, the Department Issue -- whose snapshot predates the draft --
-	passes the plain early check, runs its side effects and is refused by the terminal NOWAIT
-	re-check, which rolls all of it back."""
+	"""Never both committed: a new Employee Issue draft and the submit of an older Department
+	Issue draft of the same work order. The Department Issue draft holds the work order
+	(decision of 2026-12-09), so the Department Issue wins in BOTH orders: taking the block
+	first, the Employee Issue draft is refused by it at once; second, it finds the operation
+	already in transit."""
 
 	def _run(self, first):
 		second = "D" if first == "E" else "E"
@@ -2052,10 +2070,10 @@ class TestIssueDraftVersusDepartmentSubmit(_TwinRace):
 			first=first,
 			second=second,
 			actions=actions(x),
-			reference=[actions(y)[first]],
+			reference=[actions(y)["D"]],
 			needles=("FOR UPDATE", "tabManufacturing Operation", x.mop),
 		)
-		won, lost = self.attempt(reports, first), self.attempt(reports, second)
+		won, lost = self.attempt(reports, "D"), self.attempt(reports, "E")
 		self.assert_ok(won)
 		error = self.assert_refused(lost, *GUARD_ERRORS)
 		eir = next(n for n, r in x.roles.items() if r == "EIR")
@@ -2065,6 +2083,8 @@ class TestIssueDraftVersusDepartmentSubmit(_TwinRace):
 			and self.docstatus("Department IR", dir_) == 1,
 			"the draft and the transfer both committed",
 		)
+		self.assertEqual(self.docstatus("Department IR", dir_), 1)
+		self.assertIsNone(self.docstatus("Employee IR", eir))
 		self.summary(
 			first=first,
 			loser=error["type"],
@@ -2073,20 +2093,108 @@ class TestIssueDraftVersusDepartmentSubmit(_TwinRace):
 		)
 		return error, x, dir_
 
-	def test_the_draft_takes_the_block_first(self):
+	def test_the_draft_takes_the_block_first_and_is_refused_by_the_department_draft(
+		self,
+	):
 		error, x, dir_ = self._run(first="E")
+		# Refused at once by the Department Issue draft (committed before the race), before
+		# any side effect; the transfer then goes through.
 		self.assertEqual(error["type"], "OutstandingDraftError")
-		# Refused by the terminal re-check AFTER the transfer ran (and was rolled back).
-		self.assertIn("final_draft_check", error["frames"])
-		self.assertEqual(self.docstatus("Department IR", dir_), 0)
-		self.assertEqual(fx.mop_logs(voucher_no=dir_), [])
-		self.assertEqual(fx.pointer(x.mwo), x.mop)
+		self.assertNotIn("final_draft_check", error["frames"])
+		self.assertIn(dir_, error["message"])
+		self.assertIn("Department Issue", error["message"])
 
 	def test_the_department_issue_takes_the_block_first(self):
 		error, x, _dir = self._run(first="D")
 		self.assertEqual(error["type"], "StaleOperationError")
 		eir = next(n for n, r in x.roles.items() if r == "EIR")
 		self.assertIsNone(self.docstatus("Employee IR", eir))
+
+
+# ==============================================================================================
+# 3b. Employee Issue DRAFT insert vs Department Issue DRAFT insert, both orders (2026-12-08)
+# ==============================================================================================
+
+
+class TestIssueDraftVersusDepartmentDraft(_TwinRace):
+	"""Exactly one draft survives when an Employee Issue draft and a Department Issue draft of
+	the same work order are saved at the same moment (the 2026-12-08 kggk pair
+	Department-IR-Labh-2026-08872 / EMP-IR-Labh-2026-55556, 17 s apart; on the dummy site the
+	two saves committed 1 ms apart). The second's snapshot predates the first's commit, so only
+	the terminal locking re-check can see the first draft -- which before 2026-12-09 read
+	Employee Issue drafts only, so a Department Issue draft saved first never refused anything."""
+
+	def _run(self, first):
+		second = "D" if first == "E" else "E"
+
+		def history(mwo, mop, tag):
+			return {
+				self.doc_name(f"EIR-{tag}"): "EIR",
+				self.doc_name(f"DIR-{tag}"): "DIR",
+			}
+
+		x, y = self.twins(history)
+
+		def actions(pair):
+			return {
+				"E": {
+					"op": "insert",
+					"kind": "eir_issue",
+					"rows": [pair.mwo],
+					"name": next(n for n, r in pair.roles.items() if r == "EIR"),
+					"label": "insert EIR draft",
+				},
+				"D": {
+					"op": "insert",
+					"kind": "dir_issue",
+					"rows": [pair.mwo],
+					"current": "MM",
+					"to": "PP",
+					"name": next(n for n, r in pair.roles.items() if r == "DIR"),
+					"label": "insert DIR draft",
+				},
+			}
+
+		reports, evidence = self.run_race(
+			x,
+			y,
+			first=first,
+			second=second,
+			actions=actions(x),
+			reference=[actions(y)[first]],
+			needles=("FOR UPDATE", "tabManufacturing Operation", x.mop),
+		)
+		won, lost = self.attempt(reports, first), self.attempt(reports, second)
+		self.assert_ok(won)
+		error = self.assert_refused(lost, "OutstandingDraftError", "WorkOrderBusyError")
+		eir = next(n for n, r in x.roles.items() if r == "EIR")
+		dir_ = next(n for n, r in x.roles.items() if r == "DIR")
+		exists = {
+			"E": self.docstatus("Employee IR", eir) is not None,
+			"D": self.docstatus("Department IR", dir_) is not None,
+		}
+		self.assertEqual(exists, {first: True, second: False})
+		if error["type"] == "OutstandingDraftError":
+			self.assertIn("final_draft_check", error["frames"])
+			self.assertIn(eir if first == "E" else dir_, error["message"])
+		self.summary(
+			first=first,
+			loser=error["type"],
+			raised_in=_where(error),
+			lock_wait=evidence,
+		)
+		return error
+
+	def test_the_department_draft_takes_the_block_first(self):
+		"""The 2026-12-08 order: before the fix the Employee Issue draft committed too."""
+		error = self._run(first="D")
+		if error["type"] == "OutstandingDraftError":
+			self.assertIn("Department Issue", error["message"])
+
+	def test_the_employee_draft_takes_the_block_first(self):
+		error = self._run(first="E")
+		if error["type"] == "OutstandingDraftError":
+			self.assertIn("Employee Issue", error["message"])
 
 
 # ==============================================================================================

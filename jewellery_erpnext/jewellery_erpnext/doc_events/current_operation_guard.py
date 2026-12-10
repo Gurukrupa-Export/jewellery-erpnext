@@ -40,6 +40,12 @@ cancel:
   Employee Issue draft blocks every new EIR and DIR on its work order until it is submitted,
   Discarded or Deleted; the document itself is excluded by name, drafts of other work orders
   never block, and the draft's age is irrelevant);
+* no OTHER Department Issue draft holds the same work order either (decision of 2026-12-09, same
+  terms). Before it, only the Employee Issue side was read: a Department Issue draft saved first
+  let an Employee Issue draft for the same work order save seconds later (MWO-KGJPL-EA10819-001-
+  4-91.75-Y-01: Department-IR-Labh-2026-08872 and EMP-IR-Labh-2026-55556, 2026-12-08), so either
+  could then be submitted. Department Receive drafts are not counted: the per-row state rule
+  already keeps an Employee transaction off an In-Transit operation;
 * cancels may only undo a transition whose effect is still the current state; an Employee Issue
   cancel is also refused while another submitted Employee Issue lists the same operation (legacy
   double issue: only the reviewed repair cancels those), and deletes only the open time log its
@@ -77,18 +83,19 @@ lock budget (:func:`_attempt_wait`):
   a Manufacturing Operation write after the work-order lock would invert RULE E.
 
 The plain reads used beside the locked rows -- every operation of the work orders, and the
-Employee Issue drafts holding them -- come from the transaction's snapshot, which can be older than
-the wait for the block. They only NOMINATE: on the locking paths every hit that would refuse is
-re-read with a record-only, non-waiting locking read first, and dropped when that read disproves it:
+Employee and Department Issue drafts holding them -- come from the transaction's snapshot, which
+can be older than the wait for the block. They only NOMINATE: on the locking paths every hit that
+would refuse is re-read with a record-only, non-waiting locking read first, and dropped when that
+read disproves it:
 
 * a later operation (successor) of the current one is re-read by primary key (``LOCK IN SHARE
   MODE NOWAIT``); one an Employee Receive or Department Issue cancel removed meanwhile -- kggk_prod
   deletes the operation it minted, kggk_uat keeps it marked Revert -- no longer counts;
-* an Employee Issue draft's row and parent are re-read by primary key (``LOCK IN SHARE MODE SKIP
-  LOCKED``); a draft submitted, discarded or moved to another work order meanwhile no longer
-  counts. A document another transaction is writing right now (typically that draft's own submit,
-  queued behind this block) keeps the snapshot's verdict: it is still a draft until that
-  transaction commits. This confirmation can only ever let a transaction go on; the terminal
+* an Employee or Department Issue draft's row and parent are re-read by primary key (``LOCK IN
+  SHARE MODE SKIP LOCKED``); a draft submitted, discarded or moved to another work order meanwhile
+  no longer counts. A document another transaction is writing right now (typically that draft's
+  own submit, queued behind this block) keeps the snapshot's verdict: it is still a draft until
+  that transaction commits. This confirmation can only ever let a transaction go on; the terminal
   re-check below still sees every draft before the commit.
 
 Successors and drafts COMMITTED after the snapshot are never missed: every writer that mints a
@@ -235,6 +242,29 @@ CHILD_TABLE_FIELD = {
 
 EIR_OPERATION_TABLE = "tabEmployee IR Operation"
 EIR_OPERATION_MWO_COLUMN = "manufacturing_work_order"
+DIR_OPERATION_TABLE = "tabDepartment IR Operation"
+
+
+class _DraftSource:
+	"""Where Issue drafts of one doctype live: the draft rule reads Employee Issue AND Department
+	Issue drafts the same way (decision of 2026-12-09, see THE RULE)."""
+
+	__slots__ = ("doctype", "table", "parent_table", "parentfield", "label")
+
+	def __init__(self, doctype, table, parentfield, label):
+		self.doctype = doctype
+		self.table = table
+		self.parent_table = f"tab{doctype}"
+		self.parentfield = parentfield
+		self.label = label
+
+
+EIR_DRAFTS = _DraftSource(
+	"Employee IR", EIR_OPERATION_TABLE, "employee_ir_operations", "Employee Issue"
+)
+DIR_DRAFTS = _DraftSource(
+	"Department IR", DIR_OPERATION_TABLE, "department_ir_operation", "Department Issue"
+)
 
 # Columns of every operation of a work order (the plain "family" read and its locking re-read).
 FAMILY_FIELDS = (
@@ -280,7 +310,7 @@ class StaleOperationError(CurrentOperationError):
 
 
 class OutstandingDraftError(CurrentOperationError):
-	"""Another Employee Issue draft already holds the work order."""
+	"""Another Employee Issue or Department Issue draft already holds the work order."""
 
 
 class AmbiguousOperationError(CurrentOperationError):
@@ -840,21 +870,21 @@ def _previous_operations(mops):
 	return sorted(previous - set(names))
 
 
-def _draft_index_name():
+def _draft_index_name(source=EIR_DRAFTS):
 	"""Name of the single-column index on ``manufacturing_work_order`` (``search_index`` in the
-	Employee IR Operation JSON), or ``None``. Frappe 16 names it ``<field>_index``, older versions
-	used the bare column name, so resolve it by column rather than by a hard-coded name.
+	Employee IR Operation / Department IR Operation JSON), or ``None``. Frappe 16 names it
+	``<field>_index``, older versions used the bare column name, so resolve it by column rather
+	than by a hard-coded name.
 	"""
 	try:
-		index = frappe.db.get_column_index(
-			EIR_OPERATION_TABLE, EIR_OPERATION_MWO_COLUMN
-		)
+		index = frappe.db.get_column_index(source.table, EIR_OPERATION_MWO_COLUMN)
 	except Exception:
 		return None
 	return index.get("Key_name") if index else None
 
 
 _logged_missing_index = False
+_logged_missing_dir_index = False
 
 
 def outstanding_issue_drafts(mwos, *, exclude=None, locking=False):
@@ -870,36 +900,71 @@ def outstanding_issue_drafts(mwos, *, exclude=None, locking=False):
 
 	The plain variant reads the snapshot: callers holding the lock block confirm its hits with
 	:func:`_confirm_drafts` before refusing anything.
+
+	Department Issue drafts: :func:`outstanding_department_issue_drafts` (same contract).
 	"""
 	global _logged_missing_index
 
 	mwos = sorted(m for m in set(mwos or []) if m)
 	if not mwos:
 		return []
-	exclude = exclude or ""
 
 	index_name = _draft_index_name() if locking else None
 	if locking and not index_name:
 		if not _logged_missing_index:
 			_logged_missing_index = True
-			frappe.log_error(
-				title=_("Current operation guard: Employee IR Operation index missing"),
-				message=_(
-					"Index `manufacturing_work_order` on `tabEmployee IR Operation` is missing; the "
-					"terminal draft re-check fell back to a plain read. Run bench migrate."
-				),
-			)
+			_log_missing_draft_index(EIR_DRAFTS)
 		locking = False
+	return _outstanding_drafts(EIR_DRAFTS, mwos, exclude or "", locking, index_name)
 
+
+def outstanding_department_issue_drafts(mwos, *, exclude=None, locking=False):
+	"""Department Issue drafts (other than ``exclude``) holding any of ``mwos``.
+
+	Same contract as :func:`outstanding_issue_drafts`; each hit also carries ``label``
+	("Department Issue") for the message. Confirm plain hits with
+	:func:`_confirm_department_drafts`.
+	"""
+	global _logged_missing_dir_index
+
+	mwos = sorted(m for m in set(mwos or []) if m)
+	if not mwos:
+		return []
+
+	index_name = _draft_index_name(DIR_DRAFTS) if locking else None
+	if locking and not index_name:
+		if not _logged_missing_dir_index:
+			_logged_missing_dir_index = True
+			_log_missing_draft_index(DIR_DRAFTS)
+		locking = False
+	drafts = _outstanding_drafts(DIR_DRAFTS, mwos, exclude or "", locking, index_name)
+	for d in drafts:
+		d["label"] = DIR_DRAFTS.label
+	return drafts
+
+
+def _log_missing_draft_index(source):
+	frappe.log_error(
+		title=_("Current operation guard: {0} Operation index missing").format(
+			source.doctype
+		),
+		message=_(
+			"Index `manufacturing_work_order` on `{0}` is missing; the terminal draft re-check "
+			"fell back to a plain read. Run bench migrate."
+		).format(source.table),
+	)
+
+
+def _outstanding_drafts(source, mwos, exclude, locking, index_name):
 	if not locking:
 		rows = frappe.db.sql(
-			"""
+			f"""
 			SELECT o.parent AS draft, o.manufacturing_work_order AS mwo, o.idx,
 				e.owner, e.creation, o.name AS row_name
-			FROM `tabEmployee IR Operation` o
-			INNER JOIN `tabEmployee IR` e ON e.name = o.parent
+			FROM `{source.table}` o
+			INNER JOIN `{source.parent_table}` e ON e.name = o.parent
 			WHERE o.manufacturing_work_order IN %(mwos)s
-				AND o.parenttype = 'Employee IR'
+				AND o.parenttype = '{source.doctype}'
 				AND e.docstatus = 0
 				AND e.type = 'Issue'
 				AND e.name != %(exclude)s
@@ -911,14 +976,14 @@ def outstanding_issue_drafts(mwos, *, exclude=None, locking=False):
 		return rows
 
 	try:
-		return _terminal_drafts(mwos, exclude, index_name)
+		return _terminal_drafts(mwos, exclude, index_name, source)
 	except (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
 		# 1020 under snapshot isolation (mapped to a deadlock) on any of its locking reads
 		_busy(_("Work order"), mwos, plural=_("this document's work orders"))
 
 
-def _terminal_drafts(mwos, exclude, index_name):
-	"""The terminal re-check: every Employee Issue draft (other than ``exclude``) holding one of
+def _terminal_drafts(mwos, exclude, index_name, source=EIR_DRAFTS):
+	"""The terminal re-check: every ``source`` Issue draft (other than ``exclude``) holding one of
 	``mwos`` as COMMITTED -- including drafts committed after this transaction's snapshot -- and
 	``WorkOrderBusyError`` when that cannot be told without waiting. Never waits (RULE E).
 
@@ -942,7 +1007,7 @@ def _terminal_drafts(mwos, exclude, index_name):
 			r[0]
 			for r in frappe.db.sql(
 				f"""
-				SELECT name FROM `{EIR_OPERATION_TABLE}` FORCE INDEX (`{index_name}`)
+				SELECT name FROM `{source.table}` FORCE INDEX (`{index_name}`)
 				WHERE manufacturing_work_order IN %(mwos)s
 				LOCK IN SHARE MODE NOWAIT
 				""",
@@ -960,7 +1025,7 @@ def _terminal_drafts(mwos, exclude, index_name):
 		for r in frappe.db.sql(
 			f"""
 			SELECT name, parent, parenttype, parentfield, manufacturing_work_order, idx, docstatus
-			FROM `{EIR_OPERATION_TABLE}`
+			FROM `{source.table}`
 			WHERE name IN %(names)s
 			LOCK IN SHARE MODE SKIP LOCKED
 			""",
@@ -976,27 +1041,27 @@ def _terminal_drafts(mwos, exclude, index_name):
 				f"""
 				SELECT o.name, o.parent, o.parenttype, o.parentfield, o.docstatus,
 					e.type, e.docstatus AS parent_docstatus
-				FROM `{EIR_OPERATION_TABLE}` o
-				LEFT JOIN `tabEmployee IR` e ON e.name = o.parent
+				FROM `{source.table}` o
+				LEFT JOIN `{source.parent_table}` e ON e.name = o.parent
 				WHERE o.name IN %(names)s
 				""",
 				{"names": skipped},
 				as_dict=True,
 			)
 		}
-		if any(_may_be_a_draft_row(then.get(n), exclude) for n in skipped):
+		if any(_may_be_a_draft_row(then.get(n), exclude, source) for n in skipped):
 			_busy(_("Work order"), mwos, plural=_("this document's work orders"))
 
-	candidates = [r for r in rows.values() if _is_draft_row(r, exclude)]
+	candidates = [r for r in rows.values() if _is_draft_row(r, exclude, source)]
 	parents = sorted({r.parent for r in candidates})
 	if not parents:
 		return []
 	heads = {
 		h.name: h
 		for h in frappe.db.sql(
-			"""
+			f"""
 			SELECT name, type, docstatus, owner, creation
-			FROM `tabEmployee IR`
+			FROM `{source.parent_table}`
 			WHERE name IN %(parents)s
 			LOCK IN SHARE MODE SKIP LOCKED
 			""",
@@ -1009,9 +1074,9 @@ def _terminal_drafts(mwos, exclude, index_name):
 		then = {
 			h.name: h
 			for h in frappe.db.sql(
-				"""
+				f"""
 				SELECT name, type, docstatus, owner, creation
-				FROM `tabEmployee IR`
+				FROM `{source.parent_table}`
 				WHERE name IN %(parents)s
 				""",
 				{"parents": locked},
@@ -1040,38 +1105,39 @@ def _terminal_drafts(mwos, exclude, index_name):
 	return drafts
 
 
-def _is_draft_row(row, exclude):
-	"""A draft row of another Employee IR's operations table."""
+def _is_draft_row(row, exclude, source=EIR_DRAFTS):
+	"""A draft row of another ``source`` document's operations table (Employee IR by default)."""
 	return bool(
 		row
-		and row.parenttype == "Employee IR"
-		and row.parentfield == "employee_ir_operations"
+		and row.parenttype == source.doctype
+		and row.parentfield == source.parentfield
 		and int(row.docstatus or 0) == 0
 		and row.parent != exclude
 	)
 
 
-def _may_be_a_draft_row(then, exclude):
+def _may_be_a_draft_row(then, exclude, source=EIR_DRAFTS):
 	"""Can a row another transaction is writing right now be another Issue draft's row?
 	``then``: the row and its parent as this transaction's snapshot shows them (``None`` =
 	unknown there). Docstatus never goes back to 0, so a row that was not a draft row then is
 	not one now."""
 	if then is None:
 		return True
-	return _is_draft_row(then, exclude) and (
+	return _is_draft_row(then, exclude, source) and (
 		then.type in (None, "Issue") and int(then.parent_docstatus or 0) == 0
 	)
 
 
-def _confirm_drafts(drafts, mwos):
+def _confirm_drafts(drafts, mwos, source=EIR_DRAFTS):
 	"""The plain-read draft hits a current read does not disprove (locking paths only).
 
 	The plain read in ``_check`` sees the transaction's snapshot, which can predate the wait for
 	the lock block: a draft submitted, discarded, deleted or moved to another work order in the
 	meantime would refuse a valid transaction ("already on Employee Issue X (Draft...)" for an X
 	that is already submitted). Each hit is re-read with record-only locking reads that never wait
-	(RULE E): its Employee IR Operation row and its parent, by primary key, ``LOCK IN SHARE MODE
-	SKIP LOCKED``. A row or parent another transaction is writing right now is skipped:
+	(RULE E): its Employee IR Operation (or, for ``DIR_DRAFTS``, Department IR Operation) row and
+	its parent, by primary key, ``LOCK IN SHARE MODE SKIP LOCKED``. A row or parent another
+	transaction is writing right now is skipped:
 
 	* row read: no longer docstatus 0, or no longer on one of ``mwos`` -> dropped;
 	* parent read: no longer a draft Issue -> dropped;
@@ -1093,7 +1159,7 @@ def _confirm_drafts(drafts, mwos):
 	if not rows:
 		return list(drafts)
 	try:
-		return _confirmed_drafts(drafts, mwos, rows)
+		return _confirmed_drafts(drafts, mwos, rows, source)
 	except (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
 		# SKIP LOCKED never waits; this is 1020 under snapshot isolation (mapped to a deadlock)
 		_busy(
@@ -1103,13 +1169,18 @@ def _confirm_drafts(drafts, mwos):
 		)
 
 
-def _confirmed_drafts(drafts, mwos, rows):
+def _confirm_department_drafts(drafts, mwos):
+	""":func:`_confirm_drafts` for Department Issue drafts."""
+	return _confirm_drafts(drafts, mwos, DIR_DRAFTS)
+
+
+def _confirmed_drafts(drafts, mwos, rows, source=EIR_DRAFTS):
 	children = {
 		c.name: c
 		for c in frappe.db.sql(
 			f"""
 			SELECT name, parent, parenttype, manufacturing_work_order, idx, docstatus
-			FROM `{EIR_OPERATION_TABLE}`
+			FROM `{source.table}`
 			WHERE name IN %(rows)s
 			LOCK IN SHARE MODE SKIP LOCKED
 			""",
@@ -1120,9 +1191,9 @@ def _confirmed_drafts(drafts, mwos, rows):
 	heads = {
 		h.name: h
 		for h in frappe.db.sql(
-			"""
+			f"""
 			SELECT name, type, docstatus, owner, creation
-			FROM `tabEmployee IR`
+			FROM `{source.parent_table}`
 			WHERE name IN %(parents)s
 			LOCK IN SHARE MODE SKIP LOCKED
 			""",
@@ -1146,21 +1217,22 @@ def _confirmed_drafts(drafts, mwos, rows):
 			)  # being written right now: still a draft until it commits
 			continue
 		if (
-			child.parenttype != "Employee IR"
+			child.parenttype != source.doctype
 			or int(child.docstatus or 0) != 0
 			or child.manufacturing_work_order not in mwos
 		):
 			continue  # submitted, discarded, or moved to another work order
-		confirmed.append(
-			frappe._dict(
-				draft=child.parent,
-				mwo=child.manufacturing_work_order,
-				idx=child.idx,
-				owner=head.owner if head is not None else d.get("owner"),
-				creation=head.creation if head is not None else d.get("creation"),
-				row_name=child.name,
-			)
+		hit = frappe._dict(
+			draft=child.parent,
+			mwo=child.manufacturing_work_order,
+			idx=child.idx,
+			owner=head.owner if head is not None else d.get("owner"),
+			creation=head.creation if head is not None else d.get("creation"),
+			row_name=child.name,
 		)
+		if d.get("label"):
+			hit.label = d.label
+		confirmed.append(hit)
 	return confirmed
 
 
@@ -1466,7 +1538,7 @@ def _draft_problems(drafts):
 			(
 				OutstandingDraftError,
 				_(
-					"{0} already on Employee Issue {1} (Draft, created {2} by {3}). Submit {1} if "
+					"{0} already on {5} {1} (Draft, created {2} by {3}). Submit {1} if "
 					"the work is still needed, or Discard it, before creating another Employee or "
 					"Department transaction for {4}."
 				).format(
@@ -1475,6 +1547,7 @@ def _draft_problems(drafts):
 					frappe.format(d.creation, {"fieldtype": "Datetime"}),
 					_b(d.owner),
 					target,
+					_(d.get("label") or EIR_DRAFTS.label),
 				),
 			)
 		)
@@ -1677,7 +1750,12 @@ def _check(doc, phase, locking):
 	drafts = outstanding_issue_drafts(row_mwos, exclude=exclude)
 	if locking and drafts:
 		drafts = _confirm_drafts(drafts, row_mwos)
-	problems += _draft_problems(drafts)
+	# Department Issue drafts hold their work orders too (decision of 2026-12-09). Excluding by
+	# bare name is safe across the two doctypes: their naming series never share a name.
+	dir_drafts = outstanding_department_issue_drafts(row_mwos, exclude=exclude)
+	if locking and dir_drafts:
+		dir_drafts = _confirm_department_drafts(dir_drafts, row_mwos)
+	problems += _draft_problems(drafts + dir_drafts)
 
 	if locking:
 		doc.flags[GUARDED_FLAG] = {
@@ -1759,15 +1837,16 @@ def check_after_receive_prelocks(doc):
 
 
 def final_draft_check(doc, method=None):
-	"""Terminal NOWAIT re-check for Employee Issue drafts (last statement of on_update/on_submit)."""
+	"""Terminal NOWAIT re-check for Employee Issue and Department Issue drafts (last statement of
+	on_update/on_submit)."""
 	if not enforcing():
 		return
 	guarded = doc.flags.get(GUARDED_FLAG)
 	if not guarded or int(doc.docstatus or 0) != guarded.get("docstatus"):
 		return
-	drafts = outstanding_issue_drafts(
-		guarded.get("mwos"), exclude=doc.name, locking=True
-	)
+	mwos = guarded.get("mwos")
+	drafts = outstanding_issue_drafts(mwos, exclude=doc.name, locking=True)
+	drafts += outstanding_department_issue_drafts(mwos, exclude=doc.name, locking=True)
 	_raise(_draft_problems(drafts), doc)
 
 
