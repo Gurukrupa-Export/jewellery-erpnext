@@ -34,6 +34,10 @@ from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.doc_events.ch
 	validate_chain,
 	validate_receive,
 )
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
+from jewellery_erpnext.customer_subcontracting.customer_gold_components import (
+	get_company_component_qty,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.doc_events.lanes import (
 	REGULAR_STOCK,
 	apportion,
@@ -405,8 +409,11 @@ class MetalConversions(Document):
 		if source_item_purity:
 			if target_item_purity:
 				if target_item_purity != 0:
-					target_qty = float(
-						(self.source_qty * source_item_purity) / target_item_purity
+					target_qty = round(
+						float(
+							(self.source_qty * source_item_purity) / target_item_purity
+						),
+						3,
 					)
 					alloy_qty = round(float((target_qty - self.source_qty)), 3)
 				else:
@@ -458,7 +465,7 @@ class MetalConversions(Document):
 				if alloy_qty_bail:
 					if flt(_alloy_qty) > alloy_qty_bail:
 						frappe.throw(
-							f"Alloy <b>{_alloy}</b> Bailance qty is {alloy_qty_bail}</br>We need {_alloy_qty} Respective <b>{self.source_warehouse}</b> Warehouse."
+							f"Alloy <b>{_alloy}</b> Bailance qty is {fmt3(alloy_qty_bail)}</br>We need {fmt3(_alloy_qty)} Respective <b>{self.source_warehouse}</b> Warehouse."
 						)
 				else:
 					frappe.throw(
@@ -477,7 +484,7 @@ class MetalConversions(Document):
 				if actual_qty:
 					if self.alloy_qty > actual_qty:
 						frappe.throw(
-							f"Alloy <b>{self.alloy}</b> Bailance qty is {actual_qty}</br>We need {self.alloy_qty} Respective <b>{self.source_warehouse}</b> Warehouse."
+							f"Alloy <b>{self.alloy}</b> Bailance qty is {fmt3(actual_qty)}</br>We need {fmt3(self.alloy_qty)} Respective <b>{self.source_warehouse}</b> Warehouse."
 						)
 				else:
 					frappe.throw(
@@ -681,22 +688,69 @@ def make_metal_stock_entry(self):
 			booked_target + flt(lane["target_qty"], precision), precision
 		)
 
-		if flt(target_alloy_qtys[idx], precision) > 0:
+		released_alloy = flt(target_alloy_qtys[idx], precision)
+		if released_alloy > 0:
 			# Alloy freed by raising the purity belongs to the lane whose metal freed
 			# it, customer included -- otherwise a customer's alloy would silently
 			# become company stock.
-			se.append(
-				"items",
-				dict(
-					_common(),
-					item_code=self.target_alloy,
-					qty=flt(target_alloy_qtys[idx], precision),
-					inventory_type=lane_inv_type,
-					customer=lane["customer"],
-					t_warehouse=target_wh,
-					custom_conversion_lane=tag,
-				),
-			)
+			#
+			# C09 CARVE-OUT. That rule is right for metal the customer supplied, and
+			# wrong for the part of the melt the COMPANY supplied. When company alloy
+			# was blended into a customer lane on an earlier conversion, raising the
+			# purity again frees some of that same company alloy -- and handing all of
+			# it back tagged to the customer converts company stock into customer
+			# stock with no transaction and no counterparty.
+			#
+			# The split is taken from RECORDED components (customer_gold_components),
+			# never re-derived from the source batches' current tags, which are mutable.
+			# ``get_company_component_qty`` returns 0.0 for a batch with no recorded
+			# components, so on a site with no component history this branch emits
+			# exactly the single row it always did -- which is why shipping it changes
+			# no existing behaviour and no existing test.
+			company_alloy = 0.0
+			if lane["customer"]:
+				company_alloy = min(
+					released_alloy,
+					flt(
+						get_company_component_qty(
+							[allocation["batch"] for allocation in lane["batches"]]
+						),
+						precision,
+					),
+				)
+
+			customer_alloy = flt(released_alloy - company_alloy, precision)
+
+			if customer_alloy > 0:
+				se.append(
+					"items",
+					dict(
+						_common(),
+						item_code=self.target_alloy,
+						qty=customer_alloy,
+						inventory_type=lane_inv_type,
+						customer=lane["customer"],
+						t_warehouse=target_wh,
+						custom_conversion_lane=tag,
+					),
+				)
+
+			if company_alloy > 0:
+				# Same lane tag on purpose: it funded this lane and its Batch Rate
+				# contribution still belongs to this lane's target batch. Only the
+				# OWNERSHIP differs.
+				se.append(
+					"items",
+					dict(
+						_common(),
+						item_code=self.target_alloy,
+						qty=company_alloy,
+						inventory_type=REGULAR_STOCK,
+						customer=None,
+						t_warehouse=target_wh,
+						custom_conversion_lane=tag,
+					),
+				)
 
 	# Replaces the old "Inventory types in Source Table are not consistent" throw. That
 	# guard existed only because this voucher used to be single-ownership by
@@ -709,7 +763,7 @@ def make_metal_stock_entry(self):
 		frappe.throw(
 			_(
 				"Target Qty {0} does not match the {1} booked across conversion lanes. Please re-save the document."
-			).format(flt(self.target_qty, precision), booked_target)
+			).format(fmt3(self.target_qty), fmt3(booked_target))
 		)
 
 	se.save()
