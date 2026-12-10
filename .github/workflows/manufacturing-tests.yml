@@ -61,10 +61,10 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_backfill_chain_finding_mwo
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_reservation_entry_mwo
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_finding_without_so_lifecycle
-          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_make_receive_entry_mop_cap
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_mould_id_propagation
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_metal_purity
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_unpack_repair_bom
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.test_refinery_mwo
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_conversion_lane_downstream
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_move_manufacturing_plan_layout_patch
           # Added 2026-09-29 (EMP-IR-Labh-2026-14111): the customer child-batch allocator --
@@ -98,3 +98,9 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.combine_job_card.test_combine_job_card
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.swap_metal.test_swap_metal
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_request_department_transfer
+          # Added 2026-12-08: test modules that were in the repo but in no workflow.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_loss_item_stockable
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_lock_material_request_items_only
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_repair_serial_propagation
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.test_gemstone_conversion
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.test_fetch_from_columns

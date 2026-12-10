@@ -4,7 +4,7 @@
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests import IntegrationTestCase
 
 from jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.gemstone_conversion import (
 	validate_gemstone_item,
@@ -30,8 +30,24 @@ SOURCE_ATTRIBUTES = {
 	"Per Pc or Per Carat": "Per Carat",
 }
 
+# Immediate lower / higher Gemstone PR values around the source's 60.
+SOURCE_PR_NEIGHBOURS = [55.0, 65.0]
 
-class TestGemstoneConversion(FrappeTestCase):
+
+class TestGemstoneConversion(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
+		cls.warehouse = frappe.get_value(
+			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
+		)
+		cls.company = frappe.get_value("Company", "Test_Company", "name")
+
 	def test_set_items_from_attribute_is_idempotent(self):
 		"""When the loss/target variant already exists but get_variant() fails to
 		match it (template has fewer attributes than the source item), the helper
@@ -61,21 +77,45 @@ class TestGemstoneConversion(FrappeTestCase):
 		variant, get_item_loss_item must raise a clear error rather than silently
 		falling back to the source's own template (which resolves to the source
 		item and trips 'Same Item should not allow')."""
-		with patch("frappe.db.get_value", return_value=None) as mock_get_value:
+		with patch("frappe.db.get_value", return_value=None) as mock_get_value, patch(
+			"jewellery_erpnext.utils.set_items_from_attribute"
+		) as mock_set_items:
 			with self.assertRaises(frappe.ValidationError):
 				get_item_loss_item(
-					"Test Company",
+					self.company,
 					"G-BUS-SQR-SYN-AD-5.00*5.00 MM-FC-35-PC",
 					"G",
 					"Missing",
 				)
 		# It must fail at the Variant Loss Table lookup, never reaching item creation.
-		mock_get_value.assert_called_once()
+		# frappe.throw / translation also call frappe.db.get_value, so count only the
+		# Variant Loss Table lookups instead of every call.
+		loss_table_lookups = [
+			c
+			for c in mock_get_value.call_args_list
+			if c.args[:1] == ("Variant Loss Table",)
+		]
+		self.assertEqual(len(loss_table_lookups), 1)
+		mock_set_items.assert_not_called()
 
 
-class TestGemstoneItemAttributeValidation(FrappeTestCase):
+class TestGemstoneItemAttributeValidation(IntegrationTestCase):
 	"""validate_gemstone_item: every attribute must match except Gemstone PR, which
-	must move by exactly one or two 5-point notches."""
+	must move to the immediate lower or higher Gemstone PR value in the Item
+	Attribute Value table. That lookup is mocked to the 55 / 65 neighbours of 60 so
+	the result does not depend on the site's attribute data."""
+
+	@classmethod
+	def setUpClass(cls):
+		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
+		cls.warehouse = frappe.get_value(
+			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
+		)
 
 	def _target(self, item_code, **overrides):
 		"""A target item identical to the source except for the given attributes."""
@@ -103,17 +143,28 @@ class TestGemstoneItemAttributeValidation(FrappeTestCase):
 		with patch(
 			f"{GEMSTONE_CONVERSION_MODULE}._get_item_attributes",
 			side_effect=lambda item_code: attribute_map[item_code],
+		), patch(
+			f"{GEMSTONE_CONVERSION_MODULE}._get_gemstone_pr_neighbours",
+			return_value=SOURCE_PR_NEIGHBOURS,
 		):
 			validate_gemstone_item(doc)
 
-	def test_accepts_each_allowed_pr_delta(self):
-		"""Source PR 60 converts to 50, 55, 65 and 70."""
-		for delta in (-10, -5, 5, 10):
-			pr = 60 + delta
+	def test_accepts_each_neighbour_pr(self):
+		"""Source PR 60 converts to its immediate neighbours, 55 and 65."""
+		for pr in (55, 65):
 			with self.subTest(gemstone_pr=pr):
 				self._validate(
 					[self._target(f"G-TARGET-{pr}", **{"Gemstone PR": str(pr)})]
 				)
+
+	def test_rejects_pr_beyond_immediate_neighbour(self):
+		"""50 and 70 skip past a neighbour, so they are not allowed."""
+		for pr in (50, 70):
+			with self.subTest(gemstone_pr=pr):
+				with self.assertRaises(frappe.ValidationError):
+					self._validate(
+						[self._target(f"G-TARGET-{pr}", **{"Gemstone PR": str(pr)})]
+					)
 
 	def test_rejects_unchanged_pr(self):
 		"""A zero delta is not a conversion, even on a differently-named item."""
@@ -122,7 +173,7 @@ class TestGemstoneItemAttributeValidation(FrappeTestCase):
 		self.assertIn("Gemstone PR", str(cm.exception))
 
 	def test_rejects_pr_delta_off_the_notch(self):
-		"""63 is within +-10 of 60 but is not a 5-point notch."""
+		"""63 is between 60 and its neighbour 65, but is not a neighbour itself."""
 		with self.assertRaises(frappe.ValidationError):
 			self._validate([self._target("G-TARGET-63", **{"Gemstone PR": "63"})])
 

@@ -55,6 +55,8 @@ CREATORS = {
 	# kggk_uat only: the draft hand-back to Central Transit and the batch consolidation.
 	"_create_central_transit_draft",
 	"consolidate_refinery_batches",
+	# The Material Receipt of a GK purchase order's material.
+	"create_po_receipt_se",
 }
 
 

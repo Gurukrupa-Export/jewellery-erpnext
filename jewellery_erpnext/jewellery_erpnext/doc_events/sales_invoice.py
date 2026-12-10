@@ -96,6 +96,22 @@ def _get_customer_metal_purity(customer, row, row_s):
 	return purity
 
 
+def _labour_e_invoice_item(metal_touch):
+	"""(name, hsn_code, uom) of the labour E Invoice Item for a metal purity, or a clear error."""
+	item = frappe.db.get_value(
+		"E Invoice Item",
+		{"is_for_labour": 1, "metal_purity": metal_touch},
+		["name", "hsn_code", "uom"],
+	)
+	if not item:
+		frappe.throw(
+			_(
+				"Set up an E Invoice Item with 'Is For Labour' ticked for purity {0}."
+			).format(metal_touch)
+		)
+	return item
+
+
 def _bom_values(bom_name, fields):
 	"""Read only ``fields`` of a BOM (attribute access, like the document).
 
@@ -516,11 +532,7 @@ def on_submit(self, method):
 				"custom_is_subcontracting_charge_row": 1,
 			},
 		)
-		custom_item, hsn_code, uom = frappe.db.get_value(
-			"E Invoice Item",
-			{"is_for_labour": 1, "metal_purity": bom_doc.metal_touch},
-			["name", "hsn_code", "uom"],
-		)
+		custom_item, hsn_code, uom = _labour_e_invoice_item(bom_doc.metal_touch)
 		new_si.append(
 			"invoice_item",
 			{
@@ -602,11 +614,7 @@ def on_submit(self, method):
 				"custom_is_subcontracting_charge_row": 1,
 			},
 		)
-		custom_item, hsn_code, uom = frappe.db.get_value(
-			"E Invoice Item",
-			{"is_for_labour": 1, "metal_purity": bom_doc.metal_touch},
-			["name", "hsn_code", "uom"],
-		)
+		custom_item, hsn_code, uom = _labour_e_invoice_item(bom_doc.metal_touch)
 		new_si.append(
 			"invoice_item",
 			{
