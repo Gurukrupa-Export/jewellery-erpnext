@@ -654,10 +654,10 @@ class ManufacturingPlan(Document):
 				item_code = item_row["item_code"]
 				frappe.throw(
 					_(
-						f"Copy BOM Not Found for <b>{item_code}</b>.</br>"
+						"Copy BOM Not Found for <b>{0}</b>.</br>"
 						"Set Copy BOM on the Purchase Order the Quotation was raised against, "
 						"then recreate the Quotation and Sales Order."
-					)
+					).format(item_code)
 				)
 
 		for row in mwo_data:

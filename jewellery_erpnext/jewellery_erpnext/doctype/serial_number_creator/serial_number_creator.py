@@ -96,8 +96,8 @@ class SerialNumberCreator(Document):
 			if mwo_name:
 				frappe.throw(
 					_(
-						f"Manufacturing Operation is required to render FG Details for MWO: {mwo_name}"
-					)
+						"Manufacturing Operation is required to render FG Details for MWO: {0}"
+					).format(mwo_name)
 				)
 			return
 
