@@ -105,6 +105,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.validati
 	validate_loss_qty,
 	validate_loss_tables_required,
 	validate_manually_book_loss_details,
+	validate_receive_not_already_done,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	update_new_mop_wtg,
@@ -572,6 +573,9 @@ class EmployeeIR(Document):
 			# Tree -> Series -> Bin -> MOP -> MWO (lock_order RULE D/E). A no-op when this
 			# attempt already decided under the block right after its early pre-locks.
 			current_operation_guard.check_after_receive_prelocks(self)
+			# #1697: refuse a Receive of operations already received (locking reads, MOP then
+			# MWO -- the rows the guard block above already holds), before anything is written.
+			validate_receive_not_already_done(self)
 
 		for row in self.employee_ir_operations:
 			if is_mould_operation and not cancel:
