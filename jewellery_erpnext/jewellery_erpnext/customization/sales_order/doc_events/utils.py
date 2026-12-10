@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.query_builder import DocType
 
+from jewellery_erpnext.utils import set_value_for_names
+
 
 def update_delivery_date(self):
 	if self.custom_updated_delivery_date:
@@ -11,11 +13,10 @@ def update_delivery_date(self):
 
 		# One UPDATE for every PMO of the order instead of one per PMO (up to ~200).
 		if pmo_list:
-			frappe.db.set_value(
+			set_value_for_names(
 				"Parent Manufacturing Order",
-				{"name": ["in", pmo_list]},
-				"custom_updated_delivery_date",
-				self.custom_updated_delivery_date,
+				pmo_list,
+				{"custom_updated_delivery_date": self.custom_updated_delivery_date},
 			)
 
 		frappe.msgprint(_("Update Delivery Date is updated"))

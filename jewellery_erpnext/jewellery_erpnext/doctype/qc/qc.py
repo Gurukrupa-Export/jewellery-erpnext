@@ -11,6 +11,8 @@ from frappe import _, db
 from frappe.model.document import Document
 from frappe.utils import cint, flt, now, time_diff
 
+from jewellery_erpnext.utils import set_value_for_names
+
 
 class QC(Document):
 	def after_insert(self):
@@ -217,11 +219,10 @@ def receive_gross_wt_from_qc(doc_name, mwo, mnf_opt, eir, g_wt, r_gwt):
 		)
 		# One UPDATE for every QC of this operation (same value) instead of one per QC.
 		if get_qc_list:
-			frappe.db.set_value(
+			set_value_for_names(
 				"QC",
-				{"name": ["in", [qc_list["name"] for qc_list in get_qc_list]]},
-				"received_gross_wt",
-				r_gwt,
+				[qc_list["name"] for qc_list in get_qc_list],
+				{"received_gross_wt": r_gwt},
 			)
 
 		emp_ir = frappe.get_doc("Employee IR", eir)
