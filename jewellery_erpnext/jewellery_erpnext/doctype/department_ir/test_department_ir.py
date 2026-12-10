@@ -1555,7 +1555,7 @@ class TestCurrentOperationGuardDepartmentDraftBlock(IntegrationTestCase):
 		get_all.assert_not_called()
 
 
-def _dir_row(name, parent, mwo="MWO-1", docstatus=0, idx=1):
+def _dept_draft_row(name, parent, mwo="MWO-1", docstatus=0, idx=1):
 	return dict(
 		name=name,
 		parent=parent,
@@ -1656,14 +1656,13 @@ class TestCurrentOperationGuardDepartmentIssueDrafts(IntegrationTestCase):
 
 	@classmethod
 	def setUpClass(cls):
-		super().setUpClass()
 		_warm_guard_caches()
 
 	CHILDREN = (
-		_dir_row("d-1", "DIR-D-0001", "MWO-1"),
-		_dir_row("d-2", "DIR-SELF", "MWO-1"),
-		_dir_row("d-3", "DIR-RECEIVE", "MWO-2", idx=2),
-		_dir_row("d-4", "DIR-SUBMITTED", "MWO-2", docstatus=1),
+		_dept_draft_row("d-1", "DIR-D-0001", "MWO-1"),
+		_dept_draft_row("d-2", "DIR-SELF", "MWO-1"),
+		_dept_draft_row("d-3", "DIR-RECEIVE", "MWO-2", idx=2),
+		_dept_draft_row("d-4", "DIR-SUBMITTED", "MWO-2", docstatus=1),
 	)
 	HEADS = (
 		_dir_head("DIR-D-0001"),
