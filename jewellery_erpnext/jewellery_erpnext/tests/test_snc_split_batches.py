@@ -63,6 +63,8 @@ class TestSNCSplitBatches(IntegrationTestCase):
 		self.stack.enter_context(
 			patch.object(frappe, "get_system_settings", side_effect=_settings)
 		)
+		# create_snc pins its naming counters first; these tests stay DB-free.
+		self.stack.enter_context(patch.object(snc, "_prelock_settlement_counters"))
 
 	def _stock(self, batches, consumable, reserved=None):
 		"""Stub the owner's batches, their consumable balance and get_batch_qty.

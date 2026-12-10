@@ -73,6 +73,8 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_loss_gate
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_customer_finding_loss_gate
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_warehouse_stock_entry
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_msl_tracking_refresh
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_msl_refresh_lock_isolation
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_ownership_priority
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_bom_field_configuration
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_repair_and_fg_bom
@@ -89,6 +91,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_variant_v_group
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_not_allowed_attribute_values
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_data_export
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_ensure_read_path_indexes
           # Added 2026-12-08: test modules that were in the repo but in no workflow.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_sales_inventory_dimension
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_backfill_non_stock_entry_dimensions
