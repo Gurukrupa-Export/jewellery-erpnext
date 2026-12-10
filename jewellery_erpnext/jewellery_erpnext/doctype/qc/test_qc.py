@@ -11,7 +11,7 @@ other call to the real function unchanged.
 """
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.exceptions import ValidationError
@@ -491,6 +491,9 @@ class TestReceiveGrossWeightFromQC(_Base):
 				),
 			)
 		)
+		# The received weight goes through the bulk helper (one UPDATE, per-name cache
+		# clears), not frappe.db.set_value.
+		self.set_value_for_names = self._start(patch.object(qc, "set_value_for_names"))
 
 	def _run(self, g_wt, r_gwt):
 		return qc.receive_gross_wt_from_qc(
@@ -507,14 +510,13 @@ class TestReceiveGrossWeightFromQC(_Base):
 				"manufacturing_operation": "MOP-1",
 			},
 		)
-		self.assertEqual(
-			self.set_value.call_args_list,
-			# One UPDATE for every QC of the operation (same value).
-			[
-				call(
-					"QC", {"name": ["in", ["QC-1", "QC-2"]]}, "received_gross_wt", "10"
-				),
-			],
+		# One UPDATE for every QC of the operation (same value).
+		self.set_value_for_names.assert_called_once_with(
+			"QC", ["QC-1", "QC-2"], {"received_gross_wt": "10"}
+		)
+		self.assertNotIn(
+			"received_gross_wt",
+			[c.args[2] for c in self.set_value.call_args_list if len(c.args) > 2],
 		)
 
 	def test_equal_weights_clear_the_loss_tables(self):

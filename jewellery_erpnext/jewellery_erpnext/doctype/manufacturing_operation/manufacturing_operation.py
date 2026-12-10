@@ -3849,11 +3849,12 @@ def finish_other_tagging_operations(doc, pmo):
 
 	# One UPDATE for all of them instead of one per operation.
 	if mop_data:
-		frappe.db.set_value(
+		from jewellery_erpnext.utils import set_value_for_names
+
+		set_value_for_names(
 			"Manufacturing Operation",
-			{"name": ["in", [mop.manufacturing_operation for mop in mop_data]]},
-			"status",
-			"Finished",
+			[mop.manufacturing_operation for mop in mop_data],
+			{"status": "Finished"},
 		)
 
 

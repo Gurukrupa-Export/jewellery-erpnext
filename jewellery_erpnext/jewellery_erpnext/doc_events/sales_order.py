@@ -18,6 +18,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
+from jewellery_erpnext.utils import set_value_for_names
 
 # Companies allowed to use Sales Type "Hybrid" (3% on company-owned material +
 # 5% on customer-supplied material within the same BOM). Extend this tuple to
@@ -3603,7 +3604,7 @@ def validate_snc(self):
 	if not serial_nos:
 		return
 	status = "Active" if self.docstatus == 2 else "Reserved"
-	frappe.db.set_value("Serial No", {"name": ["in", serial_nos]}, "status", status)
+	set_value_for_names("Serial No", serial_nos, {"status": status})
 
 
 def submit_bom(self):

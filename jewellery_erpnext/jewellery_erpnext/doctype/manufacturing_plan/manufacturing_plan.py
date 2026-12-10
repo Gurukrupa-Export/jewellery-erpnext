@@ -35,6 +35,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	make_finding_without_so_order,
 	make_manufacturing_order,
 )
+from jewellery_erpnext.utils import set_value_for_names
 
 # Sales Order fieldname -> Manufacturing Plan fieldname. The names differ because the Sales Order
 # side is a mix of a standard field (order_type), an old unprefixed custom field (sales_type) and
@@ -416,9 +417,9 @@ class ManufacturingPlan(Document):
 		# One UPDATE for every row's Tracking BOM instead of one per row (a plan carries
 		# up to ~200 rows); written once every row has passed the checks above.
 		if tracking_boms:
-			frappe.db.set_value(
+			set_value_for_names(
 				"Tracking Bom",
-				{"name": ["in", list(tracking_boms)]},
+				list(tracking_boms),
 				{"reference_doctype": self.doctype, "reference_docname": self.name},
 			)
 

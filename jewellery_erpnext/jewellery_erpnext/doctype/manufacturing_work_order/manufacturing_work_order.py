@@ -37,6 +37,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.serial_number_creator.serial_nu
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	get_item_from_attribute,
+	set_value_for_names,
 	set_values_in_bulk,
 )
 
@@ -166,11 +167,8 @@ class ManufacturingWorkOrder(Document):
 			)
 			if mop_list:
 				# One UPDATE for all of them instead of one per operation.
-				frappe.db.set_value(
-					"Manufacturing Operation",
-					{"name": ["in", mop_list]},
-					"status",
-					"Finished",
+				set_value_for_names(
+					"Manufacturing Operation", mop_list, {"status": "Finished"}
 				)
 
 		create_manufacturing_operation(self, last_operation)
