@@ -3847,9 +3847,13 @@ def finish_other_tagging_operations(doc, pmo):
 		)
 	).run(as_dict=True)  # name
 
-	for mop in mop_data:
+	# One UPDATE for all of them instead of one per operation.
+	if mop_data:
 		frappe.db.set_value(
-			"Manufacturing Operation", mop.manufacturing_operation, "status", "Finished"
+			"Manufacturing Operation",
+			{"name": ["in", [mop.manufacturing_operation for mop in mop_data]]},
+			"status",
+			"Finished",
 		)
 
 

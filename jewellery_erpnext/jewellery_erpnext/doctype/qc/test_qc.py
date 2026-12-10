@@ -509,9 +509,11 @@ class TestReceiveGrossWeightFromQC(_Base):
 		)
 		self.assertEqual(
 			self.set_value.call_args_list,
+			# One UPDATE for every QC of the operation (same value).
 			[
-				call("QC", "QC-1", "received_gross_wt", "10"),
-				call("QC", "QC-2", "received_gross_wt", "10"),
+				call(
+					"QC", {"name": ["in", ["QC-1", "QC-2"]]}, "received_gross_wt", "10"
+				),
 			],
 		)
 

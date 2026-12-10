@@ -46,6 +46,7 @@ class ManufacturingWorkOrder(Document):
 		if self.department == "Computer Aided Designing - GEPL":
 			return
 		super()._validate_links()
+
 	def autoname(self):
 		if not getattr(self, "metal_purity", None):
 			filters = {"parent": self.manufacturer, "metal_touch": self.metal_touch}
@@ -164,10 +165,13 @@ class ManufacturingWorkOrder(Document):
 				pluck="name",
 			)
 			if mop_list:
-				for mop in mop_list:
-					frappe.db.set_value(
-						"Manufacturing Operation", mop, "status", "Finished"
-					)
+				# One UPDATE for all of them instead of one per operation.
+				frappe.db.set_value(
+					"Manufacturing Operation",
+					{"name": ["in", mop_list]},
+					"status",
+					"Finished",
+				)
 
 		create_manufacturing_operation(self, last_operation)
 		if self.split_from:
@@ -1178,8 +1182,8 @@ def create_manufacturing_operation(doc, last_operation=None):
 	):
 		mop.operation = doc.department
 		mop.department = doc.department
-		mop.manufacturing_plan=""
-		mop.manufacturing_plan_kggk= doc.manufacturing_plan
+		mop.manufacturing_plan = ""
+		mop.manufacturing_plan_kggk = doc.manufacturing_plan
 		mop.flags.ignore_links = True
 	else:
 		mop.operation = operation
@@ -1999,13 +2003,20 @@ def update_photoshop_images(manufacturing_work_order, images=None):
 	return {"success": True, "updated": sorted(valid)}
 
 
-
 import json
 
-
 _STANDARD_KEYS = (
-	"name", "owner", "creation", "modified", "modified_by", "docstatus", "idx",
-	"parent", "parentfield", "parenttype", "doctype",
+	"name",
+	"owner",
+	"creation",
+	"modified",
+	"modified_by",
+	"docstatus",
+	"idx",
+	"parent",
+	"parentfield",
+	"parenttype",
+	"doctype",
 )
 
 

@@ -140,18 +140,30 @@ class TestSalesOrder(IntegrationTestCase):
 			type("I", (), {"serial_no": "SRL-B", "bom": "BOM-B"})(),
 		]
 
+		def assert_one_update(setv, status):
+			# One UPDATE for all serials, not one per row.
+			setv.assert_called_once()
+			doctype, filters, field, value = setv.call_args.args
+			self.assertEqual((doctype, field, value), ("Serial No", "status", status))
+			self.assertEqual(filters["name"][0], "in")
+			self.assertCountEqual(filters["name"][1], ["SRL-A", "SRL-B"])
+
 		with patch(
 			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.frappe.db.set_value"
 		) as setv:
 			so.docstatus = 0
 			so_events.validate_snc(so)
-			setv.assert_any_call("Serial No", "SRL-A", "status", "Reserved")
-			setv.assert_any_call("Serial No", "SRL-B", "status", "Reserved")
+			assert_one_update(setv, "Reserved")
 
+			setv.reset_mock()
 			so.docstatus = 2
 			so_events.validate_snc(so)
-			setv.assert_any_call("Serial No", "SRL-A", "status", "Active")
-			setv.assert_any_call("Serial No", "SRL-B", "status", "Active")
+			assert_one_update(setv, "Active")
+
+			setv.reset_mock()
+			so.items = [type("I", (), {"serial_no": None, "bom": "BOM-C"})()]
+			so_events.validate_snc(so)
+			setv.assert_not_called()
 
 	def test_validate_quotation_item_copies_from_quotation_when_empty(self):
 		from jewellery_erpnext.jewellery_erpnext.doc_events import (
