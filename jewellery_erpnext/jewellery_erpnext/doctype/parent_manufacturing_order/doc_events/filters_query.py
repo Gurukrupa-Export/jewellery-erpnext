@@ -152,6 +152,81 @@ def validate_outright_grade(sales_type, grade, customer, diamond_quality):
 	)
 
 
+#: Sales Types whose company-diamond orders may never draw a customer-diamond-quality stone
+#: (client test cases OR06/OR07/OR08 and HY06). Outwork is the customer's own stone.
+CUSTOMER_GRADE_REFUSED_SALES_TYPES = ("Outright", "Hybrid")
+
+
+def refuses_customer_grade(order):
+	"""True when ``order`` (a PMO dict) is a company-diamond Outright or Hybrid order."""
+	return bool(
+		order
+		and order.get("sales_type") in CUSTOMER_GRADE_REFUSED_SALES_TYPES
+		and not cint(order.get("is_customer_diamond"))
+	)
+
+
+def item_diamond_grades(item_codes):
+	"""Item code -> its Diamond Grade variant attribute, in one query."""
+	names = sorted({code for code in item_codes if code})
+	if not names:
+		return {}
+	return {
+		attr.parent: attr.attribute_value
+		for attr in frappe.get_all(
+			"Item Variant Attribute",
+			filters={"parent": ["in", names], "attribute": "Diamond Grade"},
+			fields=["parent", "attribute_value"],
+		)
+		if attr.attribute_value
+	}
+
+
+def customer_grade_rows(order, rows):
+	"""``(idx, item_code, grade)`` for every row drawing a customer-diamond-quality grade that
+	``order`` may not use; empty when the order admits it.
+
+	A Hybrid order whose own resolved ``diamond_grade`` is a flagged grade keeps it: Hybrid may
+	fall back to a flagged grade at PMO save (``pick_diamond_grade``), and refusing the stone
+	the order itself names would strand it. Outright cannot carry one (``validate_outright_grade``).
+	"""
+	if not refuses_customer_grade(order):
+		return []
+	grades = item_diamond_grades([row.get("item_code") for row in rows])
+	if not grades:
+		return []
+	flags = _grade_flags(set(grades.values()))
+	exempt = order.get("diamond_grade") if order.get("sales_type") == "Hybrid" else None
+	return [
+		(row.get("idx"), row.get("item_code"), grades[row.get("item_code")])
+		for row in rows
+		if grades.get(row.get("item_code"))
+		and flags.get(grades[row.get("item_code")])
+		and grades[row.get("item_code")] != exempt
+	]
+
+
+def refuse_customer_grade_diamond(order, rows, pmo_name=None):
+	"""Throw when ``rows`` draw a customer-diamond-quality grade on a company-diamond order."""
+	found = customer_grade_rows(order, rows)
+	if not found:
+		return
+	frappe.throw(
+		_(
+			"{0} is a {1} order on company diamonds, so a Customer Diamond Quality grade cannot "
+			"be used: {2}."
+		).format(
+			frappe.bold(pmo_name or order.get("name")),
+			order.get("sales_type"),
+			", ".join(
+				_("row {0}: {1} ({2})").format(idx, item, grade)
+				for idx, item, grade in found
+			),
+		),
+		title=_("Customer Diamond Grade Not Allowed"),
+	)
+
+
 def customer_grades(customer, diamond_quality):
 	"""Every grade configured for a customer/quality pair, in diamond_grade_1..4 order."""
 	if not (customer and diamond_quality):
