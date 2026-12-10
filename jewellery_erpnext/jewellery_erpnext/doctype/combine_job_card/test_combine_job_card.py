@@ -163,11 +163,18 @@ class TestLifecycle(_Base):
 			_doc().before_save()
 		self.assertEqual(
 			set_value.call_args_list,
+			# Both fields in one write per Job Card.
 			[
-				call("Job Card", "JC-1", "in_combined_job_card", True),
-				call("Job Card", "JC-1", "workstation_type", "Filing Bench"),
-				call("Job Card", "JC-2", "in_combined_job_card", True),
-				call("Job Card", "JC-2", "workstation_type", "Filing Bench"),
+				call(
+					"Job Card",
+					"JC-1",
+					{"in_combined_job_card": True, "workstation_type": "Filing Bench"},
+				),
+				call(
+					"Job Card",
+					"JC-2",
+					{"in_combined_job_card": True, "workstation_type": "Filing Bench"},
+				),
 			],
 		)
 
