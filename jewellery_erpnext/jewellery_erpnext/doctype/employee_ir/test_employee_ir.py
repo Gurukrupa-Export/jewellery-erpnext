@@ -4195,6 +4195,11 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 					f"{_EIR_MODULE}.create_operation_for_next_op",
 					side_effect=_rec(calls, "mint next operation", raises=_Stop()),
 				),
+				# #1697's already-received check (its own MOP -> MWO locking reads).
+				patch(
+					f"{_EIR_MODULE}.validate_receive_not_already_done",
+					side_effect=_rec(calls, "already-received check"),
+				),
 				patch.object(frappe.db, "get_single_value", return_value=3),
 				patch.object(frappe.db, "get_value", side_effect=get_value),
 				patch.object(
@@ -4233,6 +4238,7 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				"read drafts",
 				"read department drafts",
 				"snapshot check",
+				"already-received check",
 				"mint next operation",
 			],
 		)
@@ -4263,7 +4269,9 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 
 	def test_a_prelocked_receive_submit_neither_relocks_nor_rechecks(self):
 		"""The attempt took Tree / Series / Bin and then the block in before_validate (or
-		before_insert): on_submit_receive goes straight to the row loop."""
+		before_insert): on_submit_receive takes no pre-lock and no guard re-check. #1697's
+		already-received check still runs -- it re-reads rows this transaction already holds,
+		and it is the only refusal left when the guard is in warn mode."""
 		doc = self._receive_doc()
 		doc.flags[guard.RECEIVE_PRELOCKS_FLAG] = True
 		doc.flags[guard.GUARDED_FLAG] = {
@@ -4273,7 +4281,7 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 		}
 		with self.assertRaises(_Stop):
 			self._run_receive(doc, ops=[self._held()], wos=[_wo()])
-		self.assertEqual(self.calls, ["mint next operation"])
+		self.assertEqual(self.calls, ["already-received check", "mint next operation"])
 
 	def test_a_receive_cancel_never_counts_as_prelocked(self):
 		doc = _eir_doc("Receive", name="EIR-R-0001", docstatus=2)
