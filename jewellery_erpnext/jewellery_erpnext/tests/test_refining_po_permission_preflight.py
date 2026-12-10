@@ -348,6 +348,8 @@ class TestPreflightTripwire(_PreflightCase):
 			"company_address": "self.get('billing_address')",
 			"fetch_payment_terms_template": "not self.get('ignore_default_payment_terms_template')",
 			"ignore_permissions": "self.flags.ignore_permissions",
+			# ERPNext 16.63 (bcae9af "keep contact details in step with the contact person").
+			"contact_person": "self.get('contact_person')",
 		},
 	}
 
@@ -359,6 +361,7 @@ class TestPreflightTripwire(_PreflightCase):
 		"dispatch_address",
 		"billing_address",
 		"ignore_default_payment_terms_template",
+		"contact_person",
 	}
 
 	def test_set_missing_values_still_makes_the_replayed_call(self):
@@ -389,6 +392,7 @@ class TestPreflightTripwire(_PreflightCase):
 			"shipping_address",
 			"dispatch_address",
 			"company_address",
+			"contact_person",
 		):
 			self.assertIsNone(signature.parameters[omitted].default, omitted)
 

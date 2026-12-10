@@ -1033,7 +1033,7 @@ class RefiningEntry(Document):
 				doctype="Purchase Order",
 				company=self.company,
 				# What create_external_refining_po's order carries when set_missing_values
-				# runs: no supplier/shipping/dispatch/billing address, no
+				# runs: no supplier/shipping/dispatch/billing address, no contact person, no
 				# ignore_default_payment_terms_template, and flags.ignore_permissions=True
 				# from po.insert(ignore_permissions=True).
 				fetch_payment_terms_template=True,
