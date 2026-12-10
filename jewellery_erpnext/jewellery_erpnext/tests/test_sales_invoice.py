@@ -141,6 +141,36 @@ def _bom(**overrides):
 	return SimpleNamespace(**fields)
 
 
+_real_get_all = frappe.get_all
+
+
+def _bom_get_all(boms_by_name):
+	"""frappe.get_all side-effect for the return path's bulk BOM-totals read: answers
+	"BOM" from boms_by_name (name -> _bom()) and passes every other call through
+	unchanged, since Frappe reads translations and metadata through get_all too."""
+
+	def _get_all(*args, **kwargs):
+		doctype = args[0] if args else kwargs.get("doctype")
+		if doctype != "BOM":
+			return _real_get_all(*args, **kwargs)
+		return [
+			frappe._dict(
+				{
+					f: name if f == "name" else getattr(boms_by_name[name], f)
+					for f in kwargs["fields"]
+				}
+			)
+			for name in kwargs["filters"]["name"][1]
+			if name in boms_by_name
+		]
+
+	return _get_all
+
+
+def _bom_get_all_calls(mock_get_all):
+	return [c for c in mock_get_all.call_args_list if c.args[:1] == ("BOM",)]
+
+
 def _qb_chain_mock(run_rows):
 	"""Mock for frappe.qb.DocType().from_(...).select().distinct().where().run()."""
 	mock_qb = MagicMock()
@@ -518,14 +548,72 @@ class TestSalesInvoiceValidate(_SIBase):
 		)
 		si.calculate_taxes_and_totals = MagicMock()
 		mocks = _run_with_patches(
-			si, si_events.validate, *_std_validate_patches(include_income_account=False)
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=(
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					),
+				),
+			),
 		)
-		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		# The totals come from the one bulk read; no full BOM document is loaded.
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
 		self._assert_bom_header_sums(si)
 		mocks.set_gst_details.assert_called_once_with(si)
 		mocks.update_si_data.assert_called_once_with(si)
 		mocks.update_payment_terms.assert_called_once_with(si, {})
 		si.calculate_taxes_and_totals.assert_called_once()
+
+	def test_is_return_reads_every_row_bom_in_one_query(self):
+		si = DummySalesInvoice(
+			is_return=1,
+			items=[
+				StubItemRow(bom="BOM-1"),
+				StubItemRow(bom="BOM-2"),
+				StubItemRow(bom="BOM-1"),
+			],
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=(
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all(
+							{"BOM-1": _bom(), "BOM-2": _bom(gross_weight=4.0)}
+						),
+					),
+				),
+			),
+		)
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
+		self.assertEqual(si.custom_gross_weight, 6.0 + 4.0 + 6.0)
+
+	def test_is_return_falls_back_to_get_doc_for_a_bom_the_bulk_read_misses(self):
+		"""A BOM the bulk read does not return is loaded with get_doc, as before."""
+		si = DummySalesInvoice(
+			is_return=1, items=[StubItemRow(bom="BOM-1"), StubItemRow()]
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=(patch(f"{SI}.frappe.get_all", side_effect=_bom_get_all({})),),
+			),
+		)
+		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		self._assert_bom_header_sums(si)
 
 	def test_non_return_header_sums_and_calls_gst_and_taxes(self):
 		si = DummySalesInvoice(

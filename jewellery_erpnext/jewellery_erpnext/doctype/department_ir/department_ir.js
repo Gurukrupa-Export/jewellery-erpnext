@@ -271,14 +271,23 @@ async function get_department_ir_wo_limit(frm) {
 	const depts = [frm.doc.current_department, frm.doc.previous_department, frm.doc.next_department].filter(
 		Boolean
 	);
-	const seen = new Set();
+	const unique = [...new Set(depts)];
 	let applicable = 0;
 	let department = null;
-	for (const d of depts) {
-		if (seen.has(d)) continue;
-		seen.add(d);
-		const r = await frappe.db.get_value("Department", d, "custom_department_ir_work_order_limit");
-		const lim = cint(r && r.message && r.message.custom_department_ir_work_order_limit);
+	if (!unique.length) return { limit: applicable, department: department };
+	// One request for every department's limit instead of one per department.
+	const rows = await frappe.db.get_list("Department", {
+		filters: { name: ["in", unique] },
+		fields: ["name", "custom_department_ir_work_order_limit"],
+		limit: unique.length,
+	});
+	const limits = {};
+	(rows || []).forEach((row) => {
+		limits[row.name] = row.custom_department_ir_work_order_limit;
+	});
+	// Same order and tie-break as before: the first department with the lowest limit wins.
+	for (const d of unique) {
+		const lim = cint(limits[d]);
 		if (lim > 0 && (applicable === 0 || lim < applicable)) {
 			applicable = lim;
 			department = d;

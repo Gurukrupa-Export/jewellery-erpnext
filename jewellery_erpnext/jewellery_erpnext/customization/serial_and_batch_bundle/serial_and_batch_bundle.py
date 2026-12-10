@@ -35,9 +35,10 @@ class CustomSerialandBatchBundle(SerialandBatchBundle):
 		purchase_type = "Branch Purchase"
 		if self.voucher_type == "Purchase Receipt" and self.voucher_no:
 
-			pr_doc = frappe.get_doc("Purchase Receipt", self.voucher_no)
-
-			if pr_doc.purchase_type == "FG Purchase":
+			if (
+				frappe.db.get_value("Purchase Receipt", self.voucher_no, "purchase_type")
+				== "FG Purchase"
+			):
 				purchase_type = "FG Purchase"
 
 		kwargs = frappe._dict(
