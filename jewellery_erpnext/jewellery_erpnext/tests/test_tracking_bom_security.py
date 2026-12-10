@@ -356,15 +356,21 @@ class TestUpdateBomDetailAuthorization(IntegrationTestCase):
 		``frappe.whitelist`` records the allowed verbs in a module-level registry rather
 		than on the function, so that is what has to be asserted.
 		"""
-		allowed = frappe.allowed_http_methods_for_whitelisted_func.get(
-			q_events.update_bom_detail
+		allowed = list(
+			frappe.allowed_http_methods_for_whitelisted_func.get(
+				q_events.update_bom_detail
+			)
+			or []
 		)
 		self.assertEqual(
 			allowed, ["POST"], "update_bom_detail must be POST-only (CSRF)"
 		)
 
 	def test_tracking_bom_endpoint_is_also_post_only(self):
-		allowed = frappe.allowed_http_methods_for_whitelisted_func.get(
-			update_tracking_bom_detail
+		allowed = list(
+			frappe.allowed_http_methods_for_whitelisted_func.get(
+				update_tracking_bom_detail
+			)
+			or []
 		)
 		self.assertEqual(allowed, ["POST"])

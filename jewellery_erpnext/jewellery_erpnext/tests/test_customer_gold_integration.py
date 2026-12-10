@@ -4795,7 +4795,7 @@ class TestStateChangingEndpointsArePostOnly(_CustomerGoldIntegrationCase):
 	"""
 
 	def _allowed(self, fn):
-		return frappe.allowed_http_methods_for_whitelisted_func[fn]
+		return list(frappe.allowed_http_methods_for_whitelisted_func[fn])
 
 	def test_the_return_endpoint_is_post_only(self):
 		from jewellery_erpnext.customer_subcontracting.customer_gold_return import (
