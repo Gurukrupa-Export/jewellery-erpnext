@@ -53,7 +53,7 @@ class SketchOrder(Document):
 			setattr(s, count_field, len(self.get(source_field, [])))
 
 		label = "Hold" if count_field == "hold" else "Rejected"
-		frappe.msgprint(_(f"{label} Image is approved"))
+		frappe.msgprint(_("{0} Image is approved").format(_(label)))
 
 	def on_submit(self):
 		self.make_items()
@@ -62,7 +62,9 @@ class SketchOrder(Document):
 		if self.order_type != "Purchase":
 			for row in self.final_sketch_approval_cmo:
 				if row.item_remark != "Copy Paste Item":
-					item_template = create_item_template_from_sketch_order(self, row.name)
+					item_template = create_item_template_from_sketch_order(
+						self, row.name
+					)
 					update_item_template(self, item_template)
 					frappe.db.set_value(row.doctype, row.name, "item", item_template)
 					frappe.msgprint(
