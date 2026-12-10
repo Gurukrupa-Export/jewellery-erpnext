@@ -1,6 +1,8 @@
 # Copyright (c) 2026, Nirali and contributors
 # For license information, please see license.txt
 
+from datetime import datetime
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
@@ -789,6 +791,110 @@ def get_mwo_balance_rows(manufacturing_work_order, include_fields=None, keys=Non
 	return list(reversed(list(latest_by_key.values())))
 
 
+MAKE_RECEIVE_SE_TYPE = "Material Receive (WORK ORDER)"
+# Half a unit at precision 3, the Make Receive popup's own tolerance (``_receive_tolerance``).
+TRANSFER_QTY_TOLERANCE = 0.0005
+
+
+def get_make_receive_returns(manufacturing_work_order, item_codes):
+	"""MOP Log rows a submitted Make Receive wrote for the work order: material taken back out.
+
+	Returns ``[{"item_code", "batch_no", "qty_change", "pcs_change", "creation", "name",
+	"manufacturing_operation"}]``
+	oldest-first, ``qty_change`` negative. Read through ``frappe.db.sql`` and filtered to
+	well-formed dict rows, so suites that patch ``frappe.db.sql`` with tuples or an empty
+	list degrade to "no returns".
+	"""
+	item_codes = sorted({c for c in item_codes or () if c})
+	if not manufacturing_work_order or not item_codes:
+		return []
+	rows = frappe.db.sql(
+		"""
+		SELECT l.name, l.item_code, l.batch_no, l.qty_change, l.pcs_change, l.creation,
+			l.manufacturing_operation
+		FROM `tabMOP Log` l
+		INNER JOIN `tabStock Entry` se ON se.name = l.voucher_no
+		WHERE l.voucher_type = 'Stock Entry'
+		  AND l.is_cancelled = 0
+		  AND l.manufacturing_work_order = %(mwo)s
+		  AND l.item_code IN %(items)s
+		  AND l.qty_change < 0
+		  AND se.docstatus = 1
+		  AND se.stock_entry_type = %(se_type)s
+		ORDER BY l.creation ASC
+		""",
+		{
+			"mwo": manufacturing_work_order,
+			"items": item_codes,
+			"se_type": MAKE_RECEIVE_SE_TYPE,
+		},
+		as_dict=True,
+	)
+	rows = [
+		r
+		for r in rows or ()
+		if isinstance(r, dict) and r.get("qty_change") is not None and r.get("creation")
+	]
+	# Same rule as the transfers: only returns booked on this work order's own operations.
+	return _rows_on_own_operations(rows, manufacturing_work_order) if rows else rows
+
+
+def offset_transfers_by_returns(transfers, returns, tolerance=TRANSFER_QTY_TOLERANCE):
+	"""Take each Make Receive return off the incoming transfers it gave back.
+
+	``transfers`` and ``returns`` are one ``(item_code, batch_no)`` key's rows, each with
+	``qty_change``, ``pcs_change`` and ``creation``. Walked in time order: a return only
+	reduces transfers made before it. It first takes a transfer whose remaining qty equals
+	the returned qty exactly (oldest first) -- a whole reserved line received -- and
+	otherwise eats the open transfers oldest-first. A transfer reduced to zero qty is gone.
+
+	Without this, a line that was received and then sent back in again kept matching its
+	FIRST transfer: MOP-2612-0D3E97 issued 0.09 ct / 1 pc (MAT-STE-112285), took it back
+	(MAT-STE-112289) and re-sent it as 2 pcs (MAT-STE-112294); the popup showed 1 while the
+	operation held 2.
+
+	Returns the open transfers, oldest-first, as ``{"qty_change", "pcs_change", "name"}``.
+	"""
+
+	def _when(row):
+		# get_datetime(None) is "now"; a row without a stamp sorts first instead.
+		return get_datetime(row["creation"]) if row.get("creation") else datetime.min
+
+	events = [(_when(t), 0, "in", t) for t in transfers]
+	events += [(_when(r), 1, "out", r) for r in returns]
+	# Same instant: the transfer first, a return can only give back what came in.
+	events.sort(key=lambda e: (e[0], e[1]))
+
+	open_rows: list[dict] = []
+	for _when, _order, kind, row in events:
+		if kind == "in":
+			open_rows.append(
+				{
+					"qty_change": flt(row["qty_change"]),
+					"pcs_change": cint(row["pcs_change"]),
+					"name": row.get("name"),
+				}
+			)
+			continue
+		qty = abs(flt(row["qty_change"]))
+		pcs = abs(cint(row.get("pcs_change")))
+		exact = next(
+			(t for t in open_rows if abs(t["qty_change"] - qty) <= tolerance),
+			None,
+		)
+		for target in [exact] if exact else list(open_rows):
+			if qty <= tolerance:
+				break
+			take_qty = min(target["qty_change"], qty)
+			take_pcs = min(target["pcs_change"], pcs)
+			target["qty_change"] = flt(target["qty_change"] - take_qty, 6)
+			target["pcs_change"] -= take_pcs
+			qty -= take_qty
+			pcs -= take_pcs
+		open_rows = [t for t in open_rows if t["qty_change"] > tolerance]
+	return open_rows
+
+
 def get_mop_transfer_pcs_rows(manufacturing_work_order, keys=None):
 	"""Return per-row incoming-transfer PCS rows for a MWO, grouped by item/batch.
 
@@ -814,6 +920,10 @@ def get_mop_transfer_pcs_rows(manufacturing_work_order, keys=None):
 	operation belongs to the work order (:func:`_rows_on_own_operations`): a transfer row on
 	another work order's operation is that work order's per-line breakdown, and counting it here
 	would split this work order's PCS across a reservation it does not have.
+
+	Transfers a Make Receive later took back are offset first
+	(:func:`offset_transfers_by_returns`), so a line received and sent in again matches the
+	transfer that holds it now, not the one that was given back.
 
 	Returns ``{(item_code, batch_no): [{"qty_change", "pcs_change", "name"}, ...]}``
 	ordered oldest-first within each key. Rows missing ``pcs_change``/``qty_change``
@@ -858,8 +968,28 @@ def get_mop_transfer_pcs_rows(manufacturing_work_order, keys=None):
 				"qty_change": flt(row.get("qty_change")),
 				"pcs_change": cint(row.get("pcs_change")),
 				"name": row.get("name"),
+				"creation": row.get("creation"),
 			}
 		)
+	if not transfer_by_key:
+		return transfer_by_key
+
+	returns_by_key: dict[tuple, list] = {}
+	for ret in get_make_receive_returns(
+		manufacturing_work_order, {k[0] for k in transfer_by_key}
+	):
+		key = (ret.get("item_code"), ret.get("batch_no"))
+		if key in transfer_by_key:
+			returns_by_key.setdefault(key, []).append(ret)
+
+	for key, transfers in list(transfer_by_key.items()):
+		if key in returns_by_key:
+			transfer_by_key[key] = offset_transfers_by_returns(
+				transfers, returns_by_key[key]
+			)
+		else:
+			for t in transfers:
+				t.pop("creation", None)
 	return transfer_by_key
 
 
