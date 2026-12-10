@@ -132,3 +132,8 @@ jobs:
           # PMO customer-goods ownership on Material Requests and Stock Entry rows. Pure-logic.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_customer_goods_material_requests
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_customer_ownership_guard
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_cg_outright_rules
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_cg_outwork_rules
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_cg_hybrid_rules
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_cg_common_rules
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_hybrid_finding_batches
