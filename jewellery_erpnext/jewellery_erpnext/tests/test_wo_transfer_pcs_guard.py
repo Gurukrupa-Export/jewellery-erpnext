@@ -36,7 +36,8 @@ BATCH = "KG2F084-DNTROX6F00F05-Q89Z3"
 RM = "Diamond Setting RM - KGJPL"
 WO = "Diamond Setting WO - KGJPL"
 HAMMER = "Hammer WIP WH 32 - KGJPL"
-KEY = (MWO, DIA, BATCH, RM)
+KEY = (MWO, DIA, RM)
+BATCH_2 = "KG2F103-DNTPEX6CB0B00-07BH9"
 
 
 def _receive(qty, pcs, item=DIA, batch=BATCH):
@@ -153,6 +154,21 @@ class TestFindExcessPcs(IntegrationTestCase):
 	def test_never_received_key_is_not_capped(self):
 		self.assertEqual(self._excess([_row(0.108, 9)], []), [])
 
+	def test_pcs_moved_between_batches_of_one_item_passes(self):
+		# Received 1 + 0 over two batches (a split issue), sent back 0 + 1: same total.
+		pool_rows = [_receive(0.06, 1), _receive(0.11, 0, batch=BATCH_2)]
+		rows = [_row(0.06, 0, idx=1), _row(0.11, 1, batch=BATCH_2, idx=2)]
+		self.assertEqual(self._excess(rows, pool_rows), [])
+
+	def test_item_total_over_released_across_batches_is_flagged(self):
+		# MAT-STE-79423 (kggk-prod copy): released 1 + 0, sent back 1 + 1.
+		pool_rows = [_receive(0.06, 1), _receive(0.11, 0, batch=BATCH_2)]
+		rows = [_row(0.06, 1, idx=1), _row(0.11, 1, batch=BATCH_2, idx=2)]
+		excess = self._excess(rows, pool_rows)
+		self.assertEqual(len(excess), 1)
+		self.assertEqual(excess[0][1]["pcs"], 2)
+		self.assertEqual(excess[0][2]["pcs"], 1)
+
 	def test_gemstone_is_checked(self):
 		excess = self._excess(
 			[_row(0.5, 4, item=GEM, batch="GB1")],
@@ -165,6 +181,28 @@ class TestValidateTransferPcs(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
 		pass
+
+	def setUp(self):
+		# Tests run as Administrator, who holds System Manager: judge as a floor user.
+		sm = patch(f"{MOD}._is_system_manager", return_value=False)
+		sm.start()
+		self.addCleanup(sm.stop)
+
+	def test_system_manager_may_correct_a_wrong_issue_count(self):
+		# MOP-2612-0D3E97: issued 1 pc / 0.09 ct, BOM and packet 2, MAT-STE-112294 sent back 2.
+		with patch(f"{MOD}._is_system_manager", return_value=True), patch(
+			f"{MOD}._is_direct_user_save", return_value=True
+		), patch(f"{MOD}._fetch_pool_rows") as fetch:
+			validate_transfer_pcs(_doc([_row(0.09, 2)]))
+		fetch.assert_not_called()
+
+	def test_floor_user_is_told_to_ask_a_system_manager(self):
+		with patch(f"{MOD}._is_direct_user_save", return_value=True), patch(
+			f"{MOD}._fetch_pool_rows", return_value=[_receive(0.09, 1)]
+		):
+			with self.assertRaises(ValidationError) as ctx:
+				validate_transfer_pcs(_doc([_row(0.09, 2)]))
+		self.assertIn("System Manager", str(ctx.exception))
 
 	def test_direct_save_with_excess_throws(self):
 		with patch(f"{MOD}._is_direct_user_save", return_value=True), patch(

@@ -14,7 +14,10 @@ order into the department RM warehouse come back through this manual transfer. W
 brings back no more carats than that Make Receive released, it may not bring back more pcs either,
 or the operation gains stones that never existed (MOP-2610-H561JH: 5 pcs released, 6 sent back,
 header 70 against a BOM of 69). Extra carats mean fresh stones from department stock, which stay
-allowed. Unlike the warehouse checks this one also binds System Managers.
+allowed. The check is per item across its batches, so pcs moved between batches of the same item
+are not blocked. A System Manager may save over the cap: an issue can itself carry the wrong count
+(MOP-2612-0D3E97: Material Request and issue 1 pc, BOM and packet 2 pcs, corrected on the way back
+by MAT-STE-112294), and that correction must stay possible.
 """
 
 import frappe
@@ -267,7 +270,7 @@ def _pcs(value):
 
 
 def _transfer_keys(doc):
-	"""Group the entry's pcs rows by (work order, item, batch, source warehouse).
+	"""Group the entry's pcs rows by (work order, item, source warehouse), all batches together.
 
 	Returns ``{key: {"qty", "pcs", "idx"}}`` with ``idx`` the first row of the group.
 	"""
@@ -282,7 +285,7 @@ def _transfer_keys(doc):
 		mwo = cstr(row.get("custom_manufacturing_work_order")).strip() or header_mwo
 		if not (batch_no and s_warehouse and mwo):
 			continue
-		key = (mwo, item_code, batch_no, s_warehouse)
+		key = (mwo, item_code, s_warehouse)
 		group = out.setdefault(key, {"qty": 0.0, "pcs": 0, "idx": row.get("idx")})
 		group["qty"] += flt(row.get("qty"))
 		group["pcs"] += _pcs(row.get("pcs"))
@@ -298,8 +301,7 @@ def _fetch_pool_rows(keys, exclude=None):
 		return []
 	mwos = sorted({k[0] for k in keys})
 	items = sorted({k[1] for k in keys})
-	batches = sorted({k[2] for k in keys})
-	warehouses = sorted({k[3] for k in keys})
+	warehouses = sorted({k[2] for k in keys})
 	return frappe.db.sql(
 		"""
 		SELECT se.manufacturing_work_order AS mwo, se.stock_entry_type AS se_type,
@@ -313,7 +315,6 @@ def _fetch_pool_rows(keys, exclude=None):
 		  AND se.manufacturing_work_order IN %(mwos)s
 		  AND se.stock_entry_type IN %(se_types)s
 		  AND d.item_code IN %(items)s
-		  AND d.batch_no IN %(batches)s
 		  AND (
 			(se.stock_entry_type = %(receive)s AND d.t_warehouse IN %(warehouses)s)
 			OR (se.stock_entry_type = %(transfer)s AND d.s_warehouse IN %(warehouses)s)
@@ -324,7 +325,6 @@ def _fetch_pool_rows(keys, exclude=None):
 			"mwos": mwos,
 			"se_types": (RECEIVE_SE_TYPE, SE_TYPE),
 			"items": items,
-			"batches": batches,
 			"warehouses": warehouses,
 			"receive": RECEIVE_SE_TYPE,
 			"transfer": SE_TYPE,
@@ -334,18 +334,18 @@ def _fetch_pool_rows(keys, exclude=None):
 
 
 def _released_pool(rows):
-	"""Net (qty, pcs) still released into each department warehouse per work order, item, batch.
+	"""Net (qty, pcs) still released into each department warehouse per work order and item.
 
 	A Make Receive row into the warehouse adds; a WO transfer row out of it subtracts.
-	Returns ``{(mwo, item, batch, warehouse): {"qty", "pcs", "received"}}``, where
+	Returns ``{(mwo, item, warehouse): {"qty", "pcs", "received"}}``, where
 	``received`` says whether any Make Receive fed the key at all.
 	"""
 	pool = {}
 	for r in rows:
 		if r.get("se_type") == RECEIVE_SE_TYPE:
-			key, sign = (r.mwo, r.item_code, r.batch_no, r.t_warehouse), 1
+			key, sign = (r.mwo, r.item_code, r.t_warehouse), 1
 		elif r.get("se_type") == SE_TYPE:
-			key, sign = (r.mwo, r.item_code, r.batch_no, r.s_warehouse), -1
+			key, sign = (r.mwo, r.item_code, r.s_warehouse), -1
 		else:
 			continue
 		p = pool.setdefault(key, {"qty": 0.0, "pcs": 0, "received": False})
@@ -381,6 +381,9 @@ def validate_transfer_pcs(doc, method=None):
 	"""A manual WO transfer may not return more stones than Make Receive released."""
 	if doc.get("stock_entry_type") != SE_TYPE or not _is_direct_user_save(doc):
 		return
+	if _is_system_manager():
+		# Correcting a wrong issue count (see module docstring) is a supervised action.
+		return
 	keys = _transfer_keys(doc)
 	if not keys:
 		return
@@ -388,17 +391,17 @@ def validate_transfer_pcs(doc, method=None):
 	excess = find_excess_pcs(keys, pool)
 	if not excess:
 		return
-	(mwo, item_code, batch_no, _wh), group, released = excess[0]
+	(mwo, item_code, _wh), group, released = excess[0]
 	frappe.throw(
 		_(
-			"Row {0}: Make Receive released only {1} pcs ({2} ct) of {3} / batch {4} for {5}; "
-			"this entry carries {6} pcs. Enter the pcs that were actually received."
+			"Row {0}: Make Receive released only {1} pcs ({2} ct) of {3} for {4}; "
+			"this entry carries {5} pcs. Enter the pcs that were actually received, or ask a "
+			"System Manager to post it if the issue itself carried the wrong count."
 		).format(
 			group["idx"],
 			released["pcs"],
 			flt(released["qty"], 3),
 			item_code,
-			batch_no,
 			mwo,
 			group["pcs"],
 		),
