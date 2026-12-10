@@ -910,6 +910,8 @@ def create_operation_for_next_dept(ir_name, mwo, mop, next_department):
 		):
 			if hasattr(new_mop_doc, field):
 				setattr(new_mop_doc, field, 0)
+	if next_department == "Computer Aided Manufacturing - GEPL":
+		new_mop_doc.flags.ignore_links = True
 	new_mop_doc.insert()
 	# Point the new operation's OWNER at it; a row whose `mwo` disagrees is reported, never obeyed.
 	set_current_operation(
