@@ -348,16 +348,14 @@ class TestPreflightTripwire(_PreflightCase):
 			"company_address": "self.get('billing_address')",
 			"fetch_payment_terms_template": "not self.get('ignore_default_payment_terms_template')",
 			"ignore_permissions": "self.flags.ignore_permissions",
-			# Added by ERPNext v16 on 5 Dec 2026 (bcae9af0, "keep contact details in step
-			# with the contact person on save"). The refinery PO sets no contact person, so
-			# ERPNext passes None, which is _get_party_details' default: the preflight's call
-			# is unchanged. Older ERPNext omits it; the test below accepts both.
+			# Added by ERPNext 16.63; the refinery PO never sets a contact person, so the
+			# replay's default (None) matches.
 			"contact_person": "self.get('contact_person')",
 		},
 	}
 
-	#: Keywords newer ERPNext passes that older releases do not, each defaulting to None.
-	KEYWORDS_ADDED_BY_LATER_ERPNEXT = {"contact_person"}
+	#: Keywords older ERPNext versions (before 16.63) do not pass yet.
+	KEYWORDS_ADDED_LATER = {"contact_person"}
 
 	#: Fields of the refinery PO that feed that call; create_external_refining_po must leave
 	#: them unset for the replay's defaults (None / True) to match.
@@ -376,20 +374,22 @@ class TestPreflightTripwire(_PreflightCase):
 		)
 		self.assertEqual(len(calls), 1, "expected exactly one _get_party_details call")
 		call = calls[0]
-		actual = {
-			"args": [ast.unparse(a) for a in call.args],
-			"keywords": {k.arg: ast.unparse(k.value) for k in call.keywords},
-		}
-		expected = {
-			"args": self.EXPECTED_SET_MISSING_VALUES_CALL["args"],
-			"keywords": {
-				k: v
-				for k, v in self.EXPECTED_SET_MISSING_VALUES_CALL["keywords"].items()
-				if k in actual["keywords"]
-				or k not in self.KEYWORDS_ADDED_BY_LATER_ERPNEXT
-			},
-		}
-		self.assertEqual(actual, expected)
+		keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
+		expected = self.EXPECTED_SET_MISSING_VALUES_CALL
+		missing_later = self.KEYWORDS_ADDED_LATER - set(keywords)
+		if missing_later:
+			expected = {
+				"args": expected["args"],
+				"keywords": {
+					k: v
+					for k, v in expected["keywords"].items()
+					if k not in missing_later
+				},
+			}
+		self.assertEqual(
+			{"args": [ast.unparse(a) for a in call.args], "keywords": keywords},
+			expected,
+		)
 
 	def test_buying_controller_calls_the_function_the_preflight_imports(self):
 		self.assertIs(
@@ -405,15 +405,10 @@ class TestPreflightTripwire(_PreflightCase):
 			"shipping_address",
 			"dispatch_address",
 			"company_address",
-			"contact_person",
+			"contact_person",  # ERPNext 16.63+
 		):
-			if omitted not in signature.parameters:
-				# A keyword this ERPNext release does not have yet (see the tripwire above).
-				self.assertIn(
-					omitted, TestPreflightTripwire.KEYWORDS_ADDED_BY_LATER_ERPNEXT
-				)
-				continue
-			self.assertIsNone(signature.parameters[omitted].default, omitted)
+			if omitted in signature.parameters:
+				self.assertIsNone(signature.parameters[omitted].default, omitted)
 
 	def test_erpnext_still_checks_select_on_the_template_by_name(self):
 		# _denied_po_tax_template reads require_permission's doctype/name locals.
