@@ -573,7 +573,11 @@ class TestCustomerGoldFinishedGoodValuation(IntegrationTestCase):
 		_pass(se)  # submit()
 
 		fg = _fg(se)
-		self.assertAlmostEqual(flt(fg.basic_rate), 13942.264244426, places=6)
+		# Each consumed row's amount is rounded to the site's currency precision first: 3 on GK
+		# (303,913.476), 2 on a fresh CI site (303,913.48). Derive the rate from what the rows carry.
+		consumed = sum(flt(row.basic_amount) for row in se.items if row.s_warehouse)
+		self.assertAlmostEqual(consumed, 303913.476, places=2)
+		self.assertAlmostEqual(flt(fg.basic_rate), consumed / 21.798, places=6)
 		self.assertAlmostEqual(flt(fg.basic_amount), 303913.48, places=2)
 		self.assertEqual(fg.allow_zero_valuation_rate, 0)
 		# The flag stays where it belongs: on the customer's inputs, not the company alloy.
