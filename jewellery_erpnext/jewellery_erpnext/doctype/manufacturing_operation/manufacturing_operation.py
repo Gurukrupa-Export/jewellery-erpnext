@@ -128,6 +128,14 @@ class ManufacturingOperation(Document):
 		if self.is_new():
 			return
 
+		# A desk / API save must not reopen an operation the work order has moved past: that
+		# recreates two "current" operations. Internal writers set flags.ignore_validation
+		# (returned above) or write with set_value, so they never reach this check.
+		from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard import (
+			validate_manual_reopen,
+		)
+
+		validate_manual_reopen(self)
 		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
 			validate_operation_hold,
 		)

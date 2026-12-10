@@ -63,6 +63,8 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_restore_missing_perf_indexes
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_default_manufacturer
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_employee_ir_loss_baseline
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_current_operation_guard
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_current_operation_audit_repair
           # Added 2026-09-29 (EMP-IR-Labh-2026-14111): the receive's Process Loss child batch,
           # and the customer-loss timeline note after a successful submit (no dialog on save or submit).
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_employee_ir_customer_loss_child_batch
