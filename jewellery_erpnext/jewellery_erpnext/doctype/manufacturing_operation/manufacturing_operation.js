@@ -130,8 +130,8 @@ frappe.ui.form.on("Manufacturing Operation", {
 		if (frm.is_new() || !frm.doc.department || !frm.doc.manufacturing_work_order) {
 			return;
 		}
-		// The closed statuses are decided by can_book_loss alone (CLOSED_STATUSES), so the
-		// list lives in one place.
+		// The statuses (Not Started / WIP) are decided by can_book_loss alone
+		// (BOOKABLE_STATUSES), so the list lives in one place.
 		frappe
 			.call({
 				method: MOP_LOSS_BOOKING_METHOD + ".can_book_loss",

@@ -42,6 +42,10 @@ LOSS_VARIANTS = ("D", "G")
 # An operation in one of these no longer holds its material: Finished / Revert handed the
 # balance on, Hold is the Parent Manufacturing Order's hold.
 CLOSED_STATUSES = ("Finished", "Revert", "Hold")
+# Loss is booked only on an operation in one of these. Cancel is judged by CLOSED_STATUSES
+# instead: a loss booked while WIP stays cancellable after the operation goes to QC, since
+# its balance is still on it.
+BOOKABLE_STATUSES = ("Not Started", "WIP")
 # How the dialog's table reads in messages from the shared reservation helpers.
 TABLE_LABEL = "Loss Details"
 QTY_PRECISION = 3
@@ -90,11 +94,11 @@ def get_operation_block_reason(mop):
 		return _(
 			"Loss booking for diamond / gemstone is not enabled for department {0}."
 		).format(mop.department or _("(none)"))
-	if mop.status in CLOSED_STATUSES:
+	if mop.status not in BOOKABLE_STATUSES:
 		return _(
-			"Manufacturing Operation {0} is {1}. Loss can only be booked on an operation that "
-			"still holds the material."
-		).format(mop.name, mop.status)
+			"Manufacturing Operation {0} is {1}. Loss can be booked only on a Not Started or "
+			"WIP operation."
+		).format(mop.name, mop.status or _("(no status)"))
 	if not mop.manufacturing_work_order:
 		return _("Manufacturing Operation {0} has no Manufacturing Work Order.").format(
 			mop.name
