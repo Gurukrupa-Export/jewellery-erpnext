@@ -8,28 +8,17 @@ must equal the operation's ``operation``. The form fills and locks the fields
 
 Applies only to a person saving or submitting the entry itself (not auto-created entries, the
 Material Request builder, or background jobs), same gate as ``validate_stock_entry_type_permission``.
-
-Diamond / gemstone pcs (``validate_transfer_pcs``): stones that a Make Receive took out of a work
-order into the department RM warehouse come back through this manual transfer. When the transfer
-brings back no more carats than that Make Receive released, it may not bring back more pcs either,
-or the operation gains stones that never existed (MOP-2610-H561JH: 5 pcs released, 6 sent back,
-header 70 against a BOM of 69). Extra carats mean fresh stones from department stock, which stay
-allowed. Unlike the warehouse checks this one also binds System Managers.
 """
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr, flt
+from frappe.utils import cint, cstr
 
 from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_type import (
 	_is_direct_user_save,
 )
 
 SE_TYPE = "Material Transfer (WORK ORDER)"
-RECEIVE_SE_TYPE = "Material Receive (WORK ORDER)"
-# Item code prefixes that carry pcs (same rule as the Make Receive popup's ``is_pcs_item``).
-PCS_PREFIXES = ("D", "G")
-QTY_TOLERANCE = 0.0005
 
 
 def _user_employee(user):
@@ -259,148 +248,3 @@ def validate_cell_process(doc, method=None):
 				),
 				title=_("Process Mismatch"),
 			)
-
-
-def _pcs(value):
-	"""``Stock Entry Detail.pcs`` is a Data field ('5', '', None)."""
-	return cint(flt(value))
-
-
-def _transfer_keys(doc):
-	"""Group the entry's pcs rows by (work order, item, batch, source warehouse).
-
-	Returns ``{key: {"qty", "pcs", "idx"}}`` with ``idx`` the first row of the group.
-	"""
-	header_mwo = cstr(doc.get("manufacturing_work_order")).strip()
-	out = {}
-	for row in doc.get("items") or ():
-		item_code = cstr(row.get("item_code"))
-		if not item_code or item_code[0] not in PCS_PREFIXES:
-			continue
-		batch_no = cstr(row.get("batch_no")).strip()
-		s_warehouse = cstr(row.get("s_warehouse")).strip()
-		mwo = cstr(row.get("custom_manufacturing_work_order")).strip() or header_mwo
-		if not (batch_no and s_warehouse and mwo):
-			continue
-		key = (mwo, item_code, batch_no, s_warehouse)
-		group = out.setdefault(key, {"qty": 0.0, "pcs": 0, "idx": row.get("idx")})
-		group["qty"] += flt(row.get("qty"))
-		group["pcs"] += _pcs(row.get("pcs"))
-	return out
-
-
-def _fetch_pool_rows(keys, exclude=None):
-	"""Submitted Make Receive rows into, and WO transfer rows out of, each key's warehouse.
-
-	Joined on the header work order: a Make Receive row carries no row-level work order.
-	"""
-	if not keys:
-		return []
-	mwos = sorted({k[0] for k in keys})
-	items = sorted({k[1] for k in keys})
-	batches = sorted({k[2] for k in keys})
-	warehouses = sorted({k[3] for k in keys})
-	return frappe.db.sql(
-		"""
-		SELECT se.manufacturing_work_order AS mwo, se.stock_entry_type AS se_type,
-			d.item_code, d.batch_no, d.s_warehouse, d.t_warehouse, d.qty,
-			CAST(NULLIF(d.pcs, '') AS UNSIGNED) AS pcs
-		FROM `tabStock Entry` se
-		INNER JOIN `tabStock Entry Detail` d
-			ON d.parent = se.name AND d.parenttype = 'Stock Entry'
-		WHERE se.docstatus = 1
-		  AND se.name != %(exclude)s
-		  AND se.manufacturing_work_order IN %(mwos)s
-		  AND se.stock_entry_type IN %(se_types)s
-		  AND d.item_code IN %(items)s
-		  AND d.batch_no IN %(batches)s
-		  AND (
-			(se.stock_entry_type = %(receive)s AND d.t_warehouse IN %(warehouses)s)
-			OR (se.stock_entry_type = %(transfer)s AND d.s_warehouse IN %(warehouses)s)
-		  )
-		""",
-		{
-			"exclude": exclude or "",
-			"mwos": mwos,
-			"se_types": (RECEIVE_SE_TYPE, SE_TYPE),
-			"items": items,
-			"batches": batches,
-			"warehouses": warehouses,
-			"receive": RECEIVE_SE_TYPE,
-			"transfer": SE_TYPE,
-		},
-		as_dict=True,
-	)
-
-
-def _released_pool(rows):
-	"""Net (qty, pcs) still released into each department warehouse per work order, item, batch.
-
-	A Make Receive row into the warehouse adds; a WO transfer row out of it subtracts.
-	Returns ``{(mwo, item, batch, warehouse): {"qty", "pcs", "received"}}``, where
-	``received`` says whether any Make Receive fed the key at all.
-	"""
-	pool = {}
-	for r in rows:
-		if r.get("se_type") == RECEIVE_SE_TYPE:
-			key, sign = (r.mwo, r.item_code, r.batch_no, r.t_warehouse), 1
-		elif r.get("se_type") == SE_TYPE:
-			key, sign = (r.mwo, r.item_code, r.batch_no, r.s_warehouse), -1
-		else:
-			continue
-		p = pool.setdefault(key, {"qty": 0.0, "pcs": 0, "received": False})
-		p["qty"] += sign * flt(r.qty)
-		p["pcs"] += sign * _pcs(r.pcs)
-		if sign > 0:
-			p["received"] = True
-	return pool
-
-
-def find_excess_pcs(transfer_keys, pool):
-	"""Groups that bring back no more carats than were released but more pcs.
-
-	Returns a list of ``(key, group, released)`` tuples; empty when the entry is fine.
-	"""
-	out = []
-	for key, group in transfer_keys.items():
-		released = pool.get(key)
-		if not released or not released["received"]:
-			# Never released by a Make Receive: fresh department stock, no cap.
-			continue
-		rel_qty = max(0.0, flt(released["qty"]))
-		rel_pcs = max(0, cint(released["pcs"]))
-		if flt(group["qty"]) > rel_qty + QTY_TOLERANCE:
-			# More carats than released: fresh stones are joining, pcs may rise too.
-			continue
-		if cint(group["pcs"]) > rel_pcs:
-			out.append((key, group, {"qty": rel_qty, "pcs": rel_pcs}))
-	return out
-
-
-def validate_transfer_pcs(doc, method=None):
-	"""A manual WO transfer may not return more stones than Make Receive released."""
-	if doc.get("stock_entry_type") != SE_TYPE or not _is_direct_user_save(doc):
-		return
-	keys = _transfer_keys(doc)
-	if not keys:
-		return
-	pool = _released_pool(_fetch_pool_rows(list(keys), exclude=doc.get("name")))
-	excess = find_excess_pcs(keys, pool)
-	if not excess:
-		return
-	(mwo, item_code, batch_no, _wh), group, released = excess[0]
-	frappe.throw(
-		_(
-			"Row {0}: Make Receive released only {1} pcs ({2} ct) of {3} / batch {4} for {5}; "
-			"this entry carries {6} pcs. Enter the pcs that were actually received."
-		).format(
-			group["idx"],
-			released["pcs"],
-			flt(released["qty"], 3),
-			item_code,
-			batch_no,
-			mwo,
-			group["pcs"],
-		),
-		title=_("Pcs exceed Make Receive"),
-	)
