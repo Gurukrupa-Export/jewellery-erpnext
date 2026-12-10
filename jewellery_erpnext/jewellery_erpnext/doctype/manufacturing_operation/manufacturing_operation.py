@@ -214,7 +214,9 @@ class ManufacturingOperation(Document):
 	def on_update(self):
 		self.attach_cad_cam_file_into_item_master()  # To set MOP doctype CAD-CAM Attachment's & respective details into Item Master.
 		# self.set_wop_weight_details()  # To Set WOP doctype Weight details from MOP Doctype.
-		self.set_pmo_weight_details_in_bulk()  # To Set PMO doctype Weight details from MOP Doctype.
+		if not self.flags.skip_pmo_weight_details:
+			# Callers that save many operations of one PMO set the flag and roll up once.
+			self.set_pmo_weight_details_in_bulk()  # To Set PMO doctype Weight details from MOP Doctype.
 
 	# timer code
 	def validate_time_logs(self):
