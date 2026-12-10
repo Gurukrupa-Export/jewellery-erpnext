@@ -8,7 +8,9 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, cstr
 
-from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import refetch_fg_purchase_rate
+from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
+	refetch_fg_purchase_rate,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.purchase_order import (
 	make_subcontracting_order,
 )
@@ -28,6 +30,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	create_mwo,
 	make_manufacturing_order,
 )
+from jewellery_erpnext.utils import set_value_for_names
 
 # Sales Order fieldname -> Manufacturing Plan fieldname. The names differ because the Sales Order
 # side is a mix of a standard field (order_type), an old unprefixed custom field (sales_type) and
@@ -240,14 +243,11 @@ class ManufacturingPlan(Document):
 
 	def validate_qty_with_bom_creation(self):
 		total = 0
+		tracking_boms = set()
 		for row in self.manufacturing_plan_table:
 			# Validate Qty
 			if row.custom_tracking_bom:
-				frappe.db.set_value(
-					"Tracking Bom",
-					row.custom_tracking_bom,
-					{"reference_doctype": self.doctype, "reference_docname": self.name},
-				)
+				tracking_boms.add(row.custom_tracking_bom)
 			if not row.subcontracting:
 				row.subcontracting_qty = 0
 				row.supplier = None
@@ -264,6 +264,15 @@ class ManufacturingPlan(Document):
 			if not row.manufacturing_bom:
 				row.manufacturing_bom = row.bom
 		self.total_planned_qty = total
+
+		# One UPDATE for every row's Tracking BOM instead of one per row (a plan carries
+		# up to ~200 rows); written once every row has passed the checks above.
+		if tracking_boms:
+			set_value_for_names(
+				"Tracking Bom",
+				list(tracking_boms),
+				{"reference_doctype": self.doctype, "reference_docname": self.name},
+			)
 
 	def get_manufacturing_plan_data(self):
 		so_items = set()
