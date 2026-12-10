@@ -23,6 +23,12 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import 
 from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership import (
 	validate_loss_ownership_carried,
 )
+from jewellery_erpnext.jewellery_erpnext.customization.utils.serial_ownership import (
+	stamp_serial_row_ownership,
+)
+from jewellery_erpnext.jewellery_erpnext.customization.utils.zero_valuation import (
+	should_allow_zero_valuation,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	create_mop_log_for_stock_transfer_to_mo as create_mop_log,
 )
@@ -40,6 +46,47 @@ from jewellery_erpnext.utils import (
 )
 
 MANUFACTURER = frappe.defaults.get_user_default("manufacturer")
+
+#: Stock Entry Types historically skipped by the ``custom_pure_qty`` computation below.
+#: The exclusion is why customer metal carries ``pure_qty = 0`` -- the rows were never
+#: reached, so the zeros are "never computed", not "computed as zero". Nothing is wrong with
+#: the inputs: the 24KT item carries its Metal Purity attribute and Manufacturing Setting
+#: resolves ``pure_gold_item``.
+_PURE_QTY_LEGACY_EXCLUDED_TYPES = (
+	"Customer Goods Transfer",
+	"Customer Goods Issue",
+	"Customer Goods Received",
+)
+
+
+def _pure_qty_excluded_types():
+	"""Which Stock Entry Types skip the ``custom_pure_qty`` computation.
+
+	When the Customer Gold flow is ON, the configured receipt type is removed from the
+	exclusion list so customer receipts finally get a real pure quantity -- the balance
+	calculation, PMO allocation and the per-serial split all read it, and a wrong zero would
+	propagate into every one of them.
+
+	Scoped deliberately: only the CONFIGURED receipt type is un-excluded, and only while the
+	flag is on. Transfer and Issue keep their historical behaviour, because this project has
+	not analysed them. Every site with the flag off -- which is every site today -- keeps
+	exactly its previous behaviour.
+	"""
+	from jewellery_erpnext.customer_subcontracting.doctype.subcontracting_settings.subcontracting_settings import (
+		get_customer_gold_settings,
+		is_customer_gold_enabled,
+	)
+
+	if not is_customer_gold_enabled():
+		return _PURE_QTY_LEGACY_EXCLUDED_TYPES
+
+	configured_type = get_customer_gold_settings().get(
+		"customer_goods_stock_entry_type"
+	)
+	if not configured_type:
+		return _PURE_QTY_LEGACY_EXCLUDED_TYPES
+
+	return tuple(t for t in _PURE_QTY_LEGACY_EXCLUDED_TYPES if t != configured_type)
 
 
 def set_target_inventory_dimensions(self, method=None):
@@ -148,10 +195,33 @@ def before_validate(self, method):
 	# item table so this is one query instead of O(rows). Its only reader sits behind
 	# ``not self.auto_created``, so skip the query entirely on auto-created SEs.
 	has_batch_map = {}
-	if not self.auto_created:
-		has_batch_map = bulk_map(
-			"Item", [row.item_code for row in self.items], ["has_batch_no"]
-		)
+	# One query, two purposes, and deliberately UNCONDITIONAL now.
+	#
+	# ``variant_of`` is needed on every save, including auto-created ones, because
+	# ``row.custom_variant_of`` cannot be trusted: it is a ``fetch_from`` field with
+	# ``allow_on_submit = 0``, and the framework's re-fetch
+	# (``base_document.py:1063``) is guarded by
+	# ``is_new() or not docstatus.is_submitted() or allow_on_submit``. ``_save`` runs
+	# ``set_docstatus()`` BEFORE ``_validate_links()``, so on the SUBMIT transition the
+	# child row is already docstatus 1 and the re-fetch is skipped -- while
+	# ``frappe/desk/form/save.py`` has accepted the caller's full payload. ``read_only``
+	# is a UI property only.
+	#
+	# Reproduced on a real document: forging ``custom_variant_of`` to another real
+	# template (``D``, ``F``, ``G`` and ``ML`` all exist in production) skipped the
+	# pure-quantity block entirely and a ``custom_pure_qty`` of 1 persisted on a 100 g
+	# receipt. Link validation does not help -- it checks the target exists, not that the
+	# value was re-derived.
+	item_map = bulk_map(
+		"Item", [row.item_code for row in self.items], ["has_batch_no", "variant_of"]
+	)
+	has_batch_map = item_map
+
+	# Same reason as has_batch_map above: this reads Subcontracting Settings, and the
+	# answer cannot change part-way through one document. Called from inside the loop it
+	# ran once per M/F row -- 26k times on a consolidated EOD entry -- for a value that is
+	# constant across the whole save.
+	pure_qty_excluded_types = _pure_qty_excluded_types()
 
 	for row in self.items:
 		if (
@@ -183,11 +253,13 @@ def before_validate(self, method):
 						row.manufacturing_operation
 					)
 				)
-		if row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in [
-			"Customer Goods Transfer",
-			"Customer Goods Issue",
-			"Customer Goods Received",
-		]:
+		# Re-derive from the Item rather than trusting the posted row -- see item_map above.
+		row.custom_variant_of = (item_map.get(row.item_code) or {}).get("variant_of")
+
+		if (
+			row.custom_variant_of in ["M", "F"]
+			and self.stock_entry_type not in pure_qty_excluded_types
+		):
 			if not pure_item_purity:
 				if self.stock_entry_type == "Material Transfer":
 					manufacturer = None
@@ -272,6 +344,9 @@ def before_validate(self, method):
 			item_purity = get_purity_percentage(row.item_code)
 
 			if not item_purity:
+				# Zero it rather than leaving whatever arrived: a client-supplied value
+				# must never survive just because purity could not be resolved.
+				row.custom_pure_qty = 0
 				continue
 
 			if pure_item_purity == item_purity:
@@ -291,6 +366,11 @@ def before_validate(self, method):
 	# Must run BEFORE the blanket default below, which is what erases the evidence.
 	validate_loss_ownership_carried(self)
 
+	# A serial row carries the lane its serial was last received in -- exactly what ERPNext's
+	# serial inventory-dimension check compares the outward SLE against. Before the blanket
+	# default, which would otherwise book a customer's finished piece as "Regular Stock".
+	stamp_serial_row_ownership(self)
+
 	# Ensure all items have a valid inventory_type to prevent None in Stock Ledger Entry
 	for row in self.items:
 		if not row.inventory_type:
@@ -307,8 +387,6 @@ def before_validate(self, method):
 
 
 def validate_ir(self):
-	# 	validate_inventory_dimention(self)
-
 	if self.auto_created == 0:
 		if self.stock_entry_type in [
 			"Material Receive (WORK ORDER)",
@@ -544,8 +622,8 @@ def validate_metal_properties(doc):
 		)
 
 	for row in doc.items:
-		# allow_zero_valuation Start
-		if row.inventory_type == "Customer Goods":
+		# allow_zero_valuation Start -- same rule as allow_zero_valuation(); see utils/zero_valuation
+		if should_allow_zero_valuation(row, doc):
 			row.allow_zero_valuation_rate = 1
 		# allow_zero_valuation End
 
@@ -959,6 +1037,55 @@ def _throw_warehouse_mismatch(row, label, expected, actual):
 def on_cancel(self, method=None):
 	update_manufacturing_operation(self, True)
 	sync_mop_log_for_stock_entry(self, is_cancelled=True)
+	release_material_request_links(self)
+
+
+# The Material Request fields that record "this step was done by Stock Entry X". All but
+# custom_mop_se (Data) are Link fields, which is what makes the request a back-link.
+_MR_STEP_ENTRY_FIELDS = (
+	"custom_reserve_se",
+	"custom_transfer_se",
+	"custom_department_transfer_se",
+	"custom_mop_se",
+)
+
+
+def release_material_request_links(self):
+	"""Let this entry cancel without its Material Request, and take it off the request.
+
+	The request stamps its entries (_MR_STEP_ENTRY_FIELDS) while every entry's rows point
+	back through material_request, so frappe's back-link check made each wait for the other
+	to be cancelled first -- neither ever could, and the desk's "Cancel All" walked that loop
+	into the request and every sibling entry. The request is ignored here, not in
+	before_cancel: ERPNext's StockEntry.on_cancel assigns ignore_linked_doctypes outright,
+	and check_no_back_links_exist reads it only after every on_cancel hook has run.
+
+	A stamp naming this entry is cleared, since the step it records is undone. Only the
+	submitted requests on this entry's own rows are touched: a draft is no back-link, and a
+	request carrying a copied link (split work order, desk Duplicate) is not this entry's.
+	"""
+	self.ignore_linked_doctypes = (
+		*(self.get("ignore_linked_doctypes") or ()),
+		"Material Request",
+	)
+
+	requests = {row.material_request for row in self.items if row.material_request}
+	if not requests:
+		return
+
+	for mr in frappe.get_all(
+		"Material Request",
+		filters={"name": ["in", sorted(requests)], "docstatus": 1},
+		fields=["name", *_MR_STEP_ENTRY_FIELDS],
+	):
+		stamps = {f: None for f in _MR_STEP_ENTRY_FIELDS if mr.get(f) == self.name}
+		if not stamps:
+			continue
+		if "custom_transfer_se" in stamps:
+			stamps.update(custom_transfer_se_state=None, custom_transfer_se_error=None)
+		# Not a save: validate_department_transfer_frozen refuses any normal update that
+		# touches custom_department_transfer_se.
+		frappe.db.set_value("Material Request", mr.name, stamps, update_modified=False)
 
 
 def prelock_bins(self, method=None):
@@ -1037,6 +1164,12 @@ def onsubmit(self, method):
 			]
 		):
 			return
+
+	# A producer that writes its own reservation and MOP Log rows (Settle's work-order legs)
+	# opts out here: the generic bridge would reserve and log its rows a second time.
+	flags = getattr(self, "flags", None)
+	if isinstance(flags, dict) and flags.get("skip_mwo_reservation"):
+		return
 
 	types_for_reservation = frappe.db.get_all(
 		"Stock Entry Type To Reservation",
@@ -1122,6 +1255,53 @@ def sync_mop_log_for_stock_entry(self, is_cancelled=False):
 		if (row.name, row.manufacturing_operation) in existing_mop_logs:
 			continue
 		create_mop_log(self, row, is_synced=True)
+
+
+SRE_PROVENANCE_FIELDS = (
+	"from_voucher_type",
+	"from_voucher_no",
+	"from_voucher_detail_no",
+)
+
+
+def set_sre_provenance(sre, stock_entry, stock_entry_detail):
+	"""Record the Stock Entry row a reservation was created from.
+
+	``voucher_*`` on a manufacturing reservation points at the Sales Order -- that is what
+	ERPNext reserves against -- so it is no route back to the Stock Entry Detail that
+	actually moved the material. That row is the only carrier of ``pcs`` and
+	``custom_sub_setting_type``, and Serial Number Creator needs both: a reservation, a
+	Batch and a Serial and Batch Entry all lack them.
+
+	No-op when there is no source row. The EOD heal paths rebuild a reservation from live
+	batch stock and have nothing to point at; inventing a link there would be worse than
+	the bounded (operation, item, batch) fallback Serial Number Creator falls back to.
+	"""
+	if not (stock_entry and stock_entry_detail):
+		return
+	sre.from_voucher_type = "Stock Entry"
+	sre.from_voucher_no = stock_entry
+	sre.from_voucher_detail_no = stock_entry_detail
+
+
+def copy_sre_provenance(source, target):
+	"""Carry the source-row link across a cancel-and-rebuild.
+
+	Relocating a reservation -- PC/Tagging, the EOD sync, a partial Material Receive -- is
+	not a new reservation, so it keeps the link it already had. Dropping it would strand
+	every relocated reservation on the fallback.
+
+	``source`` may be a Document or a plain dict, since the call sites have both.
+	"""
+	getter = (
+		source.get
+		if hasattr(source, "get")
+		else lambda f, d=None: getattr(source, f, d)
+	)
+	for field in SRE_PROVENANCE_FIELDS:
+		value = getter(field, None)
+		if value is not None:
+			setattr(target, field, value)
 
 
 def stock_reservation_entry_for_mwo(self):
@@ -1252,6 +1432,15 @@ def stock_reservation_entry_for_mwo(self):
 			row.manufacturing_operation
 		)
 		new_stock_reservation_entries_mwo.voucher_detail_no = sales_order_item
+		# The Stock Entry row this reservation was created from. ``voucher_*`` points at
+		# the Sales Order (that is what ERPNext reserves against), so without these three
+		# there is NO link back to the Stock Entry Detail — and that row is the only
+		# carrier of custom_sub_setting_type, which Serial Number Creator needs. Standard
+		# ERPNext fields, unused by this app until now. Every path that cancels and
+		# recreates an SRE must carry them forward or the link is lost on the first
+		# relocation; see _build_sre_from_context / _build_and_submit_mwo_sre /
+		# _build_replacement_sre.
+		set_sre_provenance(new_stock_reservation_entries_mwo, self.name, row.name)
 		new_stock_reservation_entries_mwo.available_qty = max(
 			available_qty_to_reserve, qty_to_be_reserved
 		)
@@ -1288,8 +1477,11 @@ def validate_items(self):
 
 
 def allow_zero_valuation(self):
+	# Customer-owned INPUT rows only: never a finished good or secondary row that ERPNext derives,
+	# which would be zeroed on the next validate pass (F3). The authoritative enforcement is in
+	# CustomStockEntry.set_basic_rate, because a repost never reaches this hook.
 	for row in self.items:
-		if row.inventory_type == "Customer Goods":
+		if should_allow_zero_valuation(row, self):
 			row.allow_zero_valuation_rate = 1
 
 
@@ -1577,6 +1769,74 @@ def get_warehouse_details(
 	return d_warehouse, e_warehouse
 
 
+def _customer_gold_issue_plan(source_name):
+	"""For a Customer Gold receipt: the return type to create and what each receipt row still
+	has to give back. ``(None, None)`` for any other Stock Entry.
+
+	The Issue used to be mapped with the full receipt quantity every time, so a receipt already
+	half returned offered its whole quantity again -- and nothing downstream checked it. The
+	return hook now enforces the limit; mapping only what is left keeps the form honest too.
+	A quantity chosen in the return preview arrives as ``frappe.flags.args.qty``.
+	"""
+	from jewellery_erpnext.customer_subcontracting.customer_gold_allocations import (
+		effective_receipt_events,
+		is_allocation_schema_ready,
+	)
+	from jewellery_erpnext.customer_subcontracting.customer_gold_receipt import (
+		_receipt_settings,
+	)
+	from jewellery_erpnext.customer_subcontracting.customer_gold_return import (
+		_qty_precision,
+		receipt_remaining,
+	)
+	from jewellery_erpnext.customer_subcontracting.doctype.subcontracting_settings.subcontracting_settings import (
+		get_customer_gold_settings,
+		is_customer_gold_enabled,
+	)
+
+	source = frappe.db.get_value(
+		"Stock Entry",
+		source_name,
+		["name", "company", "stock_entry_type", "purpose", "docstatus"],
+		as_dict=True,
+	)
+	if not source:
+		return None, None
+	source.doctype = "Stock Entry"
+	if source.stock_entry_type != "Customer Goods Received" and not (
+		is_customer_gold_enabled() and _receipt_settings(source)
+	):
+		return None, None
+
+	return_type = (
+		get_customer_gold_settings().get("customer_gold_return_stock_entry_type")
+		or "Customer Goods Issue"
+	)
+	if not (is_customer_gold_enabled() and is_allocation_schema_ready()):
+		return return_type, None
+
+	events = effective_receipt_events({"reference_docname": source.name})
+	if not events:
+		return return_type, None
+	remaining = receipt_remaining(source.company, events[0].customer, events)
+	requested = flt((frappe.flags.args or {}).get("qty")) if frappe.flags.args else 0.0
+	requested_row = (
+		(frappe.flags.args or {}).get("receipt_row") if frappe.flags.args else None
+	)
+
+	# The precision the return's entitlement check judges at, so what is offered here passes it.
+	precision = _qty_precision()
+	left = {}
+	for event in events:
+		qty = max(flt(remaining.get(event.name)), 0.0)
+		if requested_row and requested_row != event.cg_source_row:
+			qty = 0.0
+		elif requested:
+			qty = min(qty, requested)
+		left[event.cg_source_row] = flt(qty, precision)
+	return return_type, left
+
+
 def _department_transfer_destination(source):
 	"""Where a Transfer to Department transit leg is received into, if ``source`` is one.
 
@@ -1630,14 +1890,35 @@ def _remaining_transit_row_qty(row, precision):
 	)
 
 
+def _issue_row_qty(row, issue_left, precision):
+	"""Quantity a Create > Issue / End Transit maps for ``row``.
+
+	A Customer Gold receipt maps only what that receipt row still has to give back
+	(``_customer_gold_issue_plan``: the preview's row and quantity, capped at what remains).
+	Any other entry maps the part of a transit row not received yet.
+	"""
+	if issue_left is not None:
+		return flt(issue_left.get(row.get("name")), precision)
+	return _remaining_transit_row_qty(row, precision)
+
+
+def _issue_row_mapped(row, issue_left, precision):
+	"""Whether ``row`` is offered at all: a receipt row with nothing left to give back, or a
+	transit row already received in full, is not mapped again."""
+	if issue_left is not None:
+		return flt(issue_left.get(row.get("name"))) > 0
+	return _remaining_transit_qty(row, precision) > 0
+
+
 @frappe.whitelist()
 def make_stock_in_entry(source_name, target_doc=None):
+	issue_type, issue_left = _customer_gold_issue_plan(source_name)
 	department_destination = _department_destination_lookup()
 	qty_precision = frappe.get_precision("Stock Entry Detail", "transfer_qty")
 
 	def set_missing_values(source, target):
-		if target.stock_entry_type == "Customer Goods Received":
-			target.stock_entry_type = "Customer Goods Issue"
+		if issue_type or target.stock_entry_type == "Customer Goods Received":
+			target.stock_entry_type = issue_type or "Customer Goods Issue"
 			target.purpose = "Material Issue"
 			target.custom_cg_issue_against = source.name
 		elif target.stock_entry_type == "Customer Goods Issue":
@@ -1666,7 +1947,12 @@ def make_stock_in_entry(source_name, target_doc=None):
 			target_doc.t_warehouse = destination
 
 		target_doc.s_warehouse = source_doc.t_warehouse
-		target_doc.qty = _remaining_transit_row_qty(source_doc, qty_precision)
+		target_doc.qty = _issue_row_qty(source_doc, issue_left, qty_precision)
+		if issue_type:
+			# Issue exactly the receipt's batch: the outward bundle must be built from the mapped
+			# batch_no, never re-picked by FIFO from a shared custody warehouse.
+			target_doc.use_serial_batch_fields = 1
+			target_doc.serial_and_batch_bundle = None
 
 	doclist = get_mapped_doc(
 		"Stock Entry",
@@ -1686,7 +1972,11 @@ def make_stock_in_entry(source_name, target_doc=None):
 					"batch_no": "batch_no",
 				},
 				"postprocess": update_item,
-				"condition": lambda doc: _remaining_transit_qty(doc, qty_precision) > 0,
+				# A receipt row with nothing left to give back, or a transit row already
+				# received in full, is not offered again.
+				"condition": lambda doc: _issue_row_mapped(
+					doc, issue_left, qty_precision
+				),
 			},
 		},
 		target_doc,
@@ -2182,6 +2472,18 @@ def consume_stock_reservation_entry(sre_doc, update_bin=True):
 
 	# Explicitly set status to "Delivered"
 	sre_doc.update_status(status="Delivered")
+
+	# F30: the order's reserved quantity is summed from its live reservations, so it has to be
+	# recomputed now -- ERPNext does this on submit and cancel, and consumption skipped it (946
+	# Sales Order rows on kg-gk still show stock reserved that was consumed long ago).
+	sre_doc.update_reserved_qty_in_voucher(update_modified=False)
+
+	# F29: give the customer's gold back to the free quantity, as a cancel would.
+	from jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment import (
+		release_consumed_allocation,
+	)
+
+	release_consumed_allocation(sre_doc)
 
 	# Refresh bin reserved stock so the physical stock becomes available
 	if update_bin:

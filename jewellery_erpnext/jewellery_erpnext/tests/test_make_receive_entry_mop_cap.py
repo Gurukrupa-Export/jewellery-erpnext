@@ -27,6 +27,8 @@ from frappe.tests import IntegrationTestCase
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	_build_replacement_sre,
 	_existing_receive_se,
+	_float_tolerance,
+	_receive_tolerance,
 	create_mr_wo_stock_entry,
 	get_make_receive_entry_rows,
 )
@@ -1045,9 +1047,10 @@ class TestCreateMrWoStockEntryPcsValidation(IntegrationTestCase):
 	def setUpClass(cls):
 		pass
 
-	def _patches(self, sre_dict, mop_balance_map=None):
+	def _patches(self, sre_dict, mop_balance_map=None, get_values=None):
 		"""Common patch stack — get_doc, get_value, get_all (MOP Log fetch),
-		savepoint stubs.
+		savepoint stubs. ``get_values`` replaces the default get_value sequence (existing
+		receive, department RM warehouse, one SRE) for multi-row receives.
 		"""
 		patches = [
 			patch(
@@ -1060,7 +1063,7 @@ class TestCreateMrWoStockEntryPcsValidation(IntegrationTestCase):
 			),
 			patch(
 				"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.db.get_value",
-				side_effect=[None, "WH-Raw", sre_dict, "WH-Src"],
+				side_effect=get_values or [None, "WH-Raw", sre_dict, "WH-Src"],
 			),
 			# Helper inside create_mr_wo_stock_entry calls
 			# get_current_mop_balance_rows → frappe.db.get_all on MOP Log.
@@ -1234,6 +1237,92 @@ class TestCreateMrWoStockEntryPcsValidation(IntegrationTestCase):
 		self.assertEqual(
 			appended[0]["pcs"], 0, f"Server must force pcs=0 for {item_code}"
 		)
+
+	def _tw_sre(self, name, warehouse):
+		return frappe._dict(
+			{
+				"name": name,
+				"docstatus": 1,
+				"item_code": "M-G-22KT-91.75-Y",
+				"warehouse": warehouse,
+				"reserved_qty": 5.0,
+				"delivered_qty": 0.0,
+				"stock_uom": "Gram",
+				"has_batch_no": 0,
+				"reservation_based_on": "Qty",
+				"manufacturing_work_order": "MWO-1",
+			}
+		)
+
+	def _receive_one_row(self, **row_fields):
+		"""Run one M row through create_mr_wo_stock_entry with the call's default target
+		(the department RM warehouse, "WH-Raw") and return (appended rows, stock entry)."""
+		return self._receive_rows([("SRE-TW", "WH-Src", row_fields)])
+
+	def _receive_rows(self, rows):
+		"""Run ``rows`` -- ``(sre_name, sre_warehouse, extra row fields)`` -- through
+		create_mr_wo_stock_entry and return (appended rows, stock entry)."""
+		sres = [self._tw_sre(name, warehouse) for name, warehouse, _fields in rows]
+		new_doc_mock = self._patches(
+			None, mop_balance_map={}, get_values=[None, "WH-Raw", *sres]
+		)[-1]
+		stock_entry = MagicMock()
+		stock_entry.doctype = "Stock Entry"
+		stock_entry.name = "STE-TW"
+		appended = []
+		stock_entry.append.side_effect = lambda table, values: appended.append(values)
+
+		def _update_setattr(values):
+			for k, v in values.items():
+				setattr(stock_entry, k, v)
+
+		stock_entry.update.side_effect = _update_setattr
+		new_doc_mock.return_value = stock_entry
+		create_mr_wo_stock_entry(
+			{
+				"manufacturing_operation": "MOP-1",
+				"receive_items": [
+					{"stock_reservation_entry": name, "qty": 1.0, "idx": idx, **fields}
+					for idx, (name, _warehouse, fields) in enumerate(rows, start=1)
+				],
+			},
+			request_id="t-row-target",
+		)
+		return appended, stock_entry
+
+	def test_row_without_own_target_uses_the_call_target(self):
+		appended, stock_entry = self._receive_one_row()
+		self.assertEqual(appended[0]["t_warehouse"], "WH-Raw")
+		self.assertEqual(stock_entry.to_warehouse, "WH-Raw")
+
+	def test_row_own_target_warehouse_is_honoured(self):
+		# Create SNC lands each borrowed row where its settlement draws from.
+		appended, stock_entry = self._receive_one_row(t_warehouse="WH-Own")
+		self.assertEqual(appended[0]["t_warehouse"], "WH-Own")
+		self.assertEqual(stock_entry.to_warehouse, "WH-Own")
+
+	def test_row_own_target_equal_to_its_source_is_rejected(self):
+		with self.assertRaisesRegex(
+			frappe.exceptions.ValidationError, "cannot be the same \\(WH-Src\\)"
+		):
+			self._receive_one_row(t_warehouse="WH-Src")
+
+	def test_mixed_rows_where_one_target_is_another_rows_source_are_accepted(self):
+		# A -> B and B -> C: WH-B is a target of one row and the source of another, but
+		# no row moves stock to itself, so the receive is valid (the check is per row).
+		appended, stock_entry = self._receive_rows(
+			[
+				("SRE-A", "WH-A", {"t_warehouse": "WH-B"}),
+				("SRE-B", "WH-B", {"t_warehouse": "WH-C"}),
+			]
+		)
+		self.assertEqual(
+			[(r["s_warehouse"], r["t_warehouse"]) for r in appended],
+			[("WH-A", "WH-B"), ("WH-B", "WH-C")],
+		)
+		# Mixed sources and targets leave both header defaults blank.
+		self.assertIsNone(stock_entry.to_warehouse)
+		self.assertIsNone(stock_entry.from_warehouse)
 
 	def test_t13_d_item_negative_pcs_rejected(self):
 		"""T13 — D item: receive_pcs < 0 server-rejected."""
@@ -3442,3 +3531,275 @@ class TestDialogValidatorAgreement(IntegrationTestCase):
 			stock_entry.append.call_args_list[0][0][1]["s_warehouse"],
 			rows[0]["s_warehouse"],
 		)
+
+
+class TestReceiveOneUnitQty(IntegrationTestCase):
+	"""A real 0.001 g quantity must survive Make Receive Entry.
+
+	Regression: ``_float_tolerance`` is a FULL unit (0.001 at float precision 3),
+	so ``remaining <= tolerance`` treated a genuine 0.001 reservation as zero.
+	The popup dropped the line without even listing it under ``skipped`` ("Stock
+	Reservation Entries exist, but no receivable MOP balance was found"), the
+	validator accepted a 0.001 over-receive, and a 0.001 leftover got no
+	replacement SRE. The Make Receive path now uses ``_receive_tolerance`` (half
+	a unit); Employee IR loss handling keeps ``_float_tolerance``.
+	"""
+
+	ITEM_F = "F-G-22KT-91.75-Y-KS-RKS"
+	ITEM_D = "D-NT-RO-6B-+9.5-10"
+	BATCH = "KG2F082-01"
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	# Reuse the existing harnesses rather than copying them.
+	_patch_popup = TestPopupReservedVsMopFields._patch_popup
+	_patch_batch_popup = TestMakeReceiveEntryPerRowPcs._patch_popup
+	_patch_validator = TestServerQtyValidation._patch_validator
+	_run_partial_receive = TestReplacementSafeRule._run_partial_receive
+
+	def _qty_sre(self, name, item_code, qty, delivered=0.0):
+		sre = _qty_sre(name=name, reserved_qty=qty, delivered_qty=delivered)
+		sre["item_code"] = item_code
+		return sre
+
+	# --- tolerance helpers ---------------------------------------------------
+
+	def test_receive_tolerance_is_half_a_unit(self):
+		self.assertAlmostEqual(_receive_tolerance(3), 0.0005)
+		self.assertAlmostEqual(_receive_tolerance(2), 0.005)
+		self.assertAlmostEqual(_receive_tolerance(0), 0.0001)
+
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.db.get_single_value",
+		return_value=3,
+	)
+	def test_receive_tolerance_reads_system_precision(self, _mock_single):
+		self.assertAlmostEqual(_receive_tolerance(), 0.0005)
+
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.db.get_single_value",
+		return_value=3,
+	)
+	def test_float_tolerance_is_unchanged_for_employee_ir(self, _mock_single):
+		"""Employee IR loss guards rely on the one-unit slack; do not change it."""
+		self.assertAlmostEqual(_float_tolerance(3), 0.001)
+		self.assertAlmostEqual(_float_tolerance(), 0.001)
+
+	# --- popup: get_make_receive_entry_rows ---------------------------------
+
+	def test_popup_lists_qty_based_sre_with_0_001_remaining(self):
+		"""The reported case: active SRE, MOP Log balance present, 0.001 left."""
+		self._patch_popup(
+			sre_rows=[_sre_dict(reserved_qty=0.001)],
+			mop_rows=[_mop_log_row(qty=0.001)],
+		)
+		result = get_make_receive_entry_rows("MOP-1")
+		self.assertEqual(result["active_sre_count"], 1)
+		self.assertEqual(len(result["rows"]), 1)
+		self.assertAlmostEqual(result["rows"][0]["available_to_receive_qty"], 0.001)
+		self.assertAlmostEqual(result["rows"][0]["reserved_qty"], 0.001)
+		self.assertEqual(result["skipped"], [])
+
+	def test_popup_lists_batch_based_f_item_with_0_001_remaining(self):
+		self._patch_batch_popup(
+			sre_rows=[_batch_sre("SRE-F", self.ITEM_F)],
+			mop_rows=[_balance_row(self.ITEM_F, self.BATCH, qty_batch=0.001, pcs_batch=0)],
+			sb_rows=[_sb_entry("SB1", "SRE-F", self.BATCH, 0.001)],
+		)
+		rows = get_make_receive_entry_rows("MOP-1")["rows"]
+		self.assertEqual(len(rows), 1)
+		self.assertAlmostEqual(rows[0]["available_to_receive_qty"], 0.001)
+		self.assertEqual(rows[0]["batch_no"], self.BATCH)
+
+	def test_popup_keeps_0_001_line_beside_larger_lines_of_the_same_item(self):
+		"""UAT MOP-2610-19GB6T shape: 0.493 + 0.001 of one D item, plus an M item.
+		The 0.001 line used to vanish, leaving 2 rows instead of 3."""
+		self._patch_batch_popup(
+			sre_rows=[
+				_batch_sre("SRE-D1", self.ITEM_D),
+				_batch_sre("SRE-D2", self.ITEM_D),
+			],
+			mop_rows=[
+				_balance_row(self.ITEM_D, self.BATCH, qty_batch=0.494, pcs_batch=6),
+				_transfer_row("T1", self.ITEM_D, self.BATCH, 0.493, 5),
+				_transfer_row("T2", self.ITEM_D, self.BATCH, 0.001, 1),
+			],
+			sb_rows=[
+				_sb_entry("SB1", "SRE-D1", self.BATCH, 0.493),
+				_sb_entry("SB2", "SRE-D2", self.BATCH, 0.001),
+			],
+		)
+		rows = get_make_receive_entry_rows("MOP-1")["rows"]
+		self.assertEqual(len(rows), 2)
+		by_qty = {round(r["available_to_receive_qty"], 3): r for r in rows}
+		self.assertEqual(set(by_qty), {0.493, 0.001})
+		self.assertEqual(by_qty[0.001]["available_to_receive_pcs"], 1)
+
+	def test_popup_0_001_sre_with_zero_mop_balance_is_reported_as_skipped(self):
+		"""It now reaches the MOP-balance check, so the dialog can say why."""
+		self._patch_popup(
+			sre_rows=[_sre_dict(reserved_qty=0.001)],
+			mop_rows=[_mop_log_row(qty=0.0)],
+		)
+		result = get_make_receive_entry_rows("MOP-1")
+		self.assertEqual(result["rows"], [])
+		self.assertEqual(len(result["skipped"]), 1)
+		self.assertEqual(result["skipped"][0]["reason"], "mop_zero_balance")
+		self.assertAlmostEqual(result["skipped"][0]["sre_remaining"], 0.001)
+
+	def test_popup_0_001_sre_without_mop_row_falls_back_to_sre_with_warning(self):
+		self._patch_popup(sre_rows=[_sre_dict(reserved_qty=0.001)], mop_rows=[])
+		rows = get_make_receive_entry_rows("MOP-1")["rows"]
+		self.assertEqual(len(rows), 1)
+		self.assertAlmostEqual(rows[0]["available_to_receive_qty"], 0.001)
+		self.assertTrue(rows[0]["warning"])
+
+	def test_popup_still_treats_float_noise_as_zero(self):
+		"""Residue far below half a unit must not surface as a receivable row."""
+		sre = _sre_dict(reserved_qty=5.0)
+		sre["delivered_qty"] = 4.9999999
+		self._patch_popup(sre_rows=[sre], mop_rows=[_mop_log_row(qty=5.0)])
+		self.assertEqual(get_make_receive_entry_rows("MOP-1")["rows"], [])
+
+	def test_popup_sub_half_unit_remaining_is_zero(self):
+		self._patch_popup(
+			sre_rows=[_sre_dict(reserved_qty=0.0004)],
+			mop_rows=[_mop_log_row(qty=0.0004)],
+		)
+		self.assertEqual(get_make_receive_entry_rows("MOP-1")["rows"], [])
+
+	# --- validator: create_mr_wo_stock_entry --------------------------------
+
+	def _receive(self, qty, request_id):
+		return create_mr_wo_stock_entry(
+			{
+				"manufacturing_operation": "MOP-1",
+				"receive_items": [
+					{"stock_reservation_entry": "SRE-1", "qty": qty, "idx": 1}
+				],
+			},
+			request_id=request_id,
+		)
+
+	def test_receive_over_reserved_by_one_unit_is_rejected(self):
+		"""0.494 against 0.493 remaining: a 0.001 over-receive used to slip
+		through because ``req > remaining + 0.001`` is false."""
+		mock_new_doc = self._patch_validator(sre_qty=0.493, mop_qty=0.493)
+		with self.assertRaisesRegex(
+			frappe.exceptions.ValidationError, "exceeds reserved qty"
+		):
+			self._receive(0.494, "ou-1")
+		mock_new_doc.assert_not_called()
+
+	def test_receive_over_mop_balance_by_one_unit_is_rejected(self):
+		mock_new_doc = self._patch_validator(sre_qty=0.005, mop_qty=0.001)
+		with self.assertRaisesRegex(
+			frappe.exceptions.ValidationError, "exceeds available qty"
+		):
+			self._receive(0.002, "ou-2")
+		mock_new_doc.assert_not_called()
+
+	def test_receive_exact_0_001_passes_validation(self):
+		"""Not rejected by either cap (new_doc stays unmocked-return; we only
+		need to get past the checks, so stop at Stock Entry creation)."""
+		mock_new_doc = self._patch_validator(sre_qty=0.001, mop_qty=0.001)
+		mock_new_doc.side_effect = RuntimeError("reached Stock Entry creation")
+		with self.assertRaisesRegex(RuntimeError, "reached Stock Entry creation"):
+			self._receive(0.001, "ok-1")
+
+	def test_full_receive_of_0_001_creates_no_replacement_sre(self):
+		replacement, original = self._run_partial_receive(
+			mop_qty=0.001, req_qty=0.001, sre_qty=0.001
+		)
+		original.cancel.assert_called_once()
+		replacement.insert.assert_not_called()
+		replacement.submit.assert_not_called()
+
+	def test_partial_receive_leaving_0_001_recreates_the_sre(self):
+		"""Receive 0.492 of 0.493: the 0.001 left over must keep its
+		reservation. It used to count as a full receive and be dropped."""
+		replacement, original = self._run_partial_receive(
+			mop_qty=0.493, req_qty=0.492, sre_qty=0.493
+		)
+		original.cancel.assert_called_once()
+		self.assertAlmostEqual(replacement.reserved_qty, 0.001)
+		replacement.submit.assert_called_once()
+
+	def test_partial_receive_replacement_capped_by_mop_at_0_001(self):
+		"""SRE 0.010, MOP 0.004, receive 0.003 -> min(0.007, 0.001) = 0.001."""
+		replacement, _ = self._run_partial_receive(
+			mop_qty=0.004, req_qty=0.003, sre_qty=0.010
+		)
+		self.assertAlmostEqual(replacement.reserved_qty, 0.001)
+		replacement.submit.assert_called_once()
+
+	# --- _build_replacement_sre ---------------------------------------------
+
+	@patch(
+		"erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry.get_available_qty_to_reserve",
+		return_value=1.0,
+	)
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.get_cached_value",
+		return_value=(0, 0),
+	)
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.new_doc"
+	)
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.db.get_single_value",
+		return_value=3,
+	)
+	def test_build_replacement_sre_keeps_0_001(
+		self, _mock_single, mock_new_doc, _mock_cached, _mock_available
+	):
+		original = TestBuildReplacementSreZeroQty._original_sre(None)
+		out = _build_replacement_sre(original, remaining_qty=0.001)
+		self.assertIsNotNone(out)
+		mock_new_doc.assert_called_once()
+		self.assertAlmostEqual(mock_new_doc.return_value.reserved_qty, 0.001)
+
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.new_doc"
+	)
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.db.get_single_value",
+		return_value=3,
+	)
+	def test_build_replacement_sre_still_ignores_sub_half_unit(
+		self, _mock_single, mock_new_doc
+	):
+		original = TestBuildReplacementSreZeroQty._original_sre(None)
+		self.assertIsNone(_build_replacement_sre(original, remaining_qty=0.0004))
+		mock_new_doc.assert_not_called()
+
+	@patch(
+		"erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry.get_available_qty_to_reserve",
+		return_value=1.0,
+	)
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.get_cached_value",
+		return_value=(0, 0),
+	)
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.new_doc"
+	)
+	@patch(
+		"jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation.frappe.db.get_single_value",
+		return_value=3,
+	)
+	def test_build_replacement_sre_keeps_0_001_batch_row(
+		self, _mock_single, mock_new_doc, _mock_cached, _mock_available
+	):
+		original = TestBuildReplacementSreZeroQty._original_sre(
+			None, reservation_based_on="Serial and Batch"
+		)
+		out = _build_replacement_sre(
+			original,
+			remaining_qty=0.001,
+			sb_remaining=[{"batch_no": self.BATCH, "qty": 0.001}],
+		)
+		self.assertIsNotNone(out)
+		mock_new_doc.assert_called_once()

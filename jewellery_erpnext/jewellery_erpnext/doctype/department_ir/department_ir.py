@@ -12,6 +12,13 @@ from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import cint, flt, get_datetime
 
 from jewellery_erpnext.jewellery_erpnext.doc_events import current_operation_guard
+from jewellery_erpnext.jewellery_erpnext.customization.utils.default_manufacturer import (
+	set_default_manufacturer,
+)
+from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
+	block_closed_mwo_operations,
+	without_closed_mwo_operations,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.department_ir.doc_events.department_ir_utils import (
 	WEIGHT_FIELDS,
 	get_summary_data,
@@ -47,6 +54,8 @@ class DepartmentIR(Document):
 		# EOD / reconciliation-window refusal (begin_attempt).
 		current_operation_guard.begin_attempt(self)
 		current_operation_guard.on_before_insert(self)
+		# Before Frappe names the document from its Manufacturer (Department-IR-.manufacturer.-...).
+		set_default_manufacturer(self)
 
 	def on_update(self):
 		# Terminal NOWAIT re-check that no Employee Issue draft holds these work orders.
@@ -61,6 +70,7 @@ class DepartmentIR(Document):
 		# `docstatus != 1`, so none of it runs at submit. The guard also runs before
 		# validate_and_update_gross_wt_from_mop writes the previous MOP.
 		current_operation_guard.on_before_validate(self)
+		set_default_manufacturer(self)
 		if self.docstatus != 1:
 			if self.company != frappe.db.get_value(
 				"Department", self.current_department, "company"
@@ -124,6 +134,7 @@ class DepartmentIR(Document):
 			["name", "gross_wt"],
 			order_by="creation asc",
 		)
+		records = without_closed_mwo_operations(records)
 		self.department_ir_operation = []
 		if records:
 			for row in records:
@@ -131,7 +142,31 @@ class DepartmentIR(Document):
 					"department_ir_operation", {"manufacturing_operation": row.name}
 				)
 
+	def validate(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
+			refuse_department_ir_while_requested,
+		)
+
+		block_closed_mwo_operations(self, "department_ir_operation")
+		# A PMO with a Close / Hold request: its work orders go only to the request department.
+		refuse_department_ir_while_requested(self, "department_ir_operation")
+
+	def before_save(self):
+		self.set_parent_manufacturing_order_count()
+
+	def set_parent_manufacturing_order_count(self):
+		# Rebuilt from the whole table each time, so added, edited and deleted rows all count.
+		self.parent_manufacturing_order_count = len(
+			{
+				row.parent_manufacturing_order
+				for row in self.department_ir_operation
+				if row.parent_manufacturing_order
+			}
+		)
+
 	def before_submit(self):
+		# An insert-and-submit (REST, docstatus=1) runs before_submit instead of before_save.
+		self.set_parent_manufacturing_order_count()
 		if not self.department_ir_operation:
 			frappe.throw("Add row in <b>Department IR Operations Table</b>")
 
@@ -187,10 +222,17 @@ class DepartmentIR(Document):
 				)
 
 	def on_submit(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
+			queue_ready_check_after_transfer,
+		)
+
 		if self.type == "Issue":
 			self.on_submit_issue_new()
 		else:
 			self.on_submit_receive()
+			# A Receive may bring back the last work order of a PMO with a Close / Hold
+			# request: its requester is told once the submit commits.
+			queue_ready_check_after_transfer(self, "department_ir_operation")
 		# Last statement: a hit here rolls the whole submit back.
 		current_operation_guard.final_draft_check(self)
 

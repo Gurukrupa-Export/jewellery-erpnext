@@ -29,8 +29,16 @@ frappe.ui.form.on("Employee IR", {
 	onload(frm) {
 		frm.fields_dict["employee_ir_operations"].grid.add_new_row = false;
 		$(frm.fields_dict["employee_ir_operations"].grid.wrapper).find(".grid-add-row").hide();
+		if (frm.is_new()) fill_eir_default_manufacturer(frm);
+	},
+	manufacturer(frm) {
+		// Site Client Scripts set it from the user's Employee record on Company change, which
+		// blanks it when that Employee has none.
+		fill_eir_default_manufacturer(frm);
 	},
 	async validate(frm) {
+		// Before the form's mandatory check, which would otherwise stop a blank Manufacturer.
+		await fill_eir_default_manufacturer(frm);
 		await validate_employee_ir_wo_limit(frm);
 	},
 	setup(frm) {
@@ -537,6 +545,7 @@ function set_html(frm) {
 			<thead>
 				<tr style = "text-align:center">
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Gross WT</th>
+					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Received Gross WT</th>
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Net WT</th>
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Finding WT</th>
 					<th style="border: 1px solid #d1d8dd; font-size: 11px;">Diamond WT</th>
@@ -549,6 +558,7 @@ function set_html(frm) {
 			{% for item in data %}
 				<tr style = "text-align:center">
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.gross_wt }}</td>
+					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.received_gross_wt }}</td>
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.net_wt }}</td>
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.finding_wt }}</td>
 					<td style="border: 1px solid #d1d8dd; font-size: 11px;padding:0.25rem">{{ item.diamond_wt }}</td>
@@ -899,5 +909,17 @@ async function validate_employee_ir_wo_limit(frm) {
 				frm.doc.department,
 			])
 		);
+	}
+}
+
+// Manufacturer is mandatory and names the document. Fill a blank one on a draft from the user's
+// session default, else the site's only Manufacturer (same rule as the server's before_insert).
+async function fill_eir_default_manufacturer(frm) {
+	if (frm.doc.docstatus !== 0 || frm.doc.manufacturer) return;
+	const manufacturer = await frappe.xcall(
+		"jewellery_erpnext.jewellery_erpnext.customization.utils.default_manufacturer.get_default_manufacturer"
+	);
+	if (manufacturer && !frm.doc.manufacturer) {
+		await frm.set_value("manufacturer", manufacturer);
 	}
 }

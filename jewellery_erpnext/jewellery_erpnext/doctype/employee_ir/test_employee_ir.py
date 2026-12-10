@@ -401,6 +401,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir_issue.department = "Waxing - T"
 		eir_issue.operation = "Wax Pull Out"
 		eir_issue.employee = "HR-EMP-00001"
+		eir_issue.manufacturer = "Shubh"
 		eir_issue.scan_mwo = mo_wax.manufacturing_work_order
 		scan_mwo_eir(eir_issue)
 		eir_issue.save()
@@ -418,6 +419,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir_receive.type = "Receive"
 		eir_receive.operation = "Wax Pull out"
 		eir_receive.employee = "HR-EMP-00001"
+		eir_receive.manufacturer = "Shubh"
 		eir_receive.scan_mwo = mo_wax.manufacturing_work_order
 		scan_mwo_eir(eir_receive)
 		eir_receive.save()
@@ -450,6 +452,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir_issue.department = "Waxing - T"
 		eir_issue.operation = "Wax Pull Out"
 		eir_issue.employee = "HR-EMP-00001"
+		eir_issue.manufacturer = "Shubh"
 		eir_issue.scan_mwo = mo_wax.manufacturing_work_order
 		scan_mwo_eir(eir_issue)
 		eir_issue.save()
@@ -461,6 +464,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir_receive.type = "Receive"
 		eir_receive.operation = "Wax Pull Out"
 		eir_receive.employee = "HR-EMP-00001"
+		eir_receive.manufacturer = "Shubh"
 		eir_receive.scan_mwo = mo_wax.manufacturing_work_order
 		scan_mwo_eir(eir_receive)
 		eir_receive.save()
@@ -500,6 +504,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir_issue.department = mo_wax.department
 		eir_issue.operation = "Wax Pull Out"
 		eir_issue.employee = "HR-EMP-00001"
+		eir_issue.manufacturer = "Shubh"
 		eir_issue = get_manufacturing_operations(mo_wax.name, eir_issue)
 		eir_issue.save()
 		if not eir_issue.employee_ir_operations[0].rpt_wt_issue:
@@ -519,6 +524,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir_receive.type = "Receive"
 		eir_receive.operation = "Wax Pull out"
 		eir_receive.employee = "HR-EMP-00001"
+		eir_receive.manufacturer = "Shubh"
 		eir_receive = get_manufacturing_operations(mo_wax.name, eir_receive)
 		eir_receive.save()
 		if not eir_receive.employee_ir_operations[0].rpt_wt_issue:
@@ -602,6 +608,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir.department = department
 		eir.operation = SUBCONTRACTED_OPERATION
 		eir.employee = "HR-EMP-00002"
+		eir.manufacturer = "Shubh"
 		eir.subcontracting = "Yes"
 		eir.subcontractor = "Test_Supplier"
 		eir.scan_mwo = mo_sc.manufacturing_work_order
@@ -690,6 +697,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir_issue.department = "Waxing - T"
 		eir_issue.operation = "Wax Pull Out"
 		eir_issue.employee = "HR-EMP-00002"
+		eir_issue.manufacturer = "Shubh"
 		eir_issue.scan_mwo = mo_wax.manufacturing_work_order
 		scan_mwo_eir(eir_issue)
 		eir_issue.save()
@@ -752,6 +760,7 @@ class TestEmployeeIR(IntegrationTestCase):
 		eir.type = "Receive"
 		eir.operation = "Wax Pull out"
 		eir.employee = "HR-EMP-00002"
+		eir.manufacturer = "Shubh"
 		eir = get_manufacturing_operations(mo_wax.name, eir)
 
 		if eir.employee_ir_operations:
@@ -4002,6 +4011,8 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				self.assertEqual(final.call_count, expected)
 
 	def test_submit_ends_with_the_terminal_draft_check(self):
+		"""A Receive also posts its customer-loss note (an Info comment + an
+		after-commit realtime message, both discarded by a rollback) before the check."""
 		for kind, subcontracting, expected in (
 			("Issue", "No", ["qc warning", "issue", "final draft check"]),
 			(
@@ -4009,7 +4020,11 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				"Yes",
 				["qc warning", "issue", "subcontracting order", "final draft check"],
 			),
-			("Receive", "No", ["receive", "final draft check"]),
+			(
+				"Receive",
+				"No",
+				["receive", "customer loss note", "ready check", "final draft check"],
+			),
 		):
 			with self.subTest(kind=kind, subcontracting=subcontracting):
 				calls = []
@@ -4018,12 +4033,19 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				doc.on_submit_issue_new = _rec(calls, "issue")
 				doc.create_subcontracting_order = _rec(calls, "subcontracting order")
 				doc.on_submit_receive = _rec(calls, "receive")
+				doc._announce_customer_loss_posted = _rec(calls, "customer loss note")
 				with (
 					patch(f"{_EIR_MODULE}.validate_loss_gates_left_nothing_to_book"),
 					patch(f"{_EIR_MODULE}.validate_loss_tables_required"),
 					patch(f"{_EIR_MODULE}.validate_loss_rows_against_gate"),
 					patch(f"{_EIR_MODULE}.validate_loss_rows_against_material_gate"),
+					patch(f"{_EIR_MODULE}.validate_customer_goods_finding_loss_rows"),
 					patch(f"{_EIR_MODULE}.validate_qc"),
+					# A Receive queues the PMO Close / Hold request ready check.
+					patch(
+						"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.queue_ready_check_after_transfer",
+						side_effect=_rec(calls, "ready check"),
+					),
 					patch.object(
 						guard,
 						"final_draft_check",

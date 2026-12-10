@@ -179,7 +179,7 @@ def recalculate_manufacturing_operation_weights(mop_name, pending=None, prefixes
 		FROM `tabMOP Log`
 		WHERE manufacturing_operation = %s
 		  AND is_cancelled = 0
-		ORDER BY creation ASC
+		ORDER BY creation ASC, name ASC
 		""",
 		(mop_name,),
 		as_dict=True,
@@ -427,7 +427,13 @@ def drop_pre_refining_rows(rows, manufacturing_work_order):
 	return [r for r in rows if get_datetime(r.get("creation")) > cutoff]
 
 
-def create_mop_log_for_stock_transfer_to_mo(doc, row, is_synced=False):
+def create_mop_log_for_stock_transfer_to_mo(
+	doc, row, is_synced=False, outward=None, flow_index=None
+):
+	"""``outward`` -- whether a Stock Entry row takes metal out of the operation. Defaults to
+	the entry type's rule: a Material Receive (WORK ORDER) is outward, any other inward.
+	``flow_index`` -- the row's flow index; defaults to the alternating rule below.
+	Customer Goods Return Settle passes both, its legs being plain transfers."""
 	item_code = row.get("item_code") or ""
 	if not item_code:
 		return
@@ -440,7 +446,9 @@ def create_mop_log_for_stock_transfer_to_mo(doc, row, is_synced=False):
 			pcs = row.get("pcs_change") or 0
 		qty = row.get("qty_change") or 0
 	else:
-		if doc.stock_entry_type == "Material Receive (WORK ORDER)":
+		if outward is None:
+			outward = doc.stock_entry_type == "Material Receive (WORK ORDER)"
+		if outward:
 			if first_char not in ("D", "G"):
 				pcs = 0
 			else:
@@ -494,7 +502,9 @@ def create_mop_log_for_stock_transfer_to_mo(doc, row, is_synced=False):
 	mop_log.is_synced = is_synced
 	mop_log.serial_and_batch_bundle = row.get("serial_and_batch_bundle")
 	mop_log.batch_no = batch_no
-	mop_log.flow_index = last_mop_index + 1 if last_mop_index == 0 else 0
+	if flow_index is None:
+		flow_index = last_mop_index + 1 if last_mop_index == 0 else 0
+	mop_log.flow_index = flow_index
 	mop_log.save()
 
 
@@ -534,6 +544,16 @@ def get_current_mop_balance_rows(
 	covers ``(manufacturing_operation, is_cancelled, item_code, batch_no,
 	creation)`` so the narrowed filter is index-served. The Python-side
 	dedup picks the latest row per ``(item_code, batch_no)``.
+
+	**On a Finished operation this is a closing snapshot, not WIP.** The
+	Manufacture Stock Entry that consumes the piece into the finished good
+	writes no MOP Log row, so the last balance an operation recorded stays on
+	it after the metal has left. That is by design (F15): a closing row would
+	need Manufacture in the MOP Settings reservation table, which would reserve
+	the finished piece against the Sales Order, log the consumption as +qty,
+	and let ``MOPLog.save`` overwrite the FG operation's header weights, which
+	``sync_mwo_weights`` sets, with ledger sums of those +qty rows. Readers that
+	mean "metal still in process" must filter on the operation's status.
 	"""
 	fields = list(
 		dict.fromkeys((include_fields or current_balance_fields) + ["name", "creation"])
@@ -549,11 +569,13 @@ def get_current_mop_balance_rows(
 		if not item_codes:
 			return []
 		filters["item_code"] = ["in", item_codes]
+	# ``name`` settles a ``creation`` tie the way the old scan of the ``creation`` index did;
+	# ``mop_balance_idx`` serves this read now and leaves tie order to the filesort.
 	mop_logs = frappe.db.get_all(
 		"MOP Log",
 		filters=filters,
 		fields=fields,
-		order_by="creation desc",
+		order_by="creation desc, name desc",
 	)
 	if not mop_logs:
 		return []
@@ -599,6 +621,13 @@ def get_mwo_balance_rows(manufacturing_work_order, include_fields=None, keys=Non
 	Operations under one MWO form a linear chain (``previous_mop``), so "latest
 	across the MWO" is a well-defined current state and not a merge of
 	concurrent branches.
+
+	**For a Completed work order this is a closing snapshot, not WIP.** The
+	Manufacture that turns the piece into the finished good writes no MOP Log
+	row, so the balance still shows what the work order held when it was
+	closed. That is by design (F15; see :func:`get_current_mop_balance_rows`).
+	Readers that mean "metal still in process" must filter on the work order's
+	status.
 
 	Index-served by ``mop_mwo_idx`` (manufacturing_work_order, is_cancelled,
 	item_code, batch_no) from ``add_make_receive_entry_indexes``.
@@ -820,7 +849,7 @@ def create_mop_log_for_department_ir(
 				"voucher_no": self.receive_against,
 			},
 			fields=select_fields + ["creation"],
-			order_by="creation asc",
+			order_by="creation asc, name asc",
 		)
 
 	else:
@@ -1042,7 +1071,7 @@ def get_employee_ir_loss_map(eir_doc):
 
 
 def create_mop_log_for_employee_ir_receive(
-	doc, row, from_warehouse, to_warehouse, stock_entry_name=[]
+	doc, row, from_warehouse, to_warehouse, stock_entry_name=None
 ):
 	"""Audit-only MOP Log clones on the SOURCE MOP for Employee IR Receive.
 
@@ -1076,7 +1105,7 @@ def create_mop_log_for_employee_ir_receive(
 				"voucher_no": issue_voucher,
 			},
 			select_fields,
-			order_by="creation asc",
+			order_by="creation asc, name asc",
 		)
 		or []
 	)
@@ -1091,7 +1120,7 @@ def create_mop_log_for_employee_ir_receive(
 					"voucher_no": ["in", stock_entry_name],
 				},
 				select_fields,
-				order_by="creation asc",
+				order_by="creation asc, name asc",
 			)
 			or []
 		)
@@ -1119,7 +1148,7 @@ def create_mop_log_for_employee_ir_receive(
 				],
 			},
 			select_fields,
-			order_by="creation asc",
+			order_by="creation asc, name asc",
 		)
 		or []
 	)
@@ -1144,7 +1173,7 @@ def create_mop_log_for_employee_ir_receive(
 				],
 			},
 			select_fields,
-			order_by="creation asc",
+			order_by="creation asc, name asc",
 		)
 		or []
 	)
@@ -1280,7 +1309,7 @@ def create_mop_log_for_employee_ir_loss(
 				"pcs_after_transaction_batch_based",
 				"flow_index",
 			],
-			order_by="creation desc",
+			order_by="creation desc, name desc",
 			as_dict=True,
 		)
 		or {}
