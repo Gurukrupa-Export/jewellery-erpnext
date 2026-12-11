@@ -288,3 +288,103 @@ class TestPopupAfterReturn(IntegrationTestCase):
 		self.assertEqual(len(rows), 1)
 		self.assertEqual(rows[0]["available_to_receive_pcs"], 2)
 		self.assertEqual(rows[0]["mop_available_pcs"], 2)
+
+
+ROUND = "D-NT-RO-4-+7.5-8"
+I173P = "KG2F095-DNTROX3G05H00-I173P"
+
+
+def _run_popup(item_code, batch_no, line_qty, balance_pcs, transfers, returns):
+	"""One reserved batch line through ``get_make_receive_entry_rows``."""
+	mop_rows = [
+		_balance_row(item_code, batch_no, qty_batch=line_qty, pcs_batch=balance_pcs)
+	]
+	mop_rows += [
+		frappe._dict({"item_code": item_code, "batch_no": batch_no, **t})
+		for t in transfers
+	]
+	ret_rows = [
+		frappe._dict({"item_code": item_code, "batch_no": batch_no, **r})
+		for r in returns
+	]
+
+	def _dispatcher(doctype, *args, **kwargs):
+		if doctype == "Stock Reservation Entry":
+			return [_batch_sre(item_code=item_code)]
+		if doctype == "MOP Log":
+			return list(mop_rows)
+		if doctype == "Serial and Batch Entry":
+			return [_sb_entry("SB1", "SRE-D", batch_no, line_qty)]
+		return []
+
+	mo = _make_mo()
+	with ExitStack() as stack:
+		stack.enter_context(patch(f"{MO}.frappe.get_doc", return_value=mo))
+		if hasattr(_mo_module, "get_doc_values"):
+			stack.enter_context(
+				patch.object(
+					_mo_module,
+					"get_doc_values",
+					side_effect=lambda doctype, name, fields: frappe._dict(
+						{f: getattr(mo, f, None) for f in fields}
+					),
+				)
+			)
+		stack.enter_context(patch(f"{MO}.frappe.db.get_value", return_value="WH-Raw"))
+		stack.enter_context(patch(f"{MO}.frappe.db.get_single_value", return_value=3))
+		stack.enter_context(patch(f"{MO}.frappe.db.sql", return_value=[]))
+		stack.enter_context(patch("frappe.db.get_all", side_effect=_dispatcher))
+		stack.enter_context(
+			patch(f"{ML}.get_make_receive_returns", return_value=ret_rows)
+		)
+		return get_make_receive_entry_rows("MOP-1")["rows"]
+
+
+# kggk-prod MOP-2612-HST9J8, batch I173P, 9 Dec 2026 (all by hand on the desk).
+# MAT-STE-112051 sent 0.582 ct back in as 18 pcs after 112050 took it out as 23.
+HST9J8_TRANSFERS = [
+	_in("112000", 0.582, 23, "2026-12-09 15:27:55"),
+	_in("112034", 0.196, 5, "2026-12-09 15:33:24"),
+	_in("112044", 0.196, 5, "2026-12-09 15:35:10"),
+	_in("112051", 0.582, 18, "2026-12-09 15:36:14"),
+	_in("112062", 0.778, 23, "2026-12-09 15:39:17"),
+]
+HST9J8_RETURNS = [
+	_out("112040", 0.196, 5, "2026-12-09 15:34:27"),
+	_out("112050", 0.582, 23, "2026-12-09 15:35:43"),
+	_out("112057a", 0.582, 23, "2026-12-09 15:38:22"),
+	_out("112057b", 0.196, 5, "2026-12-09 15:38:22"),
+]
+
+
+class TestPopupPcsNeverAboveBalance(IntegrationTestCase):
+	"""The popup must not offer pcs the server's MOP Log balance cap will refuse."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def test_hst9j8_popup_offers_the_balance_not_the_last_transfer(self):
+		rows = _run_popup(ROUND, I173P, 0.778, 18, HST9J8_TRANSFERS, HST9J8_RETURNS)
+		self.assertEqual(len(rows), 1)
+		# Before: 23 (the last transfer's own pcs); the server then refused 23 > 18.
+		self.assertEqual(rows[0]["available_to_receive_pcs"], 18)
+		self.assertEqual(rows[0]["mop_available_pcs"], 18)
+
+	def test_after_the_count_is_corrected_the_popup_offers_23(self):
+		rows = _run_popup(ROUND, I173P, 0.778, 23, HST9J8_TRANSFERS, HST9J8_RETURNS)
+		self.assertEqual(rows[0]["available_to_receive_pcs"], 23)
+
+	def test_balance_above_the_transfer_keeps_the_transfer_pcs(self):
+		# A line's own count still wins when the batch holds more.
+		rows = _run_popup(
+			ROUND, I173P, 0.582, 30, [_in("T1", 0.582, 23, "2026-12-09 10:00")], []
+		)
+		self.assertEqual(rows[0]["available_to_receive_pcs"], 23)
+
+	def test_non_positive_balance_is_left_to_the_transfer(self):
+		# The server skips its pcs cap when the balance is not positive; so does the popup.
+		rows = _run_popup(
+			ROUND, I173P, 0.582, 0, [_in("T1", 0.582, 23, "2026-12-09 10:00")], []
+		)
+		self.assertEqual(rows[0]["available_to_receive_pcs"], 23)

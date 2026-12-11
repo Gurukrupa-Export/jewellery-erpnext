@@ -4524,10 +4524,21 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		out: dict = {}
 		clean_total = 0
 		lossy = []
+		# The server (create_mr_wo_stock_entry) refuses more pcs than the MOP Log
+		# batch balance whenever that balance is positive. A transfer typed with
+		# the wrong count leaves the balance below the transfer's own pcs:
+		# MOP-2612-HST9J8 sent 0.582 ct back in as 18 pcs after it left as 23,
+		# so the balance read 18 while the last transfer said 23, and the popup
+		# offered 23 that the server then rejected. Untouched lines therefore
+		# share the positive balance too, never more than it in total.
+		clean_cap = cint(balance_pcs) if cint(balance_pcs) > 0 else None
 		for tok, rem in lines:
 			t = matched.get(tok)
 			if t and abs(flt(t["qty_change"]) - flt(rem)) <= tolerance:
-				out[tok] = cint(t["pcs_change"])
+				pcs = cint(t["pcs_change"])
+				if clean_cap is not None:
+					pcs = max(0, min(pcs, clean_cap - clean_total))
+				out[tok] = pcs
 				clean_total += out[tok]
 			else:
 				lossy.append((tok, t))
