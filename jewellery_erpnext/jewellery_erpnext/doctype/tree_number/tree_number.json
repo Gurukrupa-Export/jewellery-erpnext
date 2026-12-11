@@ -12,6 +12,8 @@
   "counter",
   "company",
   "company_abbr",
+  "column_break_summary",
+  "tree_number_summary",
   "identity_section",
   "manufacturer",
   "department",
@@ -77,6 +79,16 @@
    "fieldname": "company_abbr",
    "fieldtype": "Data",
    "label": "Company Abbr"
+  },
+  {
+   "fieldname": "column_break_summary",
+   "fieldtype": "Column Break"
+  },
+  {
+   "depends_on": "eval:!doc.__islocal",
+   "fieldname": "tree_number_summary",
+   "fieldtype": "HTML",
+   "label": "Tree Number Summary"
   },
   {
    "fieldname": "identity_section",
@@ -251,7 +263,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-11-02 12:00:00.000000",
+ "modified": "2026-12-10 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Tree Number",
