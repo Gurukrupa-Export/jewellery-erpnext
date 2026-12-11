@@ -587,8 +587,8 @@ class ParentManufacturingOrder(Document):
 		on_workflow_state_change(self)
 
 	def onload(self):
-		# Jewellery Settings is readable by System Manager only, so the form cannot work
-		# out the Create Material Request role itself. A PMO on Hold or Closed, or one whose
+		# Only System Manager or Administrator may use Create Material Request; the server
+		# works that out, not the form. A PMO on Hold or Closed, or one whose
 		# Tracking BOM is submitted, is refused by the server anyway, so the button is not
 		# offered for it.
 		self.set_onload(
@@ -2053,27 +2053,24 @@ def create_mwo(pmo, doc, reason=None):
 	frappe.msgprint("Manufacturing Work Order for CAD/CAM Department is created.")
 
 
+# Raw Material Type offered by the PMO's Create Material Request dialog -> the
+# get_bom_raw_materials bucket it requests (see get_item_type).
+_RAW_MATERIAL_TYPE_BUCKET = {
+	"Metal": "metal_item",
+	"Diamond": "diamond_item",
+	"Gemstone": "gemstone_item",
+	"Finding": "finding_item",
+}
+
+
 def can_create_pmo_material_request(user=None):
-	"""True when ``user`` may use Create Material Request on a PMO: Administrator, System
-	Manager, or a holder of a role listed in Jewellery Settings. No role listed means
-	nobody else may."""
+	"""True when ``user`` may use Create Material Request on a PMO: Administrator or a
+	System Manager only. Roles listed in Jewellery Settings (pmo_material_request_roles)
+	no longer grant it."""
 	user = user or frappe.session.user
 	if user == "Administrator":
 		return True
-	roles = set(frappe.get_roles(user))
-	if "System Manager" in roles:
-		return True
-	# Rows of core's Has Role parented to Jewellery Settings never reach a user's own
-	# roles: frappe.get_roles reads only rows parented to a User.
-	allowed = frappe.get_all(
-		"Has Role",
-		filters={
-			"parenttype": "Jewellery Settings",
-			"parentfield": "pmo_material_request_roles",
-		},
-		pluck="role",
-	)
-	return bool(roles.intersection(role for role in allowed if role))
+	return "System Manager" in frappe.get_roles(user)
 
 
 def check_pmo_material_request_role():
@@ -2105,7 +2102,7 @@ def check_tracking_bom_is_draft(doc):
 
 
 @frappe.whitelist()
-def create_pmo_material_request(pmo_name, items=None):
+def create_pmo_material_request(pmo_name, items=None, raw_material_type=None):
 	"""Create draft Material Requests for the PMO's pending raw materials; returns the names
 	of the requests created. ``items`` is a list of ``{"item_code", "qty"}``; without it,
 	as from the Create Material Request button, every pending raw material is requested at
@@ -2114,8 +2111,15 @@ def create_pmo_material_request(pmo_name, items=None):
 	Locking: the PMO row first, then the PMO's own Material Requests (a narrow, indexed
 	range). The Hold/Open/Close flow takes the same two in the same order, and Material
 	Request flows only read the PMO, so the button queues behind them instead of deadlocking.
-	A second click or user waits here until the first commits."""
+	A second click or user waits here until the first commits.
+
+	With ``raw_material_type`` (Metal, Diamond, Gemstone or Finding, from the button's
+	dialog) one request is created for that type's Tracking BOM rows at the full BOM qty
+	x PMO qty, even if already requested; ``items`` cannot be combined with it."""
 	check_pmo_material_request_role()
+	if raw_material_type is not None:
+		# Refused before the PMO is locked, so a bad call never waits for the lock.
+		validate_raw_material_type(raw_material_type, items)
 	try:
 		# The locking read of the requests below sees the ones just committed even though
 		# this transaction's snapshot is older under REPEATABLE READ.
@@ -2124,6 +2128,13 @@ def create_pmo_material_request(pmo_name, items=None):
 		)
 		doc = frappe.get_doc("Parent Manufacturing Order", pmo_name)
 		doc.check_permission("read")
+		if raw_material_type is not None:
+			# The chosen type at its full BOM qty x PMO qty, even if already requested.
+			material_requests = create_material_request_for_raw_material_type(
+				doc, raw_material_type
+			)
+			add_material_request_comment(doc, material_requests, raw_material_type)
+			return material_requests
 		if items is None:
 			items = [
 				{"item_code": row["item_code"], "qty": row["pending_qty"]}
@@ -2146,6 +2157,57 @@ def create_pmo_material_request(pmo_name, items=None):
 				"Please try again in a moment."
 			)
 		)
+
+
+def validate_raw_material_type(raw_material_type, items=None):
+	"""Refuse an unknown Raw Material Type, or one sent together with ``items``. Checked
+	before the PMO is locked: the endpoint is whitelisted, so the dialog's choice cannot
+	be trusted."""
+	if (
+		not isinstance(raw_material_type, str)
+		or raw_material_type not in _RAW_MATERIAL_TYPE_BUCKET
+	):
+		frappe.throw(
+			_("Raw Material Type must be one of {0}.").format(
+				", ".join(_RAW_MATERIAL_TYPE_BUCKET)
+			),
+			title=_("Invalid Raw Material Type"),
+		)
+	if items is not None:
+		frappe.throw(
+			_("Choose either a Raw Material Type or a list of items, not both.")
+		)
+
+
+def create_material_request_for_raw_material_type(doc, raw_material_type):
+	"""One draft Material Request for the Tracking BOM rows of ``raw_material_type``.
+
+	Each row asks for its full BOM qty x the PMO qty, whatever the PMO's Material Requests
+	already cover: no pending quantity is worked out, so the request can repeat what PMO
+	submit or an earlier click requested. The request is built by ``make_material_requests``,
+	so it is linked to the PMO and stamped as on submit. The state guards that
+	``validate_material_request_items`` holds for the pending path are repeated here.
+	Raises when the Tracking BOM has nothing of this type to request."""
+	if doc.docstatus != 1:
+		frappe.throw(_("Material Request can be created only for a submitted PMO."))
+	refuse_while_blocked(doc.name, _("No Material Request can be created for it."))
+	check_tracking_bom_is_draft(doc)
+
+	bucket = _RAW_MATERIAL_TYPE_BUCKET[raw_material_type]
+	precision = frappe.get_precision("Material Request Item", "qty")
+	rows = []
+	for row in doc.get_bom_raw_materials().get(bucket) or []:
+		qty = flt(flt(row["qty"]) * flt(doc.qty), precision)
+		if qty > 0:
+			rows.append(frappe._dict(row, qty=qty))
+	if not rows:
+		frappe.throw(
+			_("The Tracking BOM of {0} has no {1} raw materials to request.").format(
+				frappe.bold(doc.name), _(raw_material_type)
+			)
+		)
+	# Quantities are already for the whole order, so no PMO qty multiplier.
+	return doc.make_material_requests({bucket: rows}, 1)
 
 
 def get_pending_raw_materials(doc, for_update=False):
@@ -2392,16 +2454,21 @@ def validate_material_request_items(doc, items):
 	return selected
 
 
-def add_material_request_comment(doc, material_requests):
+def add_material_request_comment(doc, material_requests, raw_material_type=None):
 	"""Note the new requests on the PMO's timeline. The requests themselves are linked
-	through ``manufacturing_order`` and listed under the PMO's Connections."""
+	through ``manufacturing_order`` and listed under the PMO's Connections. A request made
+	for a Raw Material Type names the type and does not call its quantity pending."""
 	if not material_requests:
 		return
-	doc.add_comment(
-		"Info",
-		_("Material Request {0} created for pending raw materials.").format(
-			", ".join(
-				get_link_to_form("Material Request", name) for name in material_requests
-			)
-		),
+	links = ", ".join(
+		get_link_to_form("Material Request", name) for name in material_requests
 	)
+	if raw_material_type:
+		content = _(
+			"{0} Material Request {1} created at the full Tracking BOM quantity."
+		).format(_(raw_material_type), links)
+	else:
+		content = _("Material Request {0} created for pending raw materials.").format(
+			links
+		)
+	doc.add_comment("Info", content)
