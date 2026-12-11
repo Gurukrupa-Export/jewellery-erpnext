@@ -143,10 +143,100 @@ class TestItemGroupSummary(_Base):
 			},
 		)
 
+	def test_unused_loose_material_gets_a_pure_weight(self):
+		# MAT-RECO-2026-00010 (gkexport-dummy-v16), third summary row.
+		item = "Metal Unused/Loose Material-G-22KT-91.75-Y"
+		rows = [
+			_row(
+				item_code=item,
+				item_group="Metal Unused/Loose Material - V",
+				stock_uom="Gram",
+				qty=3.016,
+			)
+		]
+		summary, _grand_total = sr.build_item_group_summary(rows, {item: 91.75})
+		self.assertEqual(summary[0]["pure_weight"], "2.767")  # 3.016 g x 91.75 %
+
 	def test_pure_weight_without_purities(self):
 		rows = [_row(item_code="M1", item_group="Metal - V", stock_uom="Gram", qty=10)]
 		summary, _grand_total = sr.build_item_group_summary(rows)
 		self.assertEqual(summary[0]["pure_weight"], "")
+
+
+class TestPurityItems(_Base):
+	"""Every item with a metal purity gets a pure weight, except Alloy."""
+
+	ITEMS = {
+		"M-G-22KT-91.75-Y": ("Metal - V", 91.75),
+		"F-G-22KT-91.75-Y-CHAIN": ("Finding - V", 91.75),
+		# template "Metal Unused/Loose Material", not M/ML/F/FL
+		"Metal Unused/Loose Material-G-22KT-91.75-Y": (
+			"Metal Unused/Loose Material - V",
+			91.75,
+		),
+		"Finding Unused/Loose Material-G-22KT-91.75-Y": (
+			"Finding Unused/Loose Material - V",
+			91.75,
+		),
+		"M-Genia-221": ("Alloy", 92.5),  # an Alloy with a purity stays out
+		"D-NT-RO-4": ("Diamond - V", None),  # no Metal Purity
+	}
+
+	def _run(self, codes):
+		self.looked_up = []
+
+		def fake_purity_of(item_code):
+			self.looked_up.append(item_code)
+			return self.ITEMS[item_code][1]
+
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"bulk_map",
+				side_effect=lambda dt, names, fields: {
+					n: {"item_group": self.ITEMS[n][0]} for n in names
+				},
+			)
+		)
+		self.attribute_lookups = []
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			self.assertEqual(doctype, "Item Variant Attribute")
+			self.assertEqual(filters["attribute"], "Metal Purity")
+			self.attribute_lookups.append(filters["parent"][1])
+			return [n for n in filters["parent"][1] if self.ITEMS[n][1] is not None]
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
+		self.stack.enter_context(patch.object(sr, "prefetch_purity_percentages"))
+		self.stack.enter_context(
+			patch.object(sr, "purity_of", side_effect=fake_purity_of)
+		)
+		return sr.purity_items(codes)
+
+	def test_all_purity_items_but_alloy(self):
+		self.assertEqual(
+			self._run(list(self.ITEMS)),
+			{
+				"M-G-22KT-91.75-Y": 91.75,
+				"F-G-22KT-91.75-Y-CHAIN": 91.75,
+				"Metal Unused/Loose Material-G-22KT-91.75-Y": 91.75,
+				"Finding Unused/Loose Material-G-22KT-91.75-Y": 91.75,
+			},
+		)
+		self.assertNotIn("M-Genia-221", self.looked_up)  # Alloy is not even looked up
+		# one attribute query for all candidates; an item without a Metal Purity (the
+		# diamond) never reaches purity_of, whose fallback costs one query per item
+		self.assertEqual(len(self.attribute_lookups), 1)
+		self.assertNotIn("D-NT-RO-4", self.looked_up)
+
+	def test_items_without_purity_skip_the_purity_lookup(self):
+		self.assertEqual(self._run(["D-NT-RO-4"]), {})
+		self.assertEqual(self.looked_up, [])
+
+	def test_no_items(self):
+		self.assertEqual(self._run(["", None]), {})
 
 
 class TestDifferenceSummary(_Base):
@@ -191,7 +281,7 @@ class TestSetReconciliationSummaries(_Base):
 		self.stack.enter_context(
 			patch.object(
 				sr,
-				"_metal_items",
+				"purity_items",
 				side_effect=lambda codes: {c: PURITY[c] for c in codes if c in PURITY},
 			)
 		)

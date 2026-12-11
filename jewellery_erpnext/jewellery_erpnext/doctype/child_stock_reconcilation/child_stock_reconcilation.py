@@ -4,8 +4,10 @@
 import frappe
 from frappe.model.document import Document
 
+from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
+	purity_items,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import (
-	_metal_items,
 	pure_weight,
 )
 
@@ -15,8 +17,9 @@ class ChildStockReconcilation(Document):
 		self.set_pure_weight()
 
 	def set_pure_weight(self):
-		"""Pure weight of each row: qty x purity % / 100 (metal and finding items, else 0)."""
-		purities = _metal_items([row.item_code for row in self.items])
+		"""Pure weight of each row: qty x purity % / 100 (items with a metal purity except
+		Alloy, else 0), as on the Stock Reconciliation."""
+		purities = purity_items([row.item_code for row in self.items])
 		for row in self.items:
 			row.pure_weight = (
 				pure_weight(row.qty, purities[row.item_code])

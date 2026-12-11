@@ -10,9 +10,12 @@ from erpnext.stock.doctype.stock_reconciliation.stock_reconciliation import (
 from frappe import _
 from frappe.utils import cint, cstr, flt
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
+	prefetch_purity_percentages,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import (
-	_metal_items,
 	pure_weight,
+	purity_of,
 )
 from jewellery_erpnext.utils import bulk_map
 
@@ -24,9 +27,49 @@ GRAM_FACTORS = {"Gram": 1.0, "Carat": 0.2}
 # Pending transit legs listed in the error, at most.
 MAX_LISTED_LEGS = 10
 
-# Item groups whose summary row never shows a pure weight. Alloy items are variants of the metal
-# family "M", so they do have a purity, but their pure weight is not wanted in the summary.
+# Item groups that never get a pure weight. Alloy items are variants of the metal family "M" and
+# some carry a Metal Purity, but their pure weight is not wanted.
 NO_PURE_WEIGHT_GROUPS = frozenset({"Alloy"})
+
+
+def purity_items(item_codes):
+	"""``{item_code: purity %}`` for every item with a metal purity, except Alloy.
+
+	Not ``supplier_metal_limit._metal_items``: that keeps only the ``M``/``ML``/``F``/``FL``
+	templates, so metal / finding "Unused/Loose Material" items (91.75 purity, other templates)
+	got no pure weight. Items without a Metal Purity (diamonds, gemstones, ...) are left out.
+
+	One query finds the items that have a Metal Purity attribute at all, so ``purity_of`` (whose
+	fallback reads that attribute once per item) never runs for diamonds and gemstones."""
+	item_codes = sorted({cstr(i).strip() for i in item_codes if cstr(i).strip()})
+	if not item_codes:
+		return {}
+	groups = bulk_map("Item", item_codes, ["item_group"])
+	candidates = [
+		i
+		for i in item_codes
+		if (groups.get(i) or {}).get("item_group") not in NO_PURE_WEIGHT_GROUPS
+	]
+	if not candidates:
+		return {}
+	candidates = sorted(
+		set(
+			frappe.get_all(
+				"Item Variant Attribute",
+				filters={"parent": ["in", candidates], "attribute": "Metal Purity"},
+				pluck="parent",
+			)
+		)
+	)
+	if not candidates:
+		return {}
+	prefetch_purity_percentages(candidates)
+	out = {}
+	for item_code in candidates:
+		purity = purity_of(item_code)
+		if purity:
+			out[item_code] = purity
+	return out
 
 
 def validate_department(self, method=None):
@@ -210,7 +253,7 @@ def set_reconciliation_summaries(self, method=None):
 	deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save."""
 	items = self.get("items") or []
 	comparison = self.get("custom_stock_comparison") or []
-	purities = _metal_items(
+	purities = purity_items(
 		[r.item_code for r in items] + [r.item_code for r in comparison]
 	)
 
@@ -397,9 +440,10 @@ def _as_list(value):
 
 @frappe.whitelist()
 def get_purity_percentages(item_codes):
-	"""``{item_code: purity %}`` for the metal / finding items among ``item_codes``."""
+	"""``{item_code: purity %}`` for the items among ``item_codes`` that get a pure weight
+	(``purity_items``), for the form's live values."""
 	frappe.has_permission("Item", "read", throw=True)
-	return _metal_items(_as_list(item_codes))
+	return purity_items(_as_list(item_codes))
 
 
 @frappe.whitelist()
