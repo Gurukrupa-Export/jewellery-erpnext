@@ -298,10 +298,17 @@ ROUND = "D-NT-RO-4-+7.5-8"
 I173P = "KG2F095-DNTROX3G05H00-I173P"
 
 
-def _run_popup(item_code, batch_no, line_qty, balance_pcs, transfers, returns):
+def _run_popup(
+	item_code, batch_no, line_qty, balance_pcs, transfers, returns, batch_qty=None
+):
 	"""One reserved batch line through ``get_make_receive_entry_rows``."""
 	mop_rows = [
-		_balance_row(item_code, batch_no, qty_batch=line_qty, pcs_batch=balance_pcs)
+		_balance_row(
+			item_code,
+			batch_no,
+			qty_batch=line_qty if batch_qty is None else batch_qty,
+			pcs_batch=balance_pcs,
+		)
 	]
 	mop_rows += [
 		frappe._dict({"item_code": item_code, "batch_no": batch_no, **t})
@@ -380,9 +387,15 @@ class TestPopupPcsNeverAboveBalance(IntegrationTestCase):
 		self.assertEqual(rows[0]["available_to_receive_pcs"], 23)
 
 	def test_balance_above_the_transfer_keeps_the_transfer_pcs(self):
-		# A line's own count still wins when the batch holds more.
+		# A line's own count still wins when the batch holds more carats than it.
 		rows = _run_popup(
-			ROUND, I173P, 0.582, 30, [_in("T1", 0.582, 23, "2026-12-09 10:00")], []
+			ROUND,
+			I173P,
+			0.582,
+			30,
+			[_in("T1", 0.582, 23, "2026-12-09 10:00")],
+			[],
+			batch_qty=0.8,
 		)
 		self.assertEqual(rows[0]["available_to_receive_pcs"], 23)
 
@@ -422,7 +435,7 @@ class TestReceivePcsBatchTotal(IntegrationTestCase):
 	def setUpClass(cls):
 		pass
 
-	def _receive(self, rows, balance_pcs, item_code=ROUND):
+	def _receive(self, rows, balance_pcs, item_code=ROUND, balance_qty=0.778):
 		"""rows: [(sre_name, qty, pcs)] all of batch I173P."""
 		sres = {name: _qty_sre(name, item_code=item_code) for name, _q, _p in rows}
 
@@ -440,7 +453,7 @@ class TestReceivePcsBatchTotal(IntegrationTestCase):
 				"name": "MOPLOG-BAL",
 				"item_code": item_code,
 				"batch_no": I173P,
-				"qty_after_transaction_batch_based": 0.778,
+				"qty_after_transaction_batch_based": balance_qty,
 				"pcs_after_transaction_batch_based": balance_pcs,
 				"is_cancelled": 0,
 			}
@@ -622,3 +635,121 @@ class TestTransferPcsWarning(IntegrationTestCase):
 			f"{SE_MOD}.warn_pcs_differs_from_last_receive",
 			hooks["Stock Entry"]["validate"],
 		)
+
+
+class TestReceiveAllCaratsAllPcs(TestReceivePcsBatchTotal):
+	"""Receiving all of a batch's carats must receive all its pcs.
+
+	User case 11 Dec: 0.579 ct / 24 pcs received as 0.579 ct / 18 pcs. Dummy
+	MOP-2610-JSX5XZ, MAT-STE-75259: all 0.35 ct taken as 2 + 1 of 4 pcs left the
+	count at 0 ct / 1 pc, and the next transfer read 5 for 4 stones.
+	"""
+
+	def test_all_carats_with_fewer_pcs_is_refused(self):
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive([("SRE-A", 0.579, 18)], balance_pcs=24, balance_qty=0.579)
+		self.assertIn(
+			"receiving all 0.579 ct must receive all 24 pcs (entered 18)",
+			str(ctx.exception),
+		)
+
+	def test_jsx5xz_two_rows_short_by_one_is_refused(self):
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive(
+				[("SRE-A", 0.05, 2), ("SRE-B", 0.3, 1)], balance_pcs=4, balance_qty=0.35
+			)
+		self.assertIn("Rows 1, 2", str(ctx.exception))
+		self.assertIn("must receive all 4 pcs (entered 3)", str(ctx.exception))
+
+	def test_all_carats_with_all_pcs_passes(self):
+		appended = self._receive(
+			[("SRE-A", 0.579, 24)], balance_pcs=24, balance_qty=0.579
+		)
+		self.assertEqual([r["pcs"] for r in appended], [24])
+
+	def test_part_of_the_carats_stays_free_on_pcs(self):
+		appended = self._receive(
+			[("SRE-A", 0.3, 10)], balance_pcs=24, balance_qty=0.579
+		)
+		self.assertEqual([r["pcs"] for r in appended], [10])
+
+	def test_count_of_zero_or_below_leaves_a_full_receive_free(self):
+		for balance in (0, -1):
+			appended = self._receive(
+				[("SRE-A", 0.579, 18)], balance_pcs=balance, balance_qty=0.579
+			)
+			self.assertEqual([r["pcs"] for r in appended], [18])
+
+
+class TestPopupOffersTheWholeCount(IntegrationTestCase):
+	"""When the popup's lines hold all the batch's carats, their pcs add up to the count."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def test_count_above_the_transfer_goes_to_the_line(self):
+		# JSX5XZ after MAT-STE-75260: transfer 0.35 ct / 4 pcs, count 5.
+		rows = _run_popup(
+			"D-NT-MAR-6B-3.70 MM",
+			"KG2F-5E8A6",
+			0.35,
+			5,
+			[_in("75260", 0.35, 4, "2026-12-11 11:30")],
+			[],
+		)
+		self.assertEqual(rows[0]["available_to_receive_pcs"], 5)
+
+	def test_full_line_offers_the_count_when_it_holds_all_carats(self):
+		rows = _run_popup(
+			ROUND, I173P, 0.582, 30, [_in("T1", 0.582, 23, "2026-12-09 10:00")], []
+		)
+		self.assertEqual(rows[0]["available_to_receive_pcs"], 30)
+
+
+GEM = "G-RS-OVL-SEP-O-8.00*6.00 MM-FC-35-PC"
+
+
+class TestGemstonesFollowTheSameRules(TestReceivePcsBatchTotal):
+	"""Gemstones (G-) carry pcs like diamonds (D-), so every rule applies to them too."""
+
+	def test_gemstone_all_carats_with_fewer_pcs_is_refused(self):
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive(
+				[("SRE-A", 0.579, 18)], balance_pcs=24, item_code=GEM, balance_qty=0.579
+			)
+		self.assertIn("must receive all 24 pcs (entered 18)", str(ctx.exception))
+
+	def test_gemstone_rows_above_the_count_are_refused(self):
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive(
+				[("SRE-A", 0.3, 20), ("SRE-B", 0.2, 6)],
+				balance_pcs=24,
+				item_code=GEM,
+				balance_qty=0.579,
+			)
+		self.assertIn(
+			"Receive PCS 26 in this entry exceeds MOP available PCS 24",
+			str(ctx.exception),
+		)
+
+	def test_gemstone_all_carats_with_all_pcs_passes(self):
+		appended = self._receive(
+			[("SRE-A", 0.579, 24)], balance_pcs=24, item_code=GEM, balance_qty=0.579
+		)
+		self.assertEqual([r["pcs"] for r in appended], [24])
+
+	def test_gemstone_popup_offers_the_whole_count(self):
+		rows = _run_popup(
+			GEM, I173P, 0.35, 5, [_in("T1", 0.35, 4, "2026-12-11 11:30")], []
+		)
+		self.assertEqual(rows[0]["available_to_receive_pcs"], 5)
+
+	def test_gemstone_transfer_slip_warns(self):
+		with patch(
+			f"{SE_MOD}.frappe.db.sql",
+			return_value=[frappe._dict(voucher_no="MAT-STE-1", pcs_change=-24)],
+		), patch(f"{SE_MOD}.frappe.msgprint") as msg:
+			warn_pcs_differs_from_last_receive(_transfer(0.579, 18, item_code=GEM))
+		msg.assert_called_once()
+		self.assertIn("took this 0.579 ct back as 24 pcs", msg.call_args[0][0])
