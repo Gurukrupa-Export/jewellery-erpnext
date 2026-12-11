@@ -81,11 +81,13 @@ def match_identity(row):
 def stored_identity(row):
 	"""The same tuple for a row read back from the database — the STORED side.
 
-	Deliberately un-normalised. The filter dict this replaces sent a blank as ``None``,
-	which the query builder turns into ``IS NULL``, so a column holding ``""`` never
-	matched a blank row. Normalising both sides would quietly start matching them.
+	Normalised exactly like the probe: a blank stored as ``""`` and one stored as NULL are the
+	same blank. They used to be kept apart, and an Issue row whose Serial No had been cleared
+	("" -- a row first filled from a serial, then turned into a tree row) could never be
+	received: its own mapped Receive row probes with None, so CRT-2026-00179 row 1 (sample
+	1210-T) failed with "item not found".
 	"""
-	return tuple(row.get(field) for field in MATCH_FIELDS)
+	return match_identity(row)
 
 
 ISSUE_ROW_FIELDS = (
@@ -145,10 +147,9 @@ def resolve_issue_row(issue_name, row, index=None):
 	if index is not None:
 		return index.get(match_identity(row))
 
-	filters = _match_filters(row)
-	filters["parent"] = issue_name
-	filters["parenttype"] = "Product Certification"
-	return frappe.db.get_value("Product Details", filters, "name")
+	# Through the index, not a filtered get_value: the filter would send a blank as IS NULL and
+	# miss an Issue row that stored it as "" -- see stored_identity.
+	return build_issue_row_index(get_issue_rows(issue_name)).get(match_identity(row))
 
 
 def get_received_map(issue_name, exclude=None, issue_rows=None):
