@@ -4913,6 +4913,12 @@ def create_mr_wo_stock_entry(
 	validated_rows = []
 	# sre_actions: list of dicts describing what to do with each SRE post-submit.
 	sre_actions = []
+	# PCS asked for so far in THIS receive, per (item, batch), with the rows
+	# that asked. Each row's own check below compares it with the batch's whole
+	# MOP Log count, so two rows of one batch could together take more than the
+	# count: MOP-2612-HST9J8's MAT-STE-112057 took 23 + 5 against 23 and left
+	# the count at -5.
+	pcs_requested: dict = {}
 	for row in se_data.get("receive_items"):
 		sre_name = row.get("stock_reservation_entry")
 		if not sre_name:
@@ -5110,6 +5116,23 @@ def create_mr_wo_stock_entry(
 						ctx["available_pcs"],
 					)
 				)
+			if ctx["available_pcs"] and req_pcs:
+				asked = pcs_requested.setdefault((sre.item_code, batch_no), [0, []])
+				asked[0] += req_pcs
+				asked[1].append(str(row.get("idx") or "?"))
+				if asked[0] > ctx["available_pcs"]:
+					frappe.throw(
+						_(
+							"Rows {0} item {1} batch {2}: Receive PCS {3} in this entry "
+							"exceeds MOP available PCS {4}"
+						).format(
+							", ".join(asked[1]),
+							sre.item_code,
+							batch_no,
+							asked[0],
+							ctx["available_pcs"],
+						)
+					)
 
 		# The SRE row being received IS the physical location of this material,
 		# so the source warehouse is read straight off it — exactly what
