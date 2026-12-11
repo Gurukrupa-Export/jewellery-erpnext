@@ -198,6 +198,17 @@ class TestPurityItems(_Base):
 				},
 			)
 		)
+		self.attribute_lookups = []
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			self.assertEqual(doctype, "Item Variant Attribute")
+			self.assertEqual(filters["attribute"], "Metal Purity")
+			self.attribute_lookups.append(filters["parent"][1])
+			return [n for n in filters["parent"][1] if self.ITEMS[n][1] is not None]
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
 		self.stack.enter_context(patch.object(sr, "prefetch_purity_percentages"))
 		self.stack.enter_context(
 			patch.object(sr, "purity_of", side_effect=fake_purity_of)
@@ -215,6 +226,14 @@ class TestPurityItems(_Base):
 			},
 		)
 		self.assertNotIn("M-Genia-221", self.looked_up)  # Alloy is not even looked up
+		# one attribute query for all candidates; an item without a Metal Purity (the
+		# diamond) never reaches purity_of, whose fallback costs one query per item
+		self.assertEqual(len(self.attribute_lookups), 1)
+		self.assertNotIn("D-NT-RO-4", self.looked_up)
+
+	def test_items_without_purity_skip_the_purity_lookup(self):
+		self.assertEqual(self._run(["D-NT-RO-4"]), {})
+		self.assertEqual(self.looked_up, [])
 
 	def test_no_items(self):
 		self.assertEqual(self._run(["", None]), {})

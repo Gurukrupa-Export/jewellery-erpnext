@@ -37,7 +37,10 @@ def purity_items(item_codes):
 
 	Not ``supplier_metal_limit._metal_items``: that keeps only the ``M``/``ML``/``F``/``FL``
 	templates, so metal / finding "Unused/Loose Material" items (91.75 purity, other templates)
-	got no pure weight. Items without a Metal Purity (diamonds, gemstones, ...) are left out."""
+	got no pure weight. Items without a Metal Purity (diamonds, gemstones, ...) are left out.
+
+	One query finds the items that have a Metal Purity attribute at all, so ``purity_of`` (whose
+	fallback reads that attribute once per item) never runs for diamonds and gemstones."""
 	item_codes = sorted({cstr(i).strip() for i in item_codes if cstr(i).strip()})
 	if not item_codes:
 		return {}
@@ -47,6 +50,17 @@ def purity_items(item_codes):
 		for i in item_codes
 		if (groups.get(i) or {}).get("item_group") not in NO_PURE_WEIGHT_GROUPS
 	]
+	if not candidates:
+		return {}
+	candidates = sorted(
+		set(
+			frappe.get_all(
+				"Item Variant Attribute",
+				filters={"parent": ["in", candidates], "attribute": "Metal Purity"},
+				pluck="parent",
+			)
+		)
+	)
 	if not candidates:
 		return {}
 	prefetch_purity_percentages(candidates)
