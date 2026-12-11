@@ -15,7 +15,7 @@ DB-free per the suite convention: ``setUpClass`` is neutralised and every lookup
 """
 
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -23,7 +23,11 @@ from frappe.tests import IntegrationTestCase
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
 	manufacturing_operation as _mo_module,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry import (
+	warn_pcs_differs_from_last_receive,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
+	create_mr_wo_stock_entry,
 	get_make_receive_entry_rows,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
@@ -388,3 +392,233 @@ class TestPopupPcsNeverAboveBalance(IntegrationTestCase):
 			ROUND, I173P, 0.582, 0, [_in("T1", 0.582, 23, "2026-12-09 10:00")], []
 		)
 		self.assertEqual(rows[0]["available_to_receive_pcs"], 23)
+
+
+def _qty_sre(name, item_code=ROUND, reserved_qty=0.6):
+	return frappe._dict(
+		{
+			"name": name,
+			"docstatus": 1,
+			"item_code": item_code,
+			"warehouse": "WH-Src",
+			"reserved_qty": reserved_qty,
+			"delivered_qty": 0.0,
+			"stock_uom": "Carat",
+			"has_batch_no": 1,
+			"reservation_based_on": "Qty",
+			"manufacturing_work_order": "MWO-1",
+		}
+	)
+
+
+class TestReceivePcsBatchTotal(IntegrationTestCase):
+	"""Rows of one batch in one receive may not together take more pcs than its count.
+
+	MOP-2612-HST9J8's MAT-STE-112057 took 23 + 5 pcs of I173P against a count of 23;
+	each row passed on its own and the count went to -5.
+	"""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _receive(self, rows, balance_pcs, item_code=ROUND):
+		"""rows: [(sre_name, qty, pcs)] all of batch I173P."""
+		sres = {name: _qty_sre(name, item_code=item_code) for name, _q, _p in rows}
+
+		def _get_value(doctype, name=None, *args, **kwargs):
+			if doctype == "Stock Reservation Entry":
+				return sres[name]
+			if doctype == "Batch":
+				return ("Regular Stock", None)
+			if doctype == "Warehouse":
+				return "WH-Raw"
+			return None
+
+		balance = frappe._dict(
+			{
+				"name": "MOPLOG-BAL",
+				"item_code": item_code,
+				"batch_no": I173P,
+				"qty_after_transaction_batch_based": 0.778,
+				"pcs_after_transaction_batch_based": balance_pcs,
+				"is_cancelled": 0,
+			}
+		)
+		stock_entry = MagicMock()
+		stock_entry.doctype = "Stock Entry"
+		stock_entry.name = "STE-SUM"
+		appended = []
+		stock_entry.append.side_effect = lambda table, values: appended.append(values)
+		stock_entry.update.side_effect = lambda values: [
+			setattr(stock_entry, k, v) for k, v in values.items()
+		]
+		with ExitStack() as stack:
+			mo = _make_mo()
+			stack.enter_context(patch(f"{MO}.frappe.get_doc", return_value=mo))
+			if hasattr(_mo_module, "get_doc_values"):
+				# Branches that read the operation's header fields without a full get_doc.
+				stack.enter_context(
+					patch.object(
+						_mo_module,
+						"get_doc_values",
+						side_effect=lambda doctype, name, fields: frappe._dict(
+							{f: getattr(mo, f, None) for f in fields}
+						),
+					)
+				)
+			stack.enter_context(
+				patch(f"{MO}.frappe.db.get_single_value", return_value=3)
+			)
+			stack.enter_context(
+				patch(f"{MO}.frappe.db.get_value", side_effect=_get_value)
+			)
+			stack.enter_context(
+				patch(f"{ML}.frappe.db.get_all", return_value=[balance])
+			)
+			for name in ("savepoint", "release_savepoint", "rollback"):
+				stack.enter_context(patch(f"{MO}.frappe.db.{name}"))
+			new_doc = stack.enter_context(patch(f"{MO}.frappe.new_doc"))
+			new_doc.return_value = stock_entry
+			create_mr_wo_stock_entry(
+				{
+					"manufacturing_operation": "MOP-1",
+					"receive_items": [
+						{
+							"stock_reservation_entry": name,
+							"qty": qty,
+							"pcs": pcs,
+							"batch_no": I173P,
+							"idx": idx,
+						}
+						for idx, (name, qty, pcs) in enumerate(rows, start=1)
+					],
+				},
+				request_id="t-batch-total",
+			)
+		return appended
+
+	def test_hst9j8_23_plus_5_against_23_is_refused(self):
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive([("SRE-A", 0.582, 23), ("SRE-B", 0.196, 5)], balance_pcs=23)
+		self.assertIn("Rows 1, 2", str(ctx.exception))
+		self.assertIn(
+			"Receive PCS 28 in this entry exceeds MOP available PCS 23",
+			str(ctx.exception),
+		)
+
+	def test_rows_within_the_count_together_pass(self):
+		appended = self._receive(
+			[("SRE-A", 0.582, 18), ("SRE-B", 0.196, 5)], balance_pcs=23
+		)
+		self.assertEqual([r["pcs"] for r in appended], [18, 5])
+
+	def test_single_row_at_the_count_passes(self):
+		appended = self._receive([("SRE-A", 0.582, 23)], balance_pcs=23)
+		self.assertEqual([r["pcs"] for r in appended], [23])
+
+	def test_count_of_zero_or_below_is_left_unchecked(self):
+		# As the per-row check: a non-positive count gives the server no pcs signal.
+		for balance in (0, -5):
+			appended = self._receive(
+				[("SRE-A", 0.582, 23), ("SRE-B", 0.196, 5)], balance_pcs=balance
+			)
+			self.assertEqual([r["pcs"] for r in appended], [23, 5])
+
+	def test_metal_rows_carry_no_pcs(self):
+		appended = self._receive(
+			[("SRE-A", 0.3, 23), ("SRE-B", 0.2, 5)],
+			balance_pcs=1,
+			item_code="M-G-22KT-91.75-Y",
+		)
+		self.assertEqual([r["pcs"] for r in appended], [0, 0])
+
+
+SE_MOD = "jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry"
+
+
+def _transfer(
+	qty, pcs, stock_entry_type="Material Transfer (WORK ORDER)", item_code=ROUND
+):
+	row = frappe._dict(
+		{
+			"idx": 1,
+			"item_code": item_code,
+			"batch_no": I173P,
+			"qty": qty,
+			"pcs": str(pcs),  # Stock Entry Detail.pcs is a Data field ("23")
+			"custom_manufacturing_work_order": "MWO-1",
+		}
+	)
+	return frappe._dict(
+		{
+			"name": "new-stock-entry-1",
+			"stock_entry_type": stock_entry_type,
+			"manufacturing_work_order": "MWO-1",
+			"items": [row],
+		}
+	)
+
+
+class TestTransferPcsWarning(IntegrationTestCase):
+	"""A WORK ORDER transfer whose pcs differ from the receive that just took the
+	same carats back gets an orange note, never an error (10 Dec decision)."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _run(self, doc, last_receive):
+		with patch(f"{SE_MOD}.frappe.db.sql", return_value=last_receive) as sql, patch(
+			f"{SE_MOD}.frappe.msgprint"
+		) as msg:
+			warn_pcs_differs_from_last_receive(doc)
+		return sql, msg
+
+	def test_hst9j8_slip_warns(self):
+		# MAT-STE-112051: 0.582 ct sent as 18 right after MAT-STE-112050 took it back as 23.
+		sql, msg = self._run(
+			_transfer(0.582, 18),
+			[frappe._dict(voucher_no="MAT-STE-112050", pcs_change=-23)],
+		)
+		msg.assert_called_once()
+		text = msg.call_args[0][0]
+		self.assertIn("MAT-STE-112050 took this 0.582 ct back as 23 pcs", text)
+		self.assertIn("this transfer sends 18", text)
+		self.assertEqual(msg.call_args.kwargs["indicator"], "orange")
+		self.assertEqual(sql.call_args[0][1]["qty"], 0.582)
+
+	def test_same_count_is_quiet(self):
+		_sql, msg = self._run(
+			_transfer(0.196, 5),
+			[frappe._dict(voucher_no="MAT-STE-112040", pcs_change=-5)],
+		)
+		msg.assert_not_called()
+
+	def test_no_matching_receive_is_quiet(self):
+		# MAT-STE-112062 sent 0.778 ct; no receive ever took 0.778 back.
+		_sql, msg = self._run(_transfer(0.778, 23), [])
+		msg.assert_not_called()
+
+	def test_other_entry_types_are_not_checked(self):
+		sql, msg = self._run(
+			_transfer(0.582, 18, stock_entry_type="Material Receive (WORK ORDER)"),
+			[frappe._dict(voucher_no="X", pcs_change=-23)],
+		)
+		sql.assert_not_called()
+		msg.assert_not_called()
+
+	def test_metal_rows_are_not_checked(self):
+		sql, msg = self._run(
+			_transfer(0.582, 18, item_code="M-G-22KT-91.75-Y"),
+			[frappe._dict(voucher_no="X", pcs_change=-23)],
+		)
+		sql.assert_not_called()
+		msg.assert_not_called()
+
+	def test_hook_is_wired_on_stock_entry_validate(self):
+		hooks = frappe.get_hooks("doc_events", app_name="jewellery_erpnext")
+		self.assertIn(
+			f"{SE_MOD}.warn_pcs_differs_from_last_receive",
+			hooks["Stock Entry"]["validate"],
+		)
