@@ -1047,7 +1047,9 @@ def warn_pcs_differs_from_last_receive(self, method=None):
 					item_code,
 					row.batch_no,
 					last[0].get("voucher_no"),
-					flt(row.get("qty"), 3),
+					# round(), not flt(x, 3): flt with a precision reads the rounding
+					# method from System Settings, which a validate hook need not do.
+					round(flt(row.get("qty")), 3),
 					received_pcs,
 					sending_pcs,
 				),
