@@ -8,11 +8,12 @@
   "item_group",
   "uom",
   "total_qty",
-  "total_qty_in_gram"
+  "total_qty_in_gram",
+  "pure_weight"
  ],
  "fields": [
   {
-   "columns": 3,
+   "columns": 2,
    "fieldname": "item_group",
    "fieldtype": "Link",
    "in_list_view": 1,
@@ -47,11 +48,20 @@
    "label": "Total Qty (Gram)",
    "precision": "3",
    "read_only": 1
+  },
+  {
+   "columns": 2,
+   "description": "Qty x purity % / 100 of the group's metal and finding items; empty for Alloy and other groups.",
+   "fieldname": "pure_weight",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Pure Weight",
+   "read_only": 1
   }
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-11-17 10:00:00.000000",
+ "modified": "2026-12-11 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Stock Reconciliation Item Group Summary",

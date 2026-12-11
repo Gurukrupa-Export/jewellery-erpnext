@@ -3049,6 +3049,18 @@ def create_test_data():
 
 			_ensure_stock_reconciliation_summary_fields()
 
+			from jewellery_erpnext.patches.stock_reconciliation_employee_raw_material import (
+				execute as _stock_reconciliation_employee_raw_material,
+			)
+
+			_stock_reconciliation_employee_raw_material()
+
+			from jewellery_erpnext.patches.stock_reconciliation_item_code_optional_for_work_orders import (
+				execute as _stock_reconciliation_item_code_optional_for_work_orders,
+			)
+
+			_stock_reconciliation_item_code_optional_for_work_orders()
+
 			from jewellery_erpnext.patches.add_mr_is_free_item_field import (
 				execute as _ensure_mr_is_free_item_field,
 			)

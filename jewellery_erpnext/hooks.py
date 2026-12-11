@@ -619,6 +619,12 @@ doc_events = {
 	},
 	"Stock Reconciliation": {
 		"validate": [
+			# Empty Department -> the current user's Employee department.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_department_from_employee",
+			# Refuse while a transit transfer from / into one of its departments awaits receipt.
+			# On validate, not before_submit: the user sees it on Save, and a submit of more than
+			# 100 rows (queued by ERPNext) fails before it is queued, not in the background job.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_pending_transit",
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_department",
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_transit_warehouse_empty",
 			# Item Group summary, pure weight, signed Stock Comparison difference and its totals.
@@ -628,8 +634,6 @@ doc_events = {
 		"before_submit": [
 			_EOD_LOCK_VALIDATOR,
 			_RECON_WINDOW_RECON_VALIDATOR,
-			# Refuse while a transit transfer from / into one of its departments awaits receipt.
-			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_pending_transit",
 		],
 		"before_cancel": _EOD_LOCK_VALIDATOR,
 		# Reverses the custody event a Customer Gold revaluation wrote. ERPNext already
@@ -637,6 +641,8 @@ doc_events = {
 		# event, overstating the liability the settlement JE is computed from. A no-op for
 		# every Stock Reconciliation that wrote no customer gold events.
 		"on_cancel": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
+		# Submits the draft Child Stock Reconcilations of this Stock Reconciliation.
+		"on_submit": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.submit_child_reconciliations",
 	},
 	"Payment Entry": {
 		"on_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.payment_entry.on_submit",
