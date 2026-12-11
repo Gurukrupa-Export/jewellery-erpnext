@@ -2,13 +2,19 @@
 // - live Item Group summary, pure weight and positive / negative difference totals. The server
 //   recomputes the same values on save (stock_reonciliation.set_reconciliation_summaries), so these
 //   are display-only and never the source of truth;
-// - "Fetch Items from Warehouse" with several items (or all of them) at once.
+// - "Fetch Items from Warehouse" with several items (or all of them) at once;
+// - "Fetch Items from Employee Warehouse" (Employee Raw Material ticked): the same over every
+//   employee (child) warehouse of the chosen parent warehouses;
+// - Department from the current user's Employee on a new document.
 
 const SR_METHODS =
 	"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation";
 const SR_PRECISION = 3;
 // Stock UOM -> grams. carat / 5 = gram (carat x 0.2). Other UOMs have no gram value.
 const SR_GRAM_FACTORS = { Gram: 1, Carat: 0.2 };
+// Item groups whose summary row never shows a pure weight (as NO_PURE_WEIGHT_GROUPS on the server).
+const SR_NO_PURE_WEIGHT_GROUPS = ["Alloy"];
+const SR_EMPLOYEE_BUTTON = __("Fetch Items from Employee Warehouse");
 
 frappe.ui.form.on("Stock Reconciliation", {
 	onload(frm) {
@@ -16,6 +22,15 @@ frappe.ui.form.on("Stock Reconciliation", {
 		// not setup: onload runs after every script's setup, so an older DB Client Script that
 		// still overrides get_items in its setup cannot replace this dialog.
 		frm.events.get_items = (frm) => sr_get_items_dialog(frm);
+		sr_set_department_from_employee(frm);
+	},
+
+	refresh(frm) {
+		sr_toggle_employee_button(frm);
+	},
+
+	custom_main_screen(frm) {
+		sr_toggle_employee_button(frm);
 	},
 
 	// Also triggered by the "Stock Reconciliation Get work Order" Client Script once it has
@@ -71,25 +86,25 @@ async function sr_recalculate(frm) {
 		...comparison.map((row) => row.item_code),
 	]);
 
-	// Pure weight of each item row and the total
+	// Pure weight of each item row
 	if (frappe.meta.has_field("Stock Reconciliation Item", "custom_pure_weight")) {
-		let total = 0;
 		items.forEach((row) => {
 			row.custom_pure_weight = sr_pure_weight(row.qty, purity[row.item_code]);
-			total += row.custom_pure_weight;
 		});
-		if (frappe.meta.has_field(frm.doctype, "custom_total_pure_weight")) {
-			frm.doc.custom_total_pure_weight = flt(total, SR_PRECISION);
-		}
 	}
 
-	// Item Group summary
+	// Item Group summary, with the pure weight of its metal / finding rows ("" for Alloy and for
+	// groups without them)
 	if (frappe.meta.has_field(frm.doctype, "custom_item_group_summary")) {
 		const totals = {};
+		const pure = {};
 		items.forEach((row) => {
 			if (!row.item_code) return;
 			const key = JSON.stringify([row.item_group || "", row.stock_uom || ""]);
 			totals[key] = (totals[key] || 0) + flt(row.qty);
+			if (!SR_NO_PURE_WEIGHT_GROUPS.includes(row.item_group) && purity[row.item_code]) {
+				pure[key] = (pure[key] || 0) + sr_pure_weight(row.qty, purity[row.item_code]);
+			}
 		});
 		frm.clear_table("custom_item_group_summary");
 		let grand_total = 0;
@@ -105,6 +120,7 @@ async function sr_recalculate(frm) {
 				row.uom = uom || null;
 				row.total_qty = flt(totals[key], SR_PRECISION);
 				row.total_qty_in_gram = in_gram;
+				row.pure_weight = key in pure ? flt(pure[key], SR_PRECISION).toFixed(SR_PRECISION) : "";
 			});
 		frm.doc.custom_grand_total_gram = flt(grand_total, SR_PRECISION);
 	}
@@ -130,7 +146,6 @@ async function sr_recalculate(frm) {
 		"items",
 		"custom_item_group_summary",
 		"custom_grand_total_gram",
-		"custom_total_pure_weight",
 		"custom_stock_comparison",
 		"custom_positive_difference_qty",
 		"custom_negative_difference_qty",
@@ -138,21 +153,32 @@ async function sr_recalculate(frm) {
 }
 
 function sr_warehouse_filters(frm) {
-	// Same warehouse scope as the earlier single-item dialog.
-	const filters = { company: frm.doc.company };
-	if (frm.doc.custom_main_slip == 1) {
-		filters.custom_parent_department_warehouse = frm.doc.custom_department;
-	} else {
-		filters.department = frm.doc.custom_department;
-		filters.warehouse_type = ["in", ["Raw Material", "Reserve", "Scrap"]];
-	}
-	return filters;
+	// The department's master warehouses, as in the earlier single-item dialog.
+	return {
+		company: frm.doc.company,
+		department: frm.doc.custom_department,
+		warehouse_type: ["in", ["Raw Material", "Reserve", "Scrap"]],
+	};
 }
 
-function sr_main_slip(frm) {
-	// The form's "Main Slip" box (fieldname custom_main_screen, from gke_customization): when
-	// ticked, Get Items also fetches the selected warehouse's employee warehouses.
-	return cint(frm.doc.custom_main_screen) ? 1 : 0;
+async function sr_set_department_from_employee(frm) {
+	if (!frm.is_new() || !frappe.meta.has_field(frm.doctype, "custom_department")) return;
+	const { message } = await frappe.db.get_value(
+		"Employee",
+		{ user_id: frappe.session.user, status: "Active" },
+		"department"
+	);
+	if (message && message.department && frm.doc.custom_department !== message.department) {
+		frm.set_value("custom_department", message.department);
+	}
+}
+
+function sr_toggle_employee_button(frm) {
+	// "Employee Raw Material" box: fieldname custom_main_screen (gke_customization).
+	frm.remove_custom_button(SR_EMPLOYEE_BUTTON);
+	if (frm.doc.docstatus === 0 && cint(frm.doc.custom_main_screen)) {
+		frm.add_custom_button(SR_EMPLOYEE_BUTTON, () => sr_get_employee_items_dialog(frm));
+	}
 }
 
 function sr_get_items_dialog(frm) {
@@ -174,9 +200,7 @@ function sr_get_items_dialog(frm) {
 				label: __("Select All Items"),
 				fieldname: "select_all",
 				fieldtype: "Check",
-				description: __(
-					"Fetch every item in the warehouse (and its employee warehouses when Main Slip is ticked)"
-				),
+				description: __("Fetch every item in the warehouse"),
 			},
 			{
 				label: __("Items"),
@@ -186,11 +210,7 @@ function sr_get_items_dialog(frm) {
 				get_data(txt) {
 					const warehouse = dialog.get_value("warehouse");
 					if (!warehouse) return [];
-					return frappe.xcall(`${SR_METHODS}.get_warehouse_items`, {
-						warehouse,
-						txt,
-						main_slip: sr_main_slip(frm),
-					});
+					return frappe.xcall(`${SR_METHODS}.get_warehouse_items`, { warehouse, txt });
 				},
 			},
 			{
@@ -216,7 +236,87 @@ function sr_get_items_dialog(frm) {
 				item_codes,
 				select_all: values.select_all ? 1 : 0,
 				ignore_empty_stock: values.ignore_empty_stock ? 1 : 0,
-				main_slip: sr_main_slip(frm),
+			});
+			dialog.hide();
+			sr_add_fetched_items(frm, rows || []);
+		},
+	});
+	dialog.show();
+}
+
+function sr_get_employee_items_dialog(frm) {
+	if (!frm.doc.custom_department) {
+		frappe.msgprint(__("Set the Department first."));
+		return;
+	}
+	const dialog = new frappe.ui.Dialog({
+		title: __("Get Items from Employee Warehouses"),
+		fields: [
+			{
+				label: __("Parent Warehouse"),
+				fieldname: "parent_warehouses",
+				fieldtype: "MultiSelectList",
+				reqd: 1,
+				description: __("Items are fetched from every employee warehouse under these."),
+				get_data(txt) {
+					return frappe.xcall(`${SR_METHODS}.get_employee_parent_warehouses`, {
+						department: frm.doc.custom_department,
+						company: frm.doc.company,
+						txt,
+					});
+				},
+				onchange() {
+					dialog.set_value("item_codes", []);
+				},
+			},
+			{
+				label: __("Select All Items"),
+				fieldname: "select_all",
+				fieldtype: "Check",
+				description: __("Fetch every item in the employee warehouses"),
+			},
+			{
+				label: __("Items"),
+				fieldname: "item_codes",
+				fieldtype: "MultiSelectList",
+				depends_on: "eval:!doc.select_all",
+				get_data(txt) {
+					const parent_warehouses = dialog.get_value("parent_warehouses") || [];
+					if (!parent_warehouses.length) return [];
+					return frappe.xcall(`${SR_METHODS}.get_warehouse_items`, {
+						parent_warehouses,
+						txt,
+					});
+				},
+			},
+			{
+				label: __("Ignore Empty Stock"),
+				fieldname: "ignore_empty_stock",
+				fieldtype: "Check",
+				// Ticked by default (items with no stock are skipped); the user can untick it.
+				default: 1,
+			},
+		],
+		primary_action_label: __("Update"),
+		async primary_action(values) {
+			const parent_warehouses = values.parent_warehouses || [];
+			const item_codes = values.item_codes || [];
+			if (!parent_warehouses.length) {
+				frappe.msgprint(__("Select at least one Parent Warehouse."));
+				return;
+			}
+			if (!values.select_all && !item_codes.length) {
+				frappe.msgprint(__("Select at least one item, or tick Select All Items."));
+				return;
+			}
+			const rows = await frappe.xcall(`${SR_METHODS}.get_items_from_employee_warehouses`, {
+				parent_warehouses,
+				posting_date: frm.doc.posting_date,
+				posting_time: frm.doc.posting_time,
+				company: frm.doc.company,
+				item_codes,
+				select_all: values.select_all ? 1 : 0,
+				ignore_empty_stock: values.ignore_empty_stock ? 1 : 0,
 			});
 			dialog.hide();
 			sr_add_fetched_items(frm, rows || []);

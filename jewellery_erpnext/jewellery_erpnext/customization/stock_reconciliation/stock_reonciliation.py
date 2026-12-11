@@ -24,6 +24,10 @@ GRAM_FACTORS = {"Gram": 1.0, "Carat": 0.2}
 # Pending transit legs listed in the error, at most.
 MAX_LISTED_LEGS = 10
 
+# Item groups whose summary row never shows a pure weight. Alloy items are variants of the metal
+# family "M", so they do have a purity, but their pure weight is not wanted in the summary.
+NO_PURE_WEIGHT_GROUPS = frozenset({"Alloy"})
+
 
 def validate_department(self, method=None):
 	if not self.set_warehouse:
@@ -110,18 +114,32 @@ def validate_transit_warehouse_empty(self, method=None):
 # ------------------------------------------------------------------------------------------------
 
 
-def build_item_group_summary(rows):
-	"""Total qty per (Item Group, stock UOM) of the rows that have an item, with its gram value.
+def format_pure_weight(value):
+	"""The summary's Pure Weight text: 3 decimals, or "" (no pure weight for the group)."""
+	return "" if value is None else f"{flt(value, PRECISION):.{PRECISION}f}"
+
+
+def build_item_group_summary(rows, purities=None):
+	"""Total qty per (Item Group, stock UOM) of the rows that have an item, with its gram value
+	and pure weight.
 
 	Returns ``(summary_rows, grand_total_gram)``. Carat is converted at carat x 0.2 (carat / 5);
-	UOMs without a gram value (Nos, ...) get 0 and stay out of the grand total.
+	UOMs without a gram value (Nos, ...) get 0 and stay out of the grand total. ``pure_weight`` is
+	the sum of qty x purity % / 100 over the group's metal and finding rows (``purities``:
+	``{item_code: purity %}``), as text; it is "" for Alloy and for groups with no such rows (a
+	Float column cannot stay empty: Frappe saves None as 0).
 	"""
-	totals = {}
+	purities = purities or {}
+	totals, pure = {}, {}
 	for row in rows:
 		if not row.get("item_code"):
 			continue
 		key = (cstr(row.get("item_group")), cstr(row.get("stock_uom")))
 		totals[key] = totals.get(key, 0.0) + flt(row.get("qty"))
+		if key[0] not in NO_PURE_WEIGHT_GROUPS and row.item_code in purities:
+			pure[key] = pure.get(key, 0.0) + pure_weight(
+				row.get("qty"), purities[row.item_code]
+			)
 
 	summary, grand_total = [], 0.0
 	for (item_group, uom), qty in sorted(totals.items()):
@@ -134,6 +152,7 @@ def build_item_group_summary(rows):
 				"uom": uom or None,
 				"total_qty": flt(qty, PRECISION),
 				"total_qty_in_gram": in_gram,
+				"pure_weight": format_pure_weight(pure.get((item_group, uom))),
 			}
 		)
 	return summary, flt(grand_total, PRECISION)
@@ -179,14 +198,15 @@ def _summary_key(rows):
 			cstr(row.get("uom")),
 			flt(row.get("total_qty"), PRECISION),
 			flt(row.get("total_qty_in_gram"), PRECISION),
+			cstr(row.get("pure_weight")),
 		)
 		for row in rows
 	]
 
 
 def set_reconciliation_summaries(self, method=None):
-	"""validate: Item Group summary, pure weight (rows + total) and the signed Stock Comparison
-	difference with its positive / negative totals. Each field is set only when it exists, so code
+	"""validate: Item Group summary (with its pure weight), the rows' pure weight and the signed
+	Stock Comparison difference with its positive / negative totals. Each field is set only when it exists, so code
 	deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save."""
 	items = self.get("items") or []
 	comparison = self.get("custom_stock_comparison") or []
@@ -195,20 +215,16 @@ def set_reconciliation_summaries(self, method=None):
 	)
 
 	if _has_field("Stock Reconciliation Item", "custom_pure_weight"):
-		total_pure = 0.0
 		for row in items:
 			row.custom_pure_weight = (
 				pure_weight(row.qty, purities[row.item_code])
 				if row.item_code in purities
 				else 0.0
 			)
-			total_pure += row.custom_pure_weight
-		if self.meta.has_field("custom_total_pure_weight"):
-			self.custom_total_pure_weight = flt(total_pure, PRECISION)
 
 	if self.meta.has_field("custom_item_group_summary"):
 		_fill_item_details(items)
-		summary, grand_total = build_item_group_summary(items)
+		summary, grand_total = build_item_group_summary(items, purities)
 		if _summary_key(self.get("custom_item_group_summary") or []) != _summary_key(
 			summary
 		):
@@ -307,10 +323,32 @@ def blocked_departments(legs, departments):
 	]
 
 
+def pending_transit_lines(legs):
+	"""``(name, item_code, qty, transit_warehouse, source_department, transit_department)`` per
+	Stock Entry, item, transit warehouse and direction, with the legs' ``qty`` summed (a transfer
+	posts one ledger line per batch row), sorted."""
+	totals = {}
+	for leg in legs:
+		key = (
+			leg.name,
+			cstr(leg.get("item_code")),
+			cstr(leg.get("t_warehouse")),
+			cstr(leg.get("source_department")),
+			cstr(leg.get("transit_department")),
+		)
+		totals[key] = totals.get(key, 0.0) + flt(leg.get("qty"))
+	return sorted(
+		(name, item_code, flt(qty, PRECISION), warehouse, source, receiver)
+		for (name, item_code, warehouse, source, receiver), qty in totals.items()
+	)
+
+
 def validate_no_pending_transit(self, method=None):
-	"""before_submit: refuse while a transit transfer into or out of one of this reconciliation's
+	"""validate: refuse while a transit transfer into or out of one of this reconciliation's
 	departments is still waiting for its receipt (e.g. Central RM -> Waxing Transit not yet
-	received blocks both Central and Waxing)."""
+	received blocks both Central and Waxing). On validate so the user is told on Save, and so a
+	submit of more than 100 rows fails before ERPNext queues it (its pre-queue save runs validate)
+	instead of in the background job, which left the document and its children in Draft."""
 	departments = _reconciliation_departments(self)
 	if not departments:
 		return
@@ -319,22 +357,14 @@ def validate_no_pending_transit(self, method=None):
 	if not blocking:
 		return
 
-	lines = sorted(
-		{
-			(
-				leg.name,
-				cstr(leg.get("item_code")),
-				flt(leg.get("qty"), PRECISION),
-				cstr(leg.t_warehouse),
-			)
-			for leg in blocking
-		}
-	)
+	lines = pending_transit_lines(blocking)
 	listed = "".join(
 		"<li>{0}</li>".format(
-			_("{0}: {1} - {2} still in {3}").format(name, item_code, qty, warehouse)
+			_("{0}: {1} - {2} in {3} (sent by {4}, to be received by {5})").format(
+				name, item_code, qty, warehouse, source or "-", receiver or "-"
+			)
 		)
-		for name, item_code, qty, warehouse in lines[:MAX_LISTED_LEGS]
+		for name, item_code, qty, warehouse, source, receiver in lines[:MAX_LISTED_LEGS]
 	)
 	more = (
 		_("<li>... and {0} more</li>").format(len(lines) - MAX_LISTED_LEGS)
@@ -372,32 +402,46 @@ def get_purity_percentages(item_codes):
 	return _metal_items(_as_list(item_codes))
 
 
-def employee_warehouses(warehouse):
-	"""The employee warehouses that belong to department ``warehouse``: enabled, non-group,
-	``employee`` set, the same ``warehouse_type`` and company, and ``custom_parent_department_warehouse``
-	= its department. Only the ones the user can read (``get_list``), since ERPNext's ``get_items``
-	throws on an unreadable warehouse."""
-	if not _has_field("Warehouse", "custom_parent_department_warehouse"):
+@frappe.whitelist()
+def get_employee_parent_warehouses(department, company=None, txt=None):
+	"""Options for "Fetch Items from Employee Warehouse": the department's parent warehouses, i.e.
+	enabled group warehouses whose ``custom_parent_department_warehouse`` is ``department``. Only the
+	ones the user can read (``get_list``)."""
+	if not department or not _has_field(
+		"Warehouse", "custom_parent_department_warehouse"
+	):
 		return []
-	details = frappe.db.get_value(
-		"Warehouse",
-		warehouse,
-		["department", "warehouse_type", "company"],
-		as_dict=True,
-	)
-	if not details or not details.department or not details.warehouse_type:
+	filters = {
+		"disabled": 0,
+		"is_group": 1,
+		"custom_parent_department_warehouse": department,
+	}
+	if company:
+		filters["company"] = company
+	if txt:
+		filters["name"] = ["like", f"%{txt}%"]
+	return [
+		{"value": row.name, "description": row.warehouse_name or ""}
+		for row in frappe.get_list(
+			"Warehouse",
+			filters=filters,
+			fields=["name", "warehouse_name"],
+			order_by="name asc",
+			limit_page_length=100,
+		)
+	]
+
+
+def child_warehouses(parent_warehouses):
+	"""The enabled non-group warehouses directly under ``parent_warehouses`` (their
+	``parent_warehouse``), in name order. Only the ones the user can read, since ERPNext's
+	``get_items`` throws on an unreadable warehouse."""
+	parents = _as_list(parent_warehouses)
+	if not parents:
 		return []
 	return frappe.get_list(
 		"Warehouse",
-		filters={
-			"disabled": 0,
-			"is_group": 0,
-			"employee": ["is", "set"],
-			"warehouse_type": details.warehouse_type,
-			"company": details.company,
-			"custom_parent_department_warehouse": details.department,
-			"name": ["!=", warehouse],
-		},
+		filters={"disabled": 0, "is_group": 0, "parent_warehouse": ["in", parents]},
 		pluck="name",
 		order_by="name asc",
 	)
@@ -429,20 +473,19 @@ def _employee_warehouse_bins(warehouses, ignore_empty_stock):
 	return [(row[0], row[1]) for row in query.run()]
 
 
-def _fetch_warehouses(warehouse, main_slip):
-	"""``warehouse`` and, when the form's Main Slip box is ticked, its employee warehouses."""
-	if not cint(main_slip):
-		return [warehouse]
-	return [warehouse, *employee_warehouses(warehouse)]
-
-
 @frappe.whitelist()
-def get_warehouse_items(warehouse, txt=None, main_slip=0):
-	"""Options for the Get Items multi-select: items with a Bin in ``warehouse`` (and, with Main
-	Slip ticked, in its employee warehouses)."""
-	frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
+def get_warehouse_items(warehouse=None, txt=None, parent_warehouses=None):
+	"""Options for the Get Items multi-select: items with a Bin in ``warehouse`` or, for the
+	employee fetch, in the child warehouses of ``parent_warehouses``."""
 	frappe.has_permission("Item", "read", throw=True)
-	filters = {"warehouse": ["in", _fetch_warehouses(warehouse, main_slip)]}
+	if parent_warehouses is not None:
+		warehouses = child_warehouses(parent_warehouses)
+	else:
+		frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
+		warehouses = [warehouse]
+	if not warehouses:
+		return []
+	filters = {"warehouse": ["in", warehouses]}
 	if txt:
 		filters["item_code"] = ["like", f"%{txt}%"]
 	item_codes = frappe.get_all(
@@ -463,6 +506,13 @@ def get_warehouse_items(warehouse, txt=None, main_slip=0):
 	]
 
 
+def _selected_item_codes(item_codes):
+	codes = list(dict.fromkeys(_as_list(item_codes)))
+	if not codes:
+		frappe.throw(_("Select at least one item, or tick Select All Items."))
+	return codes
+
+
 @frappe.whitelist()
 def get_items_for_reconciliation(
 	warehouse,
@@ -472,64 +522,120 @@ def get_items_for_reconciliation(
 	item_codes=None,
 	select_all=0,
 	ignore_empty_stock=1,
-	main_slip=0,
 ):
 	"""ERPNext's ``get_items`` for several items at once: every item of ``warehouse`` when
-	``select_all``, else each of ``item_codes``. With Main Slip ticked the same is done for each of
-	its employee warehouses; every row keeps its own warehouse. Permission checks stay ERPNext's."""
+	``select_all``, else each of ``item_codes``. Permission checks stay ERPNext's."""
+	args = {
+		"warehouse": warehouse,
+		"posting_date": posting_date,
+		"posting_time": posting_time,
+		"company": company,
+		"ignore_empty_stock": cint(ignore_empty_stock),
+	}
+	if cint(select_all):
+		return erpnext_get_items(**args)
+
+	rows = []
+	for item_code in _selected_item_codes(item_codes):
+		rows.extend(erpnext_get_items(item_code=item_code, **args))
+	return rows
+
+
+@frappe.whitelist()
+def get_items_from_employee_warehouses(
+	parent_warehouses,
+	posting_date,
+	posting_time,
+	company,
+	item_codes=None,
+	select_all=0,
+	ignore_empty_stock=1,
+):
+	"""ERPNext's ``get_items`` over every child warehouse of the chosen parent (group) warehouses;
+	each row keeps its own child warehouse.
+
+	Always item-wise, for the items each child warehouse holds (has a Bin for): a whole-warehouse
+	``get_items`` runs the full Batch-Wise Balance History report (~200 s on a big ledger, whatever
+	the warehouse holds) once per warehouse, while an item-wise call is well under a second. For
+	selected items, a child that holds none of them adds no row even with Ignore Empty Stock
+	unticked."""
+	if not _as_list(parent_warehouses):
+		frappe.throw(_("Select at least one Parent Warehouse."))
+	warehouses = child_warehouses(parent_warehouses)
+	if not warehouses:
+		frappe.throw(
+			_("No employee warehouses are linked to the selected Parent Warehouse(s).")
+		)
+
 	args = {
 		"posting_date": posting_date,
 		"posting_time": posting_time,
 		"company": company,
 		"ignore_empty_stock": cint(ignore_empty_stock),
 	}
-	extra_warehouses = _fetch_warehouses(warehouse, main_slip)[1:]
-
 	if cint(select_all):
-		rows = list(erpnext_get_items(warehouse=warehouse, **args))
-		# Not one whole-warehouse get_items per employee warehouse: each runs the full Batch-Wise
-		# Balance History report (~200 s on a big ledger, whatever the warehouse holds). Item-wise
-		# calls for the items it holds are each well under a second.
-		for item_code, employee_warehouse in _employee_warehouse_bins(
-			extra_warehouses, args["ignore_empty_stock"]
-		):
-			rows.extend(
-				erpnext_get_items(
-					warehouse=employee_warehouse, item_code=item_code, **args
-				)
-			)
-		return rows
-
-	codes = list(dict.fromkeys(_as_list(item_codes)))
-	if not codes:
-		frappe.throw(_("Select at least one item, or tick Select All Items."))
-
-	# An employee warehouse only gets rows for the selected items it holds (has a Bin for), so
-	# unticking Ignore Empty Stock doesn't add a zero row per item per employee warehouse.
-	held = set()
-	if extra_warehouses:
+		pairs = _employee_warehouse_bins(warehouses, args["ignore_empty_stock"])
+	else:
+		codes = _selected_item_codes(item_codes)
 		held = {
 			(b.item_code, b.warehouse)
 			for b in frappe.get_all(
 				"Bin",
-				filters={
-					"item_code": ["in", codes],
-					"warehouse": ["in", extra_warehouses],
-				},
+				filters={"item_code": ["in", codes], "warehouse": ["in", warehouses]},
 				fields=["item_code", "warehouse"],
 			)
 		}
+		pairs = [
+			(code, wh) for wh in warehouses for code in codes if (code, wh) in held
+		]
+
 	rows = []
-	for item_code in codes:
-		rows.extend(erpnext_get_items(warehouse=warehouse, item_code=item_code, **args))
-		for employee_warehouse in extra_warehouses:
-			if (item_code, employee_warehouse) in held:
-				rows.extend(
-					erpnext_get_items(
-						warehouse=employee_warehouse, item_code=item_code, **args
-					)
-				)
+	for item_code, employee_warehouse in pairs:
+		rows.extend(
+			erpnext_get_items(warehouse=employee_warehouse, item_code=item_code, **args)
+		)
 	return rows
+
+
+# ------------------------------------------------------------------------------------------------
+# Department, child reconciliations
+# ------------------------------------------------------------------------------------------------
+
+
+def set_department_from_employee(self, method=None):
+	"""validate: fill an empty ``custom_department`` from the current user's Employee. The form
+	sets it on a new document; this covers documents made by import or the API."""
+	if not self.meta.has_field("custom_department") or self.get("custom_department"):
+		return
+	department = frappe.db.get_value(
+		"Employee",
+		{"user_id": frappe.session.user, "status": "Active"},
+		"department",
+	)
+	if department:
+		self.custom_department = department
+
+
+def submit_child_reconciliations(self, method=None):
+	"""on_submit: submit every draft Child Stock Reconcilation of this Stock Reconciliation. A
+	child that fails stops the submit (same transaction), so nothing is left half-submitted."""
+	for name in frappe.get_all(
+		"Child Stock Reconcilation",
+		filters={"stock_reconcillation": self.name, "docstatus": 0},
+		pluck="name",
+		order_by="name asc",
+	):
+		child = frappe.get_doc("Child Stock Reconcilation", name)
+		child.flags.ignore_permissions = True
+		try:
+			child.submit()
+		except frappe.ValidationError as e:
+			frappe.throw(
+				_("Child Stock Reconcilation {0} could not be submitted: {1}").format(
+					frappe.bold(name), cstr(e)
+				),
+				title=_("Child Stock Reconcilation Not Submitted"),
+			)
 
 
 class CustomStockReconciliation(StockReconciliation):
@@ -549,6 +655,11 @@ class CustomStockReconciliation(StockReconciliation):
 		return False
 
 	def validate(self):
+		# Item Code is not reqd on Stock Reconciliation Item (patch
+		# stock_reconciliation_item_code_optional_for_work_orders) so a work-order row can be
+		# saved without one; every other row still needs it.
+		self.validate_item_code_or_work_order()
+
 		# If condition is not met, run standard ERPNext validate
 		if not self.has_custom_mwo():
 			return super().validate()
@@ -559,6 +670,16 @@ class CustomStockReconciliation(StockReconciliation):
 
 		# If not draft, run standard validations
 		return super().validate()
+
+	def validate_item_code_or_work_order(self):
+		for row in self.get("items") or []:
+			if not row.get("item_code") and not row.get(
+				"custom_manufacturing_work_order"
+			):
+				frappe.throw(
+					_("Row #{0}: Item Code is required.").format(row.idx),
+					title=_("Missing Item Code"),
+				)
 
 	def on_submit(self):
 		# If condition is not met, run standard ERPNext submit
