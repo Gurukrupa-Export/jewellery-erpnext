@@ -1833,14 +1833,16 @@ def _submit_consuming_stock_entry(se):
 		if not item.get("s_warehouse") or not item.get("batch_no"):
 			continue
 		key = (item.item_code, item.batch_no, item.s_warehouse)
-		needed[key] = flt(needed.get(key, 0)) + flt(item.qty, 3)
+		# Rounded as it adds up: 0.1 + 0.2 is 0.30000000000000004, which a balance of 0.3
+		# would fail ("need 0.300, have 0.300").
+		needed[key] = flt(flt(needed.get(key, 0)) + flt(item.qty, 3), 3)
 	for (item_code, batch_no, warehouse), qty in needed.items():
 		available = _consumable_batch_qty(batch_no, item_code, warehouse)
 		if available < qty:
 			frappe.throw(
 				_(
 					"Not enough stock of batch {0} ({1}) in {2}: need {3}, have {4}."
-				).format(batch_no, item_code, warehouse, qty, available)
+				).format(batch_no, item_code, warehouse, fmt3(qty), fmt3(available))
 			)
 	se.submit()
 
