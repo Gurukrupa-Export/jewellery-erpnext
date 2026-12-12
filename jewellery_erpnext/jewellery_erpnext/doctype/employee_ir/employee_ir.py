@@ -265,6 +265,8 @@ class EmployeeIR(Document):
 		validate_qc(self)
 		if self.type == "Issue":
 			self.validate_qc("Warn")
+			if self.operation=='CAD Updation':
+				self.create_timesheet()
 			self.on_submit_issue_new()
 			if self.subcontracting == "Yes":
 				self.create_subcontracting_order()
@@ -468,6 +470,32 @@ class EmployeeIR(Document):
 			self.on_submit_receive(cancel=True)
 			reset_without_so_costing_on_receive_cancel(self)
 			restamp_without_so_batches_on_receive_cancel(self)
+	def create_timesheet(self):
+		current_time = now_datetime()
+			
+
+		try:
+			for r in self.employee_ir_operations:
+				timesheet = frappe.new_doc("Timesheet")
+				timesheet.employee = self.employee
+				timesheet.custom_manufacturing_work_order = r.manufacturing_work_order 
+				timesheet.start_date = current_time.date()
+				timesheet.append("time_logs", {
+					"activity_type": "CAD Designing",
+					"from_time": current_time,
+					"hours": 0,
+					"custom_employee_ir": self.name,
+					"custom_manufacturing_operation": r.manufacturing_operation,
+				})
+			
+				timesheet.save(ignore_permissions=True)
+				frappe.db.commit()
+				frappe.msgprint(f" Timesheet created for {self.employee}")
+
+		except Exception as e:
+			frappe.log_error(f"Error creating timesheet for {self.employee}: {e}")
+			frappe.msgprint(f" Could not create timesheet for {self.employee}")
+
 
 	def on_submit_issue_new(self, cancel=False):
 		# if self.mop_data:
