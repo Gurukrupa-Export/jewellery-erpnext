@@ -915,6 +915,14 @@ def get_manufacturing_operations(source_name, target_doc=None):
 
 @frappe.whitelist()
 def department_receive_query(doctype, txt, searchfield, start, page_len, filters):
+	from jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility import (
+		is_viewer_only,
+	)
+
+	# Picker for a new Receive. A Department Voucher Viewer cannot create one, and the raw
+	# query below would list every department's open Issues, so return nothing.
+	if is_viewer_only("Department IR"):
+		return []
 	DIR = frappe.qb.DocType("Department IR")
 	DP = frappe.qb.DocType("Department IR")
 	query = (
