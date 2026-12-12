@@ -176,3 +176,4 @@ jewellery_erpnext.patches.lock_material_request_items_only #2026-12-01 MR: lock 
 jewellery_erpnext.patches.move_warehouse_msl_tracking_below_transit #2026-12-02 Warehouse: MSL Tracking section no longer hides Default In-Transit Warehouse
 jewellery_erpnext.patches.add_refinery_work_order_fields #2026-11-24 Manufacturer Refinery Department for the PMO Refinery Work Order
 jewellery_erpnext.patches.ensure_read_path_indexes
+jewellery_erpnext.patches.add_department_voucher_viewer_role #2026-12-12 read-only role narrowed to the viewer's department on Department IR, Employee IR and Stock Entry
