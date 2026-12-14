@@ -70,8 +70,10 @@ class TestPlanOrphans(unittest.TestCase):
 	def test_both_minted_operations_are_orphans(self):
 		self.assertEqual(self._plan(), ["MOP-2612-REL7KZ", "MOP-2612-2C5ILH"])
 
-	def test_no_minted_operation_means_nothing_to_delete(self):
-		self.assertEqual(self._plan(next_ops={}), [])
+	def test_refuses_when_a_minted_operation_is_not_found(self):
+		# F2 of the review: a silent skip would leave the orphan and pass the final check.
+		with self.assertRaisesRegex(fix.Refused, "no next operation minted by"):
+			self._plan(next_ops={})
 
 	def test_refuses_an_operation_work_went_on_from(self):
 		# EMP-IR-Labh-2026-75366: the duplicate's next operation was used and Finished.
@@ -152,7 +154,7 @@ class TestPerItemCheck(unittest.TestCase):
 
 	M, SW = "M-G-22KT-91.75-Y", "F-G-22KT-91.75-Y-SW-PSS-7.00 MM"
 
-	def _check(self, in_serial, in_bom, serial_gross=4.04):
+	def _check(self, in_serial, in_bom, serial_gross=4.04, new_diamonds=None):
 		piece = frappe._dict(
 			pmo="PMO-KGJPL-EA00925-005-0192",
 			fg_mop="MOP-2612-5HV9W1",
@@ -200,6 +202,14 @@ class TestPerItemCheck(unittest.TestCase):
 		)
 		plan = frappe._dict(pieces=[piece], orphans=[])
 		real_get_value = frappe.db.get_value
+		diamonds = {"D-NT-RO-6B-+4.5-5": 0.169, "D-NT-RO-6B-+6.5-7": 0.34}
+
+		def bom_rows(bom, items):
+			if items is not None:
+				return in_bom
+			if bom == piece.old_bom:
+				return {**diamonds, self.M: 2.343, self.SW: 0.941}
+			return {**(new_diamonds or diamonds), **in_bom}
 
 		def get_value(doctype, *args, **kwargs):
 			# Only the BOM read is faked: flt(x, precision) reads System Settings through
@@ -214,7 +224,7 @@ class TestPerItemCheck(unittest.TestCase):
 				patch.object(frappe.db, "get_value", side_effect=get_value),
 				patch.object(frappe.db, "exists", return_value=False),
 				patch(f"{_FIX}._in_serial_by_item", return_value=in_serial),
-				patch(f"{_FIX}._bom_qty_by_item", return_value=in_bom),
+				patch(f"{_FIX}._bom_qty_by_item", side_effect=bom_rows),
 				patch("builtins.print"),
 			):
 				stack.enter_context(p)
@@ -234,6 +244,11 @@ class TestPerItemCheck(unittest.TestCase):
 		# KLHGX62F6244: the serial form kept 3.99 after its BOM was repointed.
 		both = {self.M: 2.38, self.SW: 0.954}
 		self.assertFalse(self._check(both, both, serial_gross=3.9898))
+
+	def test_diamond_row_changed_fails(self):
+		both = {self.M: 2.38, self.SW: 0.954}
+		changed = {"D-NT-RO-6B-+4.5-5": 0.17, "D-NT-RO-6B-+6.5-7": 0.34}
+		self.assertFalse(self._check(both, both, new_diamonds=changed))
 
 	def test_new_bom_short_fails(self):
 		self.assertFalse(
@@ -268,6 +283,15 @@ class TestConsoleEntry(unittest.TestCase):
 	def test_string_zero_applies(self):
 		self._run(duplicate=DUP, original="EMP-IR-Labh-2026-81756", dry_run="0")
 		self.assertIs(self.called["dry_run"], False)
+
+	def test_execute_refuses_without_a_pair(self):
+		# No default pair any more: the old defaults named the 17 Nov case (F1).
+		with ExitStack() as stack:
+			stack.enter_context(patch.object(frappe.db, "rollback"))
+			stack.enter_context(patch("builtins.print"))
+			plan = stack.enter_context(patch(f"{_FIX}._plan"))
+			self.assertFalse(fix.execute())
+		plan.assert_not_called()
 
 	def test_both_receives_are_required(self):
 		with self.assertRaises(frappe.ValidationError):
