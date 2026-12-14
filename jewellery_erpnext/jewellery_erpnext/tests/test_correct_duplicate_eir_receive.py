@@ -152,7 +152,7 @@ class TestPerItemCheck(unittest.TestCase):
 
 	M, SW = "M-G-22KT-91.75-Y", "F-G-22KT-91.75-Y-SW-PSS-7.00 MM"
 
-	def _check(self, in_serial, in_bom):
+	def _check(self, in_serial, in_bom, serial_gross=4.04):
 		piece = frappe._dict(
 			pmo="PMO-KGJPL-EA00925-005-0192",
 			fg_mop="MOP-2612-5HV9W1",
@@ -172,10 +172,13 @@ class TestPerItemCheck(unittest.TestCase):
 			warehouse="Tagging FG - KGJPL",
 			custom_stamping_no="2F10541",
 			custom_bom_no="BOM-NEW",
+			custom_gross_wt=serial_gross,
 		)
 		before = {
 			piece.pmo: frappe._dict(
-				serial=frappe._dict(serial, custom_bom_no=piece.old_bom),
+				serial=frappe._dict(
+					serial, custom_bom_no=piece.old_bom, custom_gross_wt=3.9898
+				),
 				serial_value=1.0,
 				wip={},
 				loss={},
@@ -226,6 +229,11 @@ class TestPerItemCheck(unittest.TestCase):
 		self.assertFalse(
 			self._check({self.M: 2.38, self.SW: 0.941}, {self.M: 2.38, self.SW: 0.954})
 		)
+
+	def test_serial_gross_left_stale_fails(self):
+		# KLHGX62F6244: the serial form kept 3.99 after its BOM was repointed.
+		both = {self.M: 2.38, self.SW: 0.954}
+		self.assertFalse(self._check(both, both, serial_gross=3.9898))
 
 	def test_new_bom_short_fails(self):
 		self.assertFalse(
