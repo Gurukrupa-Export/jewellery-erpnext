@@ -172,10 +172,19 @@ class TestPerItemCheck(unittest.TestCase):
 			metal_weight=2.38, gross_weight=4.04, tag_no="KLHGX62F6244", is_active=1
 		)
 		plan = frappe._dict(pieces=[piece], orphans=[])
+		real_get_value = frappe.db.get_value
+
+		def get_value(doctype, *args, **kwargs):
+			# Only the BOM read is faked: flt(x, precision) reads System Settings through
+			# get_value and turns any error into 0.
+			if doctype == "BOM":
+				return bom
+			return real_get_value(doctype, *args, **kwargs)
+
 		with ExitStack() as stack:
 			for p in (
 				patch(f"{_MOP_LOG}.get_current_mop_balance_rows", return_value=balance),
-				patch.object(frappe.db, "get_value", return_value=bom),
+				patch.object(frappe.db, "get_value", side_effect=get_value),
 				patch.object(frappe.db, "exists", return_value=False),
 				patch(f"{_FIX}._in_serial_by_item", return_value=in_serial),
 				patch(f"{_FIX}._bom_qty_by_item", return_value=in_bom),
@@ -198,3 +207,41 @@ class TestPerItemCheck(unittest.TestCase):
 		self.assertFalse(
 			self._check({self.M: 2.38, self.SW: 0.954}, {self.M: 2.343, self.SW: 0.954})
 		)
+
+
+class TestConsoleEntry(unittest.TestCase):
+	"""``run`` is how a System Manager starts the script from System Console on Frappe Cloud."""
+
+	def _run(self, **kw):
+		def fake_execute(**kwargs):
+			print("Duplicate X: plan")
+			self.called = kwargs
+			return True
+
+		with ExitStack() as stack:
+			only = stack.enter_context(patch.object(frappe, "only_for"))
+			stack.enter_context(patch(f"{_FIX}.execute", side_effect=fake_execute))
+			result = fix.run(**kw)
+		only.assert_called_once_with("System Manager")
+		return result
+
+	def test_dry_run_by_default_and_returns_the_report(self):
+		result = self._run(duplicate=DUP, original="EMP-IR-Labh-2026-81756")
+		self.assertEqual(
+			self.called,
+			{"duplicate": DUP, "original": "EMP-IR-Labh-2026-81756", "dry_run": True},
+		)
+		self.assertEqual(result, "Duplicate X: plan\nRESULT: OK")
+
+	def test_string_zero_applies(self):
+		self._run(duplicate=DUP, original="EMP-IR-Labh-2026-81756", dry_run="0")
+		self.assertIs(self.called["dry_run"], False)
+
+	def test_both_receives_are_required(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._run(duplicate=DUP, original="")
+
+	def test_refused_for_other_roles(self):
+		with patch.object(frappe, "only_for", side_effect=frappe.PermissionError):
+			with self.assertRaises(frappe.PermissionError):
+				fix.run(duplicate=DUP, original="EMP-IR-Labh-2026-81756")
