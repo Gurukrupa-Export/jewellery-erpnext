@@ -1595,7 +1595,7 @@ def create_operation_for_next_op(docname, employee_ir=None, gross_wt=0):
 		new_mop_doc.flags.ignore_links = True
 		new_mop_doc.insert()
 		new_mop_doc.db_set("manufacturing_plan", None)
-	elif new_mop_doc.department == "Computer Aided Manufacturing - GEPL":
+	elif new_mop_doc.department in ["Computer Aided Manufacturing - GEPL","Computer Aided Designing - GEPL"]:
 		# Manufacturing Plan link may not exist on this site; skip link validation for CAM.
 		new_mop_doc.flags.ignore_links = True
 		new_mop_doc.insert()
