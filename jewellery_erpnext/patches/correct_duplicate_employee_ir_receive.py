@@ -42,11 +42,23 @@ Apply:
         --kwargs "{'dry_run': False}"
 
 Another pair: ``--kwargs "{'duplicate': '<EIR>', 'original': '<EIR>', 'dry_run': False}"``.
+
+Without bench access (Frappe Cloud), run it from System Console as a System Manager. It
+returns everything the script prints; leave the console's Commit box off (the script commits
+itself only when ``dry_run=0`` and every check passed):
+
+    print(frappe.call(
+        "jewellery_erpnext.patches.correct_duplicate_employee_ir_receive.run",
+        duplicate="<EIR>", original="<EIR>", dry_run=1,
+    ))
 """
+
+import contextlib
+import io
 
 import frappe
 from erpnext.stock.doctype.batch.batch import get_batch_qty
-from frappe.utils import flt
+from frappe.utils import cint, flt
 
 DEFAULT_DUPLICATE = "EMP-IR-Labh-2026-62146"
 DEFAULT_ORIGINAL = "EMP-IR-Labh-2026-62150"
@@ -55,6 +67,24 @@ TOLERANCE = 0.001
 
 class Refused(Exception):
 	pass
+
+
+@frappe.whitelist(methods=["POST"])
+def run(duplicate, original, dry_run=1):
+	"""System Console entry point: the same correction, returning its printed report.
+
+	No defaults for the pair, so a console call always names the Receives it corrects. A dry
+	run unless ``dry_run`` is explicitly 0.
+	"""
+	frappe.only_for("System Manager")
+	if not duplicate or not original:
+		frappe.throw("Give both the duplicate and the original Employee IR.")
+	out = io.StringIO()
+	with contextlib.redirect_stdout(out):
+		ok = execute(
+			duplicate=duplicate, original=original, dry_run=bool(cint(dry_run))
+		)
+	return f"{out.getvalue()}RESULT: {'OK' if ok else 'NOT APPLIED'}"
 
 
 def execute(duplicate=DEFAULT_DUPLICATE, original=DEFAULT_ORIGINAL, dry_run=True):
