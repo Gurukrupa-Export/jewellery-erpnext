@@ -13,7 +13,10 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reservation_entry.s
 	CustomStockReservationEntry,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry import (
+	SRE_PROVENANCE_FIELDS,
+	copy_sre_provenance,
 	onsubmit,
+	set_sre_provenance,
 	stock_reservation_entry_for_mwo,
 )
 
@@ -1482,3 +1485,174 @@ class TestWorkOrderReservationIsARowOfItsSalesOrder(IntegrationTestCase):
 				) as erpnext_check:
 					self.assertIs(sre.is_row_of_voucher(), verdict)
 				erpnext_check.assert_called_once_with()
+
+
+# ── Provenance: the link back to the Stock Entry Detail ────────────────────────
+#
+# ``voucher_*`` on a manufacturing reservation points at the SALES ORDER — that is what
+# ERPNext reserves against — so it is no route back to the Stock Entry row that moved the
+# material. That row is the only carrier of ``pcs`` and ``custom_sub_setting_type``, both
+# of which Serial Number Creator needs and neither of which a reservation, a Batch or a
+# Serial and Batch Entry holds.
+#
+# The link is only worth anything if EVERY path that cancels and rebuilds a reservation
+# carries it forward: the app relocates reservations from PC/Tagging, from the EOD sync and
+# from a partial Material Receive. A reservation that loses it falls back to a bounded
+# (operation, item, batch) guess.
+
+
+class TestSREProvenance(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def test_stamps_the_source_stock_entry_row(self):
+		sre = _bare_sre()
+		set_sre_provenance(sre, "MAT-STE-7", "SED-42")
+
+		self.assertEqual(sre.from_voucher_type, "Stock Entry")
+		self.assertEqual(sre.from_voucher_no, "MAT-STE-7")
+		self.assertEqual(sre.from_voucher_detail_no, "SED-42")
+
+	def test_no_source_row_leaves_the_link_unset(self):
+		# The EOD heal paths rebuild from live batch stock and have nothing to point at.
+		# Inventing a link there would be worse than the bounded fallback.
+		for entry, detail in ((None, None), ("MAT-STE-7", None), (None, "SED-42")):
+			sre = _bare_sre()
+			set_sre_provenance(sre, entry, detail)
+			self.assertFalse(hasattr(sre, "from_voucher_type"))
+
+	def test_relocation_carries_the_link_from_a_document(self):
+		# Partial Material Receive hands a cancelled SRE document.
+		original = _bare_sre(
+			from_voucher_type="Stock Entry",
+			from_voucher_no="MAT-STE-7",
+			from_voucher_detail_no="SED-42",
+		)
+		replacement = _bare_sre()
+
+		copy_sre_provenance(original, replacement)
+
+		self.assertEqual(replacement.from_voucher_type, "Stock Entry")
+		self.assertEqual(replacement.from_voucher_no, "MAT-STE-7")
+		self.assertEqual(replacement.from_voucher_detail_no, "SED-42")
+
+	def test_relocation_carries_the_link_from_a_dict(self):
+		# PC/Tagging and the EOD snapshot paths hand a plain dict.
+		original = {
+			"from_voucher_type": "Stock Entry",
+			"from_voucher_no": "MAT-STE-7",
+			"from_voucher_detail_no": "SED-42",
+		}
+		replacement = _bare_sre()
+
+		copy_sre_provenance(original, replacement)
+
+		self.assertEqual(replacement.from_voucher_detail_no, "SED-42")
+
+	def test_relocating_an_unlinked_reservation_sets_nothing(self):
+		# Every reservation created before the link existed. It must stay blank so the
+		# reader knows to fall back, rather than inheriting a None it might trust.
+		replacement = _bare_sre()
+
+		copy_sre_provenance({}, replacement)
+
+		for field in SRE_PROVENANCE_FIELDS:
+			self.assertFalse(hasattr(replacement, field))
+
+	def test_a_partially_linked_source_carries_only_what_it_has(self):
+		replacement = _bare_sre()
+
+		copy_sre_provenance({"from_voucher_type": "Stock Entry"}, replacement)
+
+		self.assertEqual(replacement.from_voucher_type, "Stock Entry")
+		self.assertFalse(hasattr(replacement, "from_voucher_detail_no"))
+
+	def test_every_recreate_path_uses_the_shared_helper(self):
+		# The three relocation builders live in three modules; the link is only reliable
+		# because they all route through one definition. If a fourth path is added, or one
+		# of these stops calling it, this fails.
+		import inspect
+
+		from jewellery_erpnext.jewellery_erpnext.doctype.department_ir.doc_events import (
+			pc_tagging_stock_sync,
+		)
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
+			manufacturing_operation,
+		)
+		from jewellery_erpnext.jewellery_erpnext.doctype.mop_settings import (
+			mop_eod_sync,
+		)
+
+		for fn, helper in (
+			(manufacturing_operation._build_replacement_sre, "copy_sre_provenance"),
+			(pc_tagging_stock_sync._build_sre_from_context, "copy_sre_provenance"),
+			(mop_eod_sync._build_and_submit_mwo_sre, "set_sre_provenance"),
+		):
+			self.assertIn(
+				helper,
+				inspect.getsource(fn),
+				"%s must route its provenance through %s" % (fn.__name__, helper),
+			)
+
+
+class TestWorkOrderReservationIsNotCappedBySalesOrderLine(IntegrationTestCase):
+	"""ERPNext 16.63 caps a Sales Order reservation made from a Stock Entry at the line's pending
+	stock_qty. A work-order reservation holds grams of raw material against a line of 1 piece, so
+	that cap refused every transfer over 1 g ("Cannot reserve more than Allowed Qty 1.0")."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _sre(self, **fields):
+		base = {
+			"voucher_type": "Sales Order",
+			"voucher_no": "SO-1",
+			"voucher_detail_no": "SOI-1",
+			"item_code": "M-G-22KT-91.6-Y",
+			"manufacturing_work_order": "MWO-1",
+			"from_voucher_type": "Stock Entry",
+		}
+		base.update(fields)
+		return _bare_sre(**base)
+
+	def test_a_work_order_reservation_is_not_capped_by_its_line(self):
+		sre = self._sre()
+		with (
+			patch(f"{_SRE_MODULE}.frappe.db") as db,
+			patch.object(
+				StockReservationEntry,
+				"get_sales_order_row_pending_qty",
+				create=True,
+				return_value=1.0,
+			) as erpnext_cap,
+		):
+			pending = sre.get_sales_order_row_pending_qty()
+		self.assertEqual(pending, float("inf"))
+		# 1.3 g -- the quantity CI's reservation was refused for -- now passes the line cap.
+		self.assertEqual(min(1.3, pending), 1.3)
+		erpnext_cap.assert_not_called()
+		self.assertFalse(db.mock_calls)
+
+	def test_a_plain_sales_order_reservation_keeps_erpnexts_cap(self):
+		sre = self._sre(manufacturing_work_order=None)
+		with patch.object(
+			StockReservationEntry,
+			"get_sales_order_row_pending_qty",
+			create=True,
+			return_value=1.0,
+		) as erpnext_cap:
+			self.assertEqual(sre.get_sales_order_row_pending_qty(), 1.0)
+		erpnext_cap.assert_called_once_with()
+
+	def test_a_work_order_reservation_on_another_voucher_keeps_erpnexts_cap(self):
+		sre = self._sre(voucher_type="Work Order")
+		with patch.object(
+			StockReservationEntry,
+			"get_sales_order_row_pending_qty",
+			create=True,
+			return_value=1.0,
+		) as erpnext_cap:
+			self.assertEqual(sre.get_sales_order_row_pending_qty(), 1.0)
+		erpnext_cap.assert_called_once_with()
