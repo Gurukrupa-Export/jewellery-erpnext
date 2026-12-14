@@ -103,7 +103,7 @@ class TestDeleteOrphans(unittest.TestCase):
 	)
 
 	def _delete(self, logs):
-		plan = frappe._dict(orphans=["MOP-2612-REL7KZ"])
+		plan = frappe._dict(orphans=["MOP-2612-REL7KZ"], loss_ses=["MAT-STE-109319"])
 		with ExitStack() as stack:
 			stack.enter_context(
 				patch.object(frappe.db, "get_value", return_value="MOP-2612-WUX3KG")
@@ -118,11 +118,15 @@ class TestDeleteOrphans(unittest.TestCase):
 	def test_deletes_after_clearing_cancelled_department_rows(self):
 		set_value, clear, delete = self._delete([])
 		set_value.assert_not_called()
-		clear.assert_called_once_with(
+		clear.assert_any_call(
 			"Department IR Operation",
 			{"docstatus": 2, "manufacturing_operation": "MOP-2612-REL7KZ"},
 			"manufacturing_operation",
 			None,
+		)
+		self.assertIn(
+			("Stock Entry", "manufacturing_operation"),
+			{(c.args[0], c.args[2]) for c in clear.call_args_list},
 		)
 		delete.assert_called_once_with(
 			"Manufacturing Operation", "MOP-2612-REL7KZ", ignore_permissions=1
@@ -265,3 +269,26 @@ class TestConsoleEntry(unittest.TestCase):
 		with patch.object(frappe, "only_for", side_effect=frappe.PermissionError):
 			with self.assertRaises(frappe.PermissionError):
 				fix.run(duplicate=DUP, original="EMP-IR-Labh-2026-81756")
+
+
+class TestClearCancelledLossLinks(unittest.TestCase):
+	"""MAT-STE-109319's header names the orphan MOP-2612-2C5ILH; only that cancelled entry is cleared."""
+
+	def test_clears_only_the_duplicate_cancelled_entries(self):
+		calls = []
+		fix._clear_cancelled_loss_links(
+			["MAT-STE-109319"],
+			"MOP-2612-2C5ILH",
+			lambda dt, filters, field, value: calls.append((dt, filters, field, value)),
+		)
+		self.assertTrue(calls)
+		for dt, filters, field, value in calls:
+			self.assertIn(dt, ("Stock Entry", "Stock Entry Detail"))
+			self.assertEqual(filters["docstatus"], 2)
+			self.assertEqual(filters[field], "MOP-2612-2C5ILH")
+			key = "name" if dt == "Stock Entry" else "parent"
+			self.assertEqual(filters[key], ["in", ["MAT-STE-109319"]])
+			self.assertIsNone(value)
+		self.assertIn(
+			("Stock Entry", "manufacturing_operation"), {(c[0], c[2]) for c in calls}
+		)
