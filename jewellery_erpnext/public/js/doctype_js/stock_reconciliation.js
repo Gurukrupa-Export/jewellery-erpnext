@@ -103,7 +103,8 @@ async function sr_recalculate(frm) {
 			const key = JSON.stringify([row.item_group || "", row.stock_uom || ""]);
 			totals[key] = (totals[key] || 0) + flt(row.qty);
 			if (!SR_NO_PURE_WEIGHT_GROUPS.includes(row.item_group) && purity[row.item_code]) {
-				pure[key] = (pure[key] || 0) + sr_pure_weight(row.qty, purity[row.item_code]);
+				// Unrounded, rounded once per group below (as on the server).
+				pure[key] = (pure[key] || 0) + (flt(row.qty) * flt(purity[row.item_code])) / 100;
 			}
 		});
 		frm.clear_table("custom_item_group_summary");
