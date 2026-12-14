@@ -15,13 +15,17 @@ quantity and value is read from the documents or computed by ERPNext and the app
   2. Mark the duplicate's MOP Log rows cancelled and recompute those operations, as the
      Employee IR cancel does. The Employee IR itself is NOT cancelled: its cancel would
      rewind the work orders onto operations the original Receive already moved past.
+     Then delete the "Not Started" next operations the duplicate minted, as its cancel
+     would, only when nothing points at them any more.
   3. Re-seed each Tagging operation's opening rows with the work order's own query.
-  4. Add the metal to each finished serial with one Repack entry (serial out, metal out,
-     same serial in). ERPNext values the serial at its old value plus the metal's value.
+  4. Add the metal (and any finding the duplicate charged) to each finished serial with one
+     Repack entry (serial out, metal out, same serial in). ERPNext values the serial at its
+     old value plus the metal's value.
   5. Rebuild each FG BOM with the Serial Number Creator's own builder, repoint the
      Tracking BOM, and deactivate the short BOM.
-  6. Check that the operation balance, the new BOM and the metal now in the serial agree,
-     that the karigar's loss batches are empty and that WIP is back where it started.
+  6. Check, item by item, that the operation balance, the new BOM and what is now in the
+     serial agree, that the duplicate's loss batches are empty and that WIP is back where
+     it started.
 
 The serial and its stamping number are kept. Anything that fails a check rolls back.
 Run outside the EOD sync window (Stock Entry refuses to cancel while it runs).
@@ -241,13 +245,54 @@ def _plan(duplicate, original):
 		duplicate=dup.name,
 		loss_ses=loss_ses,
 		log_rows=log_rows,
+		orphans=_plan_orphans(dup),
 		pieces=sorted(pieces.values(), key=lambda p: p.pmo),
 	)
 
 
+def _plan_orphans(dup):
+	"""The next operations the duplicate minted, which nothing ever moved to.
+
+	The duplicate's submit ran ``create_operation_for_next_op`` for every row, stamping
+	``employee_ir`` with its own name. The original Receive had already moved each work
+	order on, so these operations were never issued: they sit "Not Started" in the
+	department and would show in its Issue picker. Removed the way the Employee IR cancel
+	removes its next operation, but only when nothing points at them.
+	"""
+	orphans = []
+	for row in dup.employee_ir_operations:
+		op = frappe.db.get_value(
+			"Manufacturing Operation",
+			{"employee_ir": dup.name, "previous_mop": row.manufacturing_operation},
+			["name", "status", "manufacturing_work_order"],
+			as_dict=True,
+		)
+		if not op:
+			continue
+		if op.status != "Not Started":
+			raise Refused(
+				f"{op.name} (minted by {dup.name}) is {op.status}, not Not Started"
+			)
+		pointer = frappe.db.get_value(
+			"Manufacturing Work Order",
+			op.manufacturing_work_order,
+			"manufacturing_operation",
+		)
+		if pointer == op.name:
+			raise Refused(f"{op.manufacturing_work_order} still points at {op.name}")
+		after = frappe.db.get_value(
+			"Manufacturing Operation", {"previous_mop": op.name}
+		)
+		if after:
+			raise Refused(f"{after} was made from {op.name}")
+		orphans.append(op.name)
+	return orphans
+
+
 def _print_plan(plan):
 	print(
-		f"Duplicate {plan.duplicate}: cancel {', '.join(plan.loss_ses)}; cancel {len(plan.log_rows)} MOP Log row(s)"
+		f"Duplicate {plan.duplicate}: cancel {', '.join(plan.loss_ses)}; cancel {len(plan.log_rows)} MOP Log row(s);"
+		f" delete orphan operation(s) {', '.join(plan.orphans) or 'none'}"
 	)
 	for p in plan.pieces:
 		adds = ", ".join(f"{a.qty} {a.item_code} ({a.batch_no})" for a in p.add)
@@ -281,13 +326,36 @@ def _correct(plan):
 		1,
 	)
 	for mop in sorted({r.manufacturing_operation for r in plan.log_rows}):
-		recalculate_manufacturing_operation_weights(mop)
+		if mop not in plan.orphans:
+			recalculate_manufacturing_operation_weights(mop)
+
+	# 2b. the operations the duplicate minted, removed as the Employee IR cancel removes them
+	_delete_orphans(plan)
 
 	for p in plan.pieces:
 		_reseed_fg_opening(p)
 		recalculate_manufacturing_operation_weights(p.fg_mop)
 		p.repack = _add_metal_to_serial(p)
 		p.new_bom = _rebuild_fg_bom(p)
+
+
+def _delete_orphans(plan):
+	from jewellery_erpnext.jewellery_erpnext.lock_order import update_by_primary_key
+
+	for name in plan.orphans:
+		live = frappe.db.count(
+			"MOP Log", {"manufacturing_operation": name, "is_cancelled": 0}
+		)
+		if live:
+			raise Refused(f"{name} still has {live} live MOP Log row(s)")
+		# Cancelled Department IR rows naming it would fail delete_doc's link check.
+		update_by_primary_key(
+			"Department IR Operation",
+			{"docstatus": 2, "manufacturing_operation": name},
+			"manufacturing_operation",
+			None,
+		)
+		frappe.delete_doc("Manufacturing Operation", name, ignore_permissions=1)
 
 
 def _reseed_fg_opening(p):
@@ -499,17 +567,25 @@ def _snapshot(plan):
 	return snap
 
 
-def _metal_in_serial(p):
-	"""Metal consumed into the serial: the SNC Manufacture entry plus the Repack."""
-	items = {a.item_code for a in p.add}
-	return flt(
-		frappe.db.sql(
-			"""select coalesce(sum(qty), 0) from `tabStock Entry Detail`
-			where parent in %s and item_code in %s and s_warehouse is not null""",
-			((p.snc_se, p.repack), tuple(items)),
-		)[0][0],
-		3,
+def _in_serial_by_item(p):
+	"""Per item put back: consumed into the serial by the SNC Manufacture entry plus the Repack."""
+	items = tuple({a.item_code for a in p.add})
+	rows = frappe.db.sql(
+		"""select item_code, coalesce(sum(qty), 0) from `tabStock Entry Detail`
+		where parent in %s and item_code in %s and s_warehouse is not null
+		group by item_code""",
+		((p.snc_se, p.repack), items),
 	)
+	return {item: flt(qty, 3) for item, qty in rows}
+
+
+def _bom_qty_by_item(bom, items):
+	rows = frappe.db.sql(
+		"""select item_code, coalesce(sum(qty), 0) from `tabBOM Item`
+		where parent = %s and item_code in %s group by item_code""",
+		(bom, tuple(items)),
+	)
+	return {item: flt(qty, 3) for item, qty in rows}
 
 
 def _check(plan, before, after):
@@ -532,35 +608,38 @@ def _check(plan, before, after):
 			["metal_weight", "gross_weight", "tag_no", "is_active"],
 			as_dict=True,
 		)
-		metal_items = {x.item_code for x in p.add}
-		balance = flt(
-			sum(
-				flt(r["qty_after_transaction_batch_based"])
-				for r in get_current_mop_balance_rows(
-					p.fg_mop,
-					include_fields=["item_code", "qty_after_transaction_batch_based"],
+		# Per item: the duplicate can book loss on findings as well as metal, and BOM
+		# metal_weight covers the metal alone.
+		added_items = {x.item_code for x in p.add}
+		balance = {}
+		for r in get_current_mop_balance_rows(
+			p.fg_mop,
+			include_fields=["item_code", "qty_after_transaction_batch_based"],
+		):
+			if r["item_code"] in added_items:
+				balance[r["item_code"]] = flt(balance.get(r["item_code"])) + flt(
+					r["qty_after_transaction_batch_based"]
 				)
-				if r["item_code"] in metal_items
-			),
-			3,
-		)
-		in_serial = _metal_in_serial(p)
+		in_serial = _in_serial_by_item(p)
+		in_bom = _bom_qty_by_item(p.new_bom, added_items)
 		print(
 			f"  {p.pmo} / {p.serial.name}: Repack {p.repack}, FG BOM {p.old_bom} -> {p.new_bom}; reseeded {p.reseeded}"
 		)
-		check(
-			"operation balance = metal in serial = new BOM metal",
-			abs(balance - in_serial) <= TOLERANCE
-			and abs(balance - flt(bom.metal_weight, 3)) <= TOLERANCE,
-			f"{balance} / {in_serial} / {flt(bom.metal_weight, 3)}",
-		)
+		for item in sorted(added_items):
+			bal = flt(balance.get(item), 3)
+			check(
+				f"{item}: operation balance = in serial = new BOM",
+				abs(bal - flt(in_serial.get(item))) <= TOLERANCE
+				and abs(bal - flt(in_bom.get(item))) <= TOLERANCE,
+				f"{bal} / {in_serial.get(item)} / {in_bom.get(item)}",
+			)
 		check(
 			"new BOM gross = operation gross",
 			abs(flt(bom.gross_weight, 3) - a.mop_gross) <= TOLERANCE,
 			f"{flt(bom.gross_weight, 3)} / {a.mop_gross} (was {b.mop_gross})",
 		)
 		check(
-			"karigar loss batches emptied by the cancel",
+			"loss batches emptied by the cancel",
 			all(
 				abs(a.loss[k] - (b.loss[k] - x.qty)) <= TOLERANCE
 				for x in p.loss_batches
@@ -591,4 +670,6 @@ def _check(plan, before, after):
 			a.serial_value > b.serial_value,
 			f"{b.serial_value} -> {a.serial_value}",
 		)
+	left = [n for n in plan.orphans if frappe.db.exists("Manufacturing Operation", n)]
+	check("orphan operations deleted", not left, f"{plan.orphans} (left: {left})")
 	return ok
