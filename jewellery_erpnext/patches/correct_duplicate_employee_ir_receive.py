@@ -594,8 +594,9 @@ def _rebuild_fg_bom(p):
 
 	old = frappe.get_doc("BOM", p.old_bom)
 	old.db_set("is_active", 0)
-	if old.is_default:
-		old._unset_default_bom()
+	# What ERPNext runs when a submitted BOM is deactivated on the form; present in every
+	# ERPNext v16 build (``_unset_default_bom`` is not).
+	old.manage_default_bom()
 	return new_bom
 
 
