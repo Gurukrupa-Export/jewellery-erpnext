@@ -3268,6 +3268,26 @@ def create_test_data():
 
 			_ensure_ref_customer_fields()
 
+			# Stock Reconciliation: Item Group summary / pure weight / +/- difference fields,
+			# "Employee Raw Material" label, Item Code optional on work-order rows. Patch-only.
+			from jewellery_erpnext.patches.add_stock_reconciliation_summary_fields import (
+				execute as _ensure_stock_reconciliation_summary_fields,
+			)
+
+			_ensure_stock_reconciliation_summary_fields()
+
+			from jewellery_erpnext.patches.stock_reconciliation_employee_raw_material import (
+				execute as _stock_reconciliation_employee_raw_material,
+			)
+
+			_stock_reconciliation_employee_raw_material()
+
+			from jewellery_erpnext.patches.stock_reconciliation_item_code_optional_for_work_orders import (
+				execute as _stock_reconciliation_item_code_optional_for_work_orders,
+			)
+
+			_stock_reconciliation_item_code_optional_for_work_orders()
+
 			# Masters (the REF-* Items) MUST be seeded before the price list:
 			from jewellery_erpnext.patches.add_missing_ui_custom_fields import (
 				execute as _ensure_missing_ui_custom_fields,

@@ -133,3 +133,6 @@ jobs:
           # PMO customer-goods ownership on Material Requests and Stock Entry rows. Pure-logic.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_customer_goods_material_requests
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_customer_ownership_guard
+          # Stock Reconciliation: Item Group summary, +/- difference, pure weight, transit check on
+          # save, employee warehouse fetch, child auto-submit, approval failure handling. Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_reconciliation_enhancements
