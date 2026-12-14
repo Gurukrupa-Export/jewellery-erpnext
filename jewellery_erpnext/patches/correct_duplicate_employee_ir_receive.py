@@ -118,6 +118,10 @@ def execute(duplicate=DEFAULT_DUPLICATE, original=DEFAULT_ORIGINAL, dry_run=True
 		ok = _check(plan, before, after)
 	except Refused as e:
 		print(f"REFUSED, nothing changed: {e}")
+	except Exception as e:
+		# Anything unexpected (e.g. a link check) rolls back the same way and is reported.
+		print(f"ERROR, nothing changed: {type(e).__name__}: {e}")
+		print(frappe.get_traceback())
 	finally:
 		frappe.db.commit, frappe.db.begin, frappe.enqueue = (
 			real_commit,
@@ -395,6 +399,11 @@ def _delete_orphans(plan):
 			raise Refused(f"{name} still has {len(other)} live MOP Log row(s): {other}")
 		for log_name in carried:
 			frappe.db.set_value("MOP Log", log_name, "is_cancelled", 1)
+		# The duplicate's own Process Loss entries (cancelled in step 1) name the orphan, e.g.
+		# MAT-STE-109319's header names MOP-2612-2C5ILH; delete_doc's link check counts
+		# cancelled documents too. Cleared by primary key, like the Employee IR cancel clears
+		# its cancelled Department IR rows. Any other link still refuses the delete.
+		_clear_cancelled_loss_links(plan.loss_ses, name, update_by_primary_key)
 		# Cancelled Department IR rows naming it would fail delete_doc's link check.
 		update_by_primary_key(
 			"Department IR Operation",
@@ -403,6 +412,22 @@ def _delete_orphans(plan):
 			None,
 		)
 		frappe.delete_doc("Manufacturing Operation", name, ignore_permissions=1)
+
+
+def _clear_cancelled_loss_links(loss_ses, orphan, update_by_primary_key):
+	for doctype, parent_field in (
+		("Stock Entry", "name"),
+		("Stock Entry Detail", "parent"),
+	):
+		for df in frappe.get_meta(doctype).get_link_fields():
+			if df.options != "Manufacturing Operation":
+				continue
+			update_by_primary_key(
+				doctype,
+				{parent_field: ["in", loss_ses], "docstatus": 2, df.fieldname: orphan},
+				df.fieldname,
+				None,
+			)
 
 
 def _reseed_fg_opening(p):
