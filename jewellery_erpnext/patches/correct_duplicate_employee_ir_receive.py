@@ -592,6 +592,16 @@ def _rebuild_fg_bom(p):
 	):
 		frappe.db.set_value("Tracking Bom", name, "reference_docname", new_bom)
 
+	# Serial No.custom_gross_wt is a fetch_from copy of its BOM's gross_weight, taken when the
+	# serial was made; repointing custom_bom_no does not refresh it. This is the weight the
+	# Serial No form shows (3.99 on KLHGX62F6244).
+	frappe.db.set_value(
+		"Serial No",
+		p.serial.name,
+		"custom_gross_wt",
+		frappe.db.get_value("BOM", new_bom, "gross_weight"),
+	)
+
 	old = frappe.get_doc("BOM", p.old_bom)
 	old.db_set("is_active", 0)
 	# What ERPNext runs when a submitted BOM is deactivated on the form; present in every
@@ -609,7 +619,13 @@ def _snapshot(plan):
 		serial = frappe.db.get_value(
 			"Serial No",
 			p.serial.name,
-			["status", "warehouse", "custom_stamping_no", "custom_bom_no"],
+			[
+				"status",
+				"warehouse",
+				"custom_stamping_no",
+				"custom_bom_no",
+				"custom_gross_wt",
+			],
 			as_dict=True,
 		)
 		value = frappe.db.sql(
@@ -706,6 +722,12 @@ def _check(plan, before, after):
 				and abs(bal - flt(in_bom.get(item))) <= TOLERANCE,
 				f"{bal} / {in_serial.get(item)} / {in_bom.get(item)}",
 			)
+		check(
+			"serial gross weight = new BOM gross",
+			abs(flt(a.serial.custom_gross_wt, 3) - flt(bom.gross_weight, 3))
+			<= TOLERANCE,
+			f"{flt(b.serial.custom_gross_wt, 3)} -> {flt(a.serial.custom_gross_wt, 3)}",
+		)
 		check(
 			"new BOM gross = operation gross",
 			abs(flt(bom.gross_weight, 3) - a.mop_gross) <= TOLERANCE,
