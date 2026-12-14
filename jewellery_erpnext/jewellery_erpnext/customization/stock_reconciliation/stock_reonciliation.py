@@ -868,6 +868,16 @@ class CustomStockReconciliation(StockReconciliation):
 				return True
 		return False
 
+	def is_work_order_reconciliation(self):
+		"""Every row is a Manufacturing Work Order count and none has an Item Code ("Get Work
+		Orders"). Such a reconciliation is approved and submitted as a record: there is no stock
+		to post (no item, qty or rate), and ERPNext cannot post a row without an Item Code."""
+		rows = self.get("items") or []
+		return bool(rows) and all(
+			row.get("custom_manufacturing_work_order") and not row.get("item_code")
+			for row in rows
+		)
+
 	def validate(self):
 		# Item Code is not reqd on Stock Reconciliation Item (patch
 		# stock_reconciliation_item_code_optional_for_work_orders) so a work-order row can be
@@ -878,8 +888,9 @@ class CustomStockReconciliation(StockReconciliation):
 		if not self.has_custom_mwo():
 			return super().validate()
 
-		# If condition is met, allow saving draft without item_code
-		if self.docstatus == 0:
+		# If condition is met, allow saving draft without item_code; a work-order
+		# reconciliation is never stock-validated (nothing to post), submitted or not.
+		if self.docstatus == 0 or self.is_work_order_reconciliation():
 			return
 
 		# If not draft, run standard validations. A clear error first: ERPNext's
@@ -888,7 +899,10 @@ class CustomStockReconciliation(StockReconciliation):
 		return super().validate()
 
 	def validate_item_codes_for_submit(self):
-		"""Every row needs an Item Code to submit (work-order rows may skip it only in draft)."""
+		"""Every row needs an Item Code to submit, except in a work-order reconciliation (submitted
+		as a record). A mixed document posts stock, and ERPNext cannot post a row without one."""
+		if self.is_work_order_reconciliation():
+			return
 		missing = [row for row in self.get("items") or [] if not row.get("item_code")]
 		if not missing:
 			return
@@ -980,6 +994,11 @@ class CustomStockReconciliation(StockReconciliation):
 				)
 
 	def on_submit(self):
+		# Work-order reconciliation: a record only -- no stock ledger / GL. The on_submit
+		# doc_events (child reconciliations) still run.
+		if self.is_work_order_reconciliation():
+			return
+
 		# If condition is not met, run standard ERPNext submit
 		if not self.has_custom_mwo():
 			return super().on_submit()
@@ -992,6 +1011,12 @@ class CustomStockReconciliation(StockReconciliation):
 				)
 
 		return super().on_submit()
+
+	def on_cancel(self):
+		# Nothing was posted for a work-order reconciliation; the on_cancel doc_events still run.
+		if self.is_work_order_reconciliation():
+			return
+		return super().on_cancel()
 
 	def remove_items_with_no_change(self):
 		# disable validation
