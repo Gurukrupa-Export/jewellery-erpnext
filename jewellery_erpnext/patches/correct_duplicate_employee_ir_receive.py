@@ -30,18 +30,14 @@ quantity and value is read from the documents or computed by ERPNext and the app
 The serial and its stamping number are kept. Anything that fails a check rolls back.
 Run outside the EOD sync window (Stock Entry refuses to cancel while it runs).
 
-NOT registered in patches.txt; run it manually. Dry run (does everything, prints, rolls back):
-
-    bench --site <site> execute \
-        jewellery_erpnext.patches.correct_duplicate_employee_ir_receive.execute
-
-Apply:
+NOT registered in patches.txt; run it manually, always naming the pair. Dry run (does
+everything, prints, rolls back):
 
     bench --site <site> execute \
         jewellery_erpnext.patches.correct_duplicate_employee_ir_receive.execute \
-        --kwargs "{'dry_run': False}"
+        --kwargs "{'duplicate': 'EMP-IR-Labh-2026-81755', 'original': 'EMP-IR-Labh-2026-81756'}"
 
-Another pair: ``--kwargs "{'duplicate': '<EIR>', 'original': '<EIR>', 'dry_run': False}"``.
+Apply: the same with ``'dry_run': False`` added to the kwargs.
 
 Without bench access (Frappe Cloud), run it from System Console as a System Manager. It
 returns everything the script prints; leave the console's Commit box off (the script commits
@@ -60,8 +56,6 @@ import frappe
 from erpnext.stock.doctype.batch.batch import get_batch_qty
 from frappe.utils import cint, flt
 
-DEFAULT_DUPLICATE = "EMP-IR-Labh-2026-62146"
-DEFAULT_ORIGINAL = "EMP-IR-Labh-2026-62150"
 TOLERANCE = 0.001
 
 
@@ -87,7 +81,7 @@ def run(duplicate, original, dry_run=1):
 	return f"{out.getvalue()}RESULT: {'OK' if ok else 'NOT APPLIED'}"
 
 
-def execute(duplicate=DEFAULT_DUPLICATE, original=DEFAULT_ORIGINAL, dry_run=True):
+def execute(duplicate=None, original=None, dry_run=True):
 	frappe.db.rollback()
 	real_commit, real_begin, real_enqueue = (
 		frappe.db.commit,
@@ -110,6 +104,9 @@ def execute(duplicate=DEFAULT_DUPLICATE, original=DEFAULT_ORIGINAL, dry_run=True
 
 	ok = False
 	try:
+		if not duplicate or not original:
+			raise Refused("name both the duplicate and the original Employee IR")
+		print(f"Duplicate {duplicate}, original {original}, dry_run={bool(dry_run)}")
 		plan = _plan(duplicate, original)
 		_print_plan(plan)
 		before = _snapshot(plan)
@@ -118,6 +115,10 @@ def execute(duplicate=DEFAULT_DUPLICATE, original=DEFAULT_ORIGINAL, dry_run=True
 		ok = _check(plan, before, after)
 	except Refused as e:
 		print(f"REFUSED, nothing changed: {e}")
+	except Exception as e:
+		# Anything unexpected (e.g. a link check) rolls back the same way and is reported.
+		print(f"ERROR, nothing changed: {type(e).__name__}: {e}")
+		print(frappe.get_traceback())
 	finally:
 		frappe.db.commit, frappe.db.begin, frappe.enqueue = (
 			real_commit,
@@ -182,6 +183,8 @@ def _plan(duplicate, original):
 					f"{se_name} row {row.idx} is not on an operation of {dup.name}"
 				)
 			mwo = row.custom_manufacturing_work_order
+			if not mwo:
+				raise Refused(f"{se_name} row {row.idx} has no work order")
 			piece = pieces.setdefault(
 				mwo,
 				frappe._dict(
@@ -242,12 +245,16 @@ def _plan(duplicate, original):
 				"purpose": "Manufacture",
 			},
 		)
+		if not snc_se:
+			raise Refused(f"{snc.name} has no submitted Manufacture entry")
 		serial = frappe.db.get_value(
 			"Serial No",
 			snc.fg_serial_no,
 			["name", "status", "warehouse", "item_code", "custom_stamping_no"],
 			as_dict=True,
 		)
+		if not serial:
+			raise Refused(f"serial {snc.fg_serial_no} does not exist")
 		if serial.status != "Active" or not serial.warehouse:
 			raise Refused(
 				f"serial {serial.name} is {serial.status}, not Active in a warehouse"
@@ -298,7 +305,10 @@ def _plan_orphans(dup):
 			as_dict=True,
 		)
 		if not op:
-			continue
+			raise Refused(
+				f"no next operation minted by {dup.name} after {row.manufacturing_operation};"
+				" check the operations by hand"
+			)
 		if op.status != "Not Started":
 			raise Refused(
 				f"{op.name} (minted by {dup.name}) is {op.status}, not Not Started"
@@ -373,11 +383,33 @@ def _delete_orphans(plan):
 	from jewellery_erpnext.jewellery_erpnext.lock_order import update_by_primary_key
 
 	for name in plan.orphans:
-		live = frappe.db.count(
-			"MOP Log", {"manufacturing_operation": name, "is_cancelled": 0}
-		)
-		if live:
-			raise Refused(f"{name} still has {live} live MOP Log row(s)")
+		previous = frappe.db.get_value("Manufacturing Operation", name, "previous_mop")
+		carried, other = [], []
+		for log in frappe.get_all(
+			"MOP Log",
+			{"manufacturing_operation": name, "is_cancelled": 0},
+			["name", "voucher_type", "voucher_no", "qty_change", "pcs_change"],
+		):
+			# The balance the submit copied over from the previous operation, changing nothing
+			# (MOP-2612-REL7KZ carries the post this way). Anything else means real movement.
+			if (
+				log.voucher_type == "Manufacturing Operation"
+				and log.voucher_no == previous
+				and not flt(log.qty_change)
+				and not flt(log.pcs_change)
+			):
+				carried.append(log.name)
+			else:
+				other.append(log.name)
+		if other:
+			raise Refused(f"{name} still has {len(other)} live MOP Log row(s): {other}")
+		for log_name in carried:
+			frappe.db.set_value("MOP Log", log_name, "is_cancelled", 1)
+		# The duplicate's own Process Loss entries (cancelled in step 1) name the orphan, e.g.
+		# MAT-STE-109319's header names MOP-2612-2C5ILH; delete_doc's link check counts
+		# cancelled documents too. Cleared by primary key, like the Employee IR cancel clears
+		# its cancelled Department IR rows. Any other link still refuses the delete.
+		_clear_cancelled_loss_links(plan.loss_ses, name, update_by_primary_key)
 		# Cancelled Department IR rows naming it would fail delete_doc's link check.
 		update_by_primary_key(
 			"Department IR Operation",
@@ -386,6 +418,22 @@ def _delete_orphans(plan):
 			None,
 		)
 		frappe.delete_doc("Manufacturing Operation", name, ignore_permissions=1)
+
+
+def _clear_cancelled_loss_links(loss_ses, orphan, update_by_primary_key):
+	for doctype, parent_field in (
+		("Stock Entry", "name"),
+		("Stock Entry Detail", "parent"),
+	):
+		for df in frappe.get_meta(doctype).get_link_fields():
+			if df.options != "Manufacturing Operation":
+				continue
+			update_by_primary_key(
+				doctype,
+				{parent_field: ["in", loss_ses], "docstatus": 2, df.fieldname: orphan},
+				df.fieldname,
+				None,
+			)
 
 
 def _reseed_fg_opening(p):
@@ -525,10 +573,13 @@ def _rebuild_fg_bom(p):
 
 	snc = frappe.get_doc("Serial Number Creator", p.snc)
 	mnf_qty = _resolve_snc_mnf_qty(snc) or 1
+	added = {a.item_code for a in p.add}
 	for row in snc.fg_details:
+		# Only what the duplicate charged is put back; diamonds, gemstones and any other row
+		# stay exactly as the Serial Number Creator built them.
 		new_qty = (
 			flt(balance.get(row.row_material) / mnf_qty, 3)
-			if row.row_material in balance
+			if row.row_material in balance and row.row_material in added
 			else row.qty
 		)
 		if abs(flt(new_qty) - flt(row.qty)) > TOLERANCE:
@@ -550,10 +601,21 @@ def _rebuild_fg_bom(p):
 	):
 		frappe.db.set_value("Tracking Bom", name, "reference_docname", new_bom)
 
+	# Serial No.custom_gross_wt is a fetch_from copy of its BOM's gross_weight, taken when the
+	# serial was made; repointing custom_bom_no does not refresh it. This is the weight the
+	# Serial No form shows (3.99 on KLHGX62F6244).
+	frappe.db.set_value(
+		"Serial No",
+		p.serial.name,
+		"custom_gross_wt",
+		frappe.db.get_value("BOM", new_bom, "gross_weight"),
+	)
+
 	old = frappe.get_doc("BOM", p.old_bom)
 	old.db_set("is_active", 0)
-	if old.is_default:
-		old._unset_default_bom()
+	# What ERPNext runs when a submitted BOM is deactivated on the form; present in every
+	# ERPNext v16 build (``_unset_default_bom`` is not).
+	old.manage_default_bom()
 	return new_bom
 
 
@@ -566,7 +628,13 @@ def _snapshot(plan):
 		serial = frappe.db.get_value(
 			"Serial No",
 			p.serial.name,
-			["status", "warehouse", "custom_stamping_no", "custom_bom_no"],
+			[
+				"status",
+				"warehouse",
+				"custom_stamping_no",
+				"custom_bom_no",
+				"custom_gross_wt",
+			],
 			as_dict=True,
 		)
 		value = frappe.db.sql(
@@ -610,11 +678,19 @@ def _in_serial_by_item(p):
 
 
 def _bom_qty_by_item(bom, items):
-	rows = frappe.db.sql(
-		"""select item_code, coalesce(sum(qty), 0) from `tabBOM Item`
-		where parent = %s and item_code in %s group by item_code""",
-		(bom, tuple(items)),
-	)
+	"""Item -> qty on a BOM; ``items=None`` gives every row."""
+	if items is None:
+		rows = frappe.db.sql(
+			"""select item_code, coalesce(sum(qty), 0) from `tabBOM Item`
+			where parent = %s group by item_code""",
+			bom,
+		)
+	else:
+		rows = frappe.db.sql(
+			"""select item_code, coalesce(sum(qty), 0) from `tabBOM Item`
+			where parent = %s and item_code in %s group by item_code""",
+			(bom, tuple(items)),
+		)
 	return {item: flt(qty, 3) for item, qty in rows}
 
 
@@ -663,6 +739,22 @@ def _check(plan, before, after):
 				and abs(bal - flt(in_bom.get(item))) <= TOLERANCE,
 				f"{bal} / {in_serial.get(item)} / {in_bom.get(item)}",
 			)
+		old_rows = _bom_qty_by_item(p.old_bom, None)
+		new_rows = _bom_qty_by_item(p.new_bom, None)
+		untouched = sorted(set(old_rows) - added_items)
+		check(
+			"every other BOM row (diamonds, gemstones, untouched findings) unchanged",
+			all(
+				abs(old_rows[i] - flt(new_rows.get(i))) <= TOLERANCE for i in untouched
+			),
+			", ".join(f"{i} {old_rows[i]} -> {new_rows.get(i)}" for i in untouched),
+		)
+		check(
+			"serial gross weight = new BOM gross",
+			abs(flt(a.serial.custom_gross_wt, 3) - flt(bom.gross_weight, 3))
+			<= TOLERANCE,
+			f"{flt(b.serial.custom_gross_wt, 3)} -> {flt(a.serial.custom_gross_wt, 3)}",
+		)
 		check(
 			"new BOM gross = operation gross",
 			abs(flt(bom.gross_weight, 3) - a.mop_gross) <= TOLERANCE,
