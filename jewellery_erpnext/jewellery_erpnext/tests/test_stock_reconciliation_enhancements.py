@@ -386,11 +386,33 @@ LEGS = [
 
 
 class TestPendingTransit(_Base):
-	def _validate(self, departments_by_warehouse, custom_department=None, legs=LEGS):
+	def _validate(
+		self,
+		departments_by_warehouse,
+		custom_department=None,
+		legs=LEGS,
+		stock=None,
+		items=None,
+	):
 		doc = _Doc(
 			custom_department=custom_department,
 			set_warehouse=None,
-			items=[_row(warehouse=w) for w in departments_by_warehouse],
+			items=items
+			if items is not None
+			else [_row(warehouse=w) for w in departments_by_warehouse],
+		)
+		self.stock_departments = []
+
+		def fake_transit_stock(departments):
+			self.stock_departments.append(set(departments))
+			return [
+				frappe._dict(r) for r in (stock or []) if r["department"] in departments
+			]
+
+		self.stack.enter_context(
+			patch.object(
+				sr, "get_department_transit_stock", side_effect=fake_transit_stock
+			)
 		)
 		self.stack.enter_context(
 			patch.object(
@@ -468,6 +490,79 @@ class TestPendingTransit(_Base):
 			"(sent by Casting - KGJPL, to be received by Central - KGJPL)", message
 		)
 
+	# -- rule 2: anything in the department's own transit warehouse -------------------------------
+
+	WAXING_TRANSIT = {
+		"item_code": "M-G-22KT-91.75-Y",
+		"warehouse": "Waxing Transit - KGJPL",
+		"department": "Waxing - KGJPL",
+		"actual_qty": 74.04,
+	}
+
+	def test_own_transit_stock_refuses_even_if_the_item_is_not_listed(self):
+		# Model Making -> Waxing Transit: the Waxing reconciliation lists other items only.
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate(
+				{"Waxing RM - KGJPL": "Waxing - KGJPL"},
+				legs=[],
+				stock=[self.WAXING_TRANSIT],
+				items=[_row(item_code="F-OTHER", warehouse="Waxing RM - KGJPL")],
+			)
+		self.assertIn(
+			"M-G-22KT-91.75-Y - 74.04 in Waxing Transit - KGJPL "
+			"(to be received by Waxing - KGJPL)",
+			str(raised.exception),
+		)
+
+	def test_work_order_reconciliation_without_item_codes_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._validate(
+				{},
+				custom_department="Waxing - KGJPL",
+				legs=[],
+				stock=[self.WAXING_TRANSIT],
+				items=[_row(custom_manufacturing_work_order="MWO-1", warehouse=None)],
+			)
+
+	def test_department_from_a_row_warehouse_counts(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._validate(
+				{"Waxing RM - KGJPL": "Waxing - KGJPL"},
+				legs=[],
+				stock=[self.WAXING_TRANSIT],
+			)
+		self.assertIn("Waxing - KGJPL", self.stock_departments[0])
+
+	def test_other_departments_transit_stock_does_not_refuse(self):
+		self._validate(
+			{"Casting RM - KGJPL": "Casting - KGJPL"},
+			legs=[],
+			stock=[self.WAXING_TRANSIT],
+		)
+
+	def test_stock_explained_by_a_listed_entry_is_not_listed_twice(self):
+		# LEGS: MAT-STE-1 put 12.5 of M-G-22KT-91.75-Y into Waxing Transit (sent by Central).
+		stock = [dict(self.WAXING_TRANSIT, actual_qty=12.5)]
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate({"Waxing RM - KGJPL": "Waxing - KGJPL"}, stock=stock)
+		message = str(raised.exception)
+		self.assertIn("MAT-STE-1:", message)
+		self.assertEqual(message.count("M-G-22KT-91.75-Y"), 1)
+
+	def test_remainder_beyond_the_listed_entry_is_listed_once(self):
+		stock = [dict(self.WAXING_TRANSIT, actual_qty=20.0)]
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate({"Waxing RM - KGJPL": "Waxing - KGJPL"}, stock=stock)
+		message = str(raised.exception)
+		self.assertIn("MAT-STE-1: M-G-22KT-91.75-Y - 12.5", message)
+		self.assertIn(
+			"M-G-22KT-91.75-Y - 7.5 in Waxing Transit - KGJPL (to be received by Waxing - KGJPL)",
+			message,
+		)
+
+	def test_nothing_in_transit_saves(self):
+		self._validate({"Waxing RM - KGJPL": "Waxing - KGJPL"}, legs=[], stock=[])
+
 	def test_hook_is_wired_on_save(self):
 		events = hooks.doc_events["Stock Reconciliation"]
 		validate = events["validate"]
@@ -480,6 +575,8 @@ class TestPendingTransit(_Base):
 		self.assertNotIn(
 			f"{SR_PATH}.validate_no_pending_transit", events["before_submit"]
 		)
+		# the narrower own-transit check (items on the reconciliation only) is gone
+		self.assertNotIn(f"{SR_PATH}.validate_transit_warehouse_empty", validate)
 		self.assertIn(f"{SR_PATH}.set_reconciliation_summaries", validate)
 
 

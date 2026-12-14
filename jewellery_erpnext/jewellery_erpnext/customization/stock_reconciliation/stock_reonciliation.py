@@ -108,62 +108,6 @@ def validate_department(self, method=None):
 		)
 
 
-def validate_transit_warehouse_empty(self, method=None):
-	"""Block save/submit unless every reconciled item has zero stock in the department's
-	Transit warehouse.
-
-	Reconciling a department while items still sit in its transit warehouse (mid-transfer)
-	yields wrong balances. So: resolve the department from ``custom_department``, find its
-	Transit warehouse (``Warehouse{department, warehouse_type="Transit", disabled=0}``), and
-	require ``Bin.actual_qty`` there to be 0 for every distinct item on the reconciliation.
-
-	``custom_department`` is read via ``.get()`` (it is a gke_customization fixture field and
-	may be absent on un-synced sites) so a missing field degrades to "skip" rather than raising.
-	A missing Bin row means no stock for that (item, warehouse) pair, i.e. 0 -- handled by
-	``flt(None) == 0.0`` and ``on_hand.get(ic, 0.0)``.
-	"""
-	department = self.get("custom_department")
-	if not department:
-		return
-
-	transit_warehouse = frappe.db.get_value(
-		"Warehouse",
-		{"department": department, "warehouse_type": "Transit", "disabled": 0},
-		"name",
-	)
-	if not transit_warehouse:
-		return  # department has no transit warehouse -> nothing can be in transit
-
-	item_codes = {row.item_code for row in self.items if row.item_code}
-	if not item_codes:
-		return
-
-	# One bulk read (matches the app's Bin bulk-prefetch idiom, main_slip_inject.py:858).
-	on_hand = {
-		b["item_code"]: flt(b["actual_qty"])
-		for b in frappe.db.get_all(
-			"Bin",
-			filters={
-				"warehouse": transit_warehouse,
-				"item_code": ["in", list(item_codes)],
-			},
-			fields=["item_code", "actual_qty"],
-		)
-	}
-
-	blocked = sorted(ic for ic in item_codes if on_hand.get(ic, 0.0) != 0)
-	if blocked:
-		rows = "".join(f"<li>{ic}: {on_hand[ic]}</li>" for ic in blocked)
-		frappe.throw(
-			_(
-				"Stock Reconciliation cannot be saved: the following item(s) still have stock "
-				"in the transit warehouse <b>{0}</b>. Clear the transit warehouse first."
-			).format(transit_warehouse)
-			+ f"<ul>{rows}</ul>",
-			title=_("Transit Warehouse Not Empty"),
-		)
-
-
 # ------------------------------------------------------------------------------------------------
 # Item Group summary, positive / negative difference, pure weight
 # ------------------------------------------------------------------------------------------------
@@ -381,6 +325,46 @@ def blocked_departments(legs, departments):
 	]
 
 
+def get_department_transit_stock(departments):
+	"""Every item with stock in every enabled Transit warehouse of ``departments``:
+	``[{item_code, warehouse, department, actual_qty}]``. Rule: a department cannot be reconciled
+	while anything sits in its own transit warehouse, whatever the reconciliation lists."""
+	departments = sorted(d for d in departments if d)
+	if not departments:
+		return []
+	bin_ = frappe.qb.DocType("Bin")
+	warehouse = frappe.qb.DocType("Warehouse")
+	return (
+		frappe.qb.from_(bin_)
+		.join(warehouse)
+		.on(warehouse.name == bin_.warehouse)
+		.select(bin_.item_code, bin_.warehouse, warehouse.department, bin_.actual_qty)
+		.where(warehouse.warehouse_type == "Transit")
+		.where(warehouse.disabled == 0)
+		.where(warehouse.department.isin(departments))
+		.where(bin_.actual_qty > 0)
+		.orderby(bin_.warehouse)
+		.orderby(bin_.item_code)
+		.run(as_dict=True)
+	)
+
+
+def unexplained_transit_stock(stock, legs):
+	"""``(item_code, qty, warehouse, department)`` for the transit stock not already explained by
+	the listed Stock Entry legs (Bin qty minus those legs' qty for the same item and warehouse)."""
+	explained = {}
+	for leg in legs:
+		key = (cstr(leg.get("item_code")), cstr(leg.get("t_warehouse")))
+		explained[key] = explained.get(key, 0.0) + flt(leg.get("qty"))
+	lines = []
+	for row in stock:
+		key = (cstr(row.get("item_code")), cstr(row.get("warehouse")))
+		remainder = flt(flt(row.get("actual_qty")) - explained.get(key, 0.0), PRECISION)
+		if remainder > 0.001:
+			lines.append((key[0], remainder, key[1], cstr(row.get("department"))))
+	return sorted(lines, key=lambda line: (line[2], line[0]))
+
+
 def pending_transit_lines(legs):
 	"""``(name, item_code, qty, transit_warehouse, source_department, transit_department)`` per
 	Stock Entry, item, transit warehouse and direction, with the legs' ``qty`` summed (a transfer
@@ -402,31 +386,44 @@ def pending_transit_lines(legs):
 
 
 def validate_no_pending_transit(self, method=None):
-	"""validate: refuse while a transit transfer into or out of one of this reconciliation's
-	departments is still waiting for its receipt (e.g. Central RM -> Waxing Transit not yet
-	received blocks both Central and Waxing). On validate so the user is told on Save, and so a
-	submit of more than 100 rows fails before ERPNext queues it (its pre-queue save runs validate)
-	instead of in the background job, which left the document and its children in Draft."""
+	"""validate (Save): refuse while either side of a department transfer is open.
+
+	1. A transfer sent from or to one of this reconciliation's departments and not yet received,
+	   e.g. Waxing -> Model Making Transit refuses both Waxing (sender) and Model Making (receiver).
+	2. Anything in one of these departments' own Transit warehouses, e.g. any stock in Waxing
+	   Transit refuses a Waxing reconciliation, whatever items the reconciliation lists (also a
+	   work-order reconciliation without Item Codes).
+
+	On validate so the user is told on Save, and so a submit of more than 100 rows fails before
+	ERPNext queues it (its pre-queue save runs validate) instead of in the background job."""
 	departments = _reconciliation_departments(self)
 	if not departments:
 		return
 
 	blocking = blocked_departments(get_pending_transit_legs(), departments)
-	if not blocking:
+	own_stock = unexplained_transit_stock(
+		get_department_transit_stock(departments), blocking
+	)
+	if not blocking and not own_stock:
 		return
 
-	lines = pending_transit_lines(blocking)
-	listed = "".join(
-		"<li>{0}</li>".format(
-			_("{0}: {1} - {2} in {3} (sent by {4}, to be received by {5})").format(
-				name, item_code, qty, warehouse, source or "-", receiver or "-"
-			)
+	messages = [
+		_("{0}: {1} - {2} in {3} (sent by {4}, to be received by {5})").format(
+			name, item_code, qty, warehouse, source or "-", receiver or "-"
 		)
-		for name, item_code, qty, warehouse, source, receiver in lines[:MAX_LISTED_LEGS]
-	)
+		for name, item_code, qty, warehouse, source, receiver in pending_transit_lines(
+			blocking
+		)
+	] + [
+		_("{0} - {1} in {2} (to be received by {3})").format(
+			item_code, qty, warehouse, receiver
+		)
+		for item_code, qty, warehouse, receiver in own_stock
+	]
+	listed = "".join(f"<li>{line}</li>" for line in messages[:MAX_LISTED_LEGS])
 	more = (
-		_("<li>... and {0} more</li>").format(len(lines) - MAX_LISTED_LEGS)
-		if len(lines) > MAX_LISTED_LEGS
+		_("<li>... and {0} more</li>").format(len(messages) - MAX_LISTED_LEGS)
+		if len(messages) > MAX_LISTED_LEGS
 		else ""
 	)
 	frappe.throw(
