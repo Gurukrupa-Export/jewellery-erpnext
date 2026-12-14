@@ -9,6 +9,7 @@ Pure-logic: every read the code makes is answered by keyed stubs; nothing touche
 and nothing is written.
 """
 
+import json
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -156,6 +157,34 @@ class TestItemGroupSummary(_Base):
 		]
 		summary, _grand_total = sr.build_item_group_summary(rows, {item: 91.75})
 		self.assertEqual(summary[0]["pure_weight"], "2.767")  # 3.016 g x 91.75 %
+
+	def test_group_pure_weight_is_rounded_once_not_per_row(self):
+		# MAT-RECO-2026-00020 (gkexport-dummy-v16): 646 Finding rows, many tiny. Rounding each
+		# row (0.003 g x 91.75% = 0.00275 -> 0.003) and summing drifted the group total.
+		item = "F-G-22KT-91.75-Y-CHAIN"
+		rows = [
+			_row(item_code=item, item_group="Finding - V", stock_uom="Gram", qty=0.003)
+			for _ in range(645)
+		]
+		rows.append(
+			_row(
+				item_code=item, item_group="Finding - V", stock_uom="Gram", qty=3395.604
+			)
+		)
+		summary, _grand_total = sr.build_item_group_summary(rows, {item: 91.75})
+		self.assertEqual(summary[0]["total_qty"], 3397.539)
+		self.assertEqual(summary[0]["pure_weight"], "3117.242")  # 3397.539 x 91.75%
+
+	def test_tiny_rows_round_once(self):
+		item = "F-G-22KT-91.75-Y-CHAIN"
+		rows = [
+			_row(item_code=item, item_group="Finding - V", stock_uom="Gram", qty=0.003)
+			for _ in range(3)
+		]
+		summary, _grand_total = sr.build_item_group_summary(rows, {item: 91.75})
+		self.assertEqual(
+			summary[0]["pure_weight"], "0.008"
+		)  # 0.009 g x 91.75%, not 3 x 0.003
 
 	def test_pure_weight_without_purities(self):
 		rows = [_row(item_code="M1", item_group="Metal - V", stock_uom="Gram", qty=10)]
@@ -933,3 +962,392 @@ class TestWorkOrderRowsWithoutItemCode(_Base):
 		)
 		item_code_patch.execute()
 		setter.assert_not_called()
+
+
+class TestApprovalFailureKeepsPreviousState(_Base):
+	"""Approve (workflow -> submit): a failure leaves the parent and its children as they were."""
+
+	WORK_ORDER_ROWS = [
+		{"custom_manufacturing_work_order": "MWO-1", "warehouse": "W"},
+		{"custom_manufacturing_work_order": "MWO-2", "warehouse": "W"},
+	]
+	VERSIONS = [
+		json.dumps({"changed": [["workflow_state", "Send For Approval", "Submitted"]]}),
+		json.dumps({"changed": [["workflow_state", "Draft", "Send For Approval"]]}),
+	]
+
+	def _reco(self, rows, docstatus=0):
+		reco = sr.CustomStockReconciliation.__new__(sr.CustomStockReconciliation)
+		reco.__dict__.update(
+			doctype="Stock Reconciliation",
+			name="MAT-RECO-2026-00016",
+			items=[_row(idx=i, **row) for i, row in enumerate(rows, start=1)],
+			docstatus=docstatus,
+			flags=frappe._dict(),
+			workflow_state="Submitted",
+		)
+		self.erpnext_calls = []
+		for method in ("validate", "submit", "_submit"):
+			self.stack.enter_context(
+				patch.object(
+					sr.StockReconciliation,
+					method,
+					lambda _self, method=method: self.erpnext_calls.append(method),
+				)
+			)
+		return reco
+
+	def test_approve_without_item_codes_fails_before_anything_is_queued(self):
+		reco = self._reco(self.WORK_ORDER_ROWS)
+		with self.assertRaises(frappe.ValidationError) as raised:
+			reco.submit()
+		self.assertIn("Row #1 (MWO-1)", str(raised.exception))
+		self.assertIn("Row #2 (MWO-2)", str(raised.exception))
+		self.assertEqual(
+			self.erpnext_calls, []
+		)  # ERPNext's submit (save + queue) never ran
+
+	def test_approve_with_item_codes_goes_on(self):
+		self._reco([{"item_code": "M1", "warehouse": "W"}]).submit()
+		self.assertEqual(self.erpnext_calls, ["submit"])
+
+	def test_submit_validate_gives_a_clear_error_not_a_type_error(self):
+		reco = self._reco(self.WORK_ORDER_ROWS, docstatus=1)
+		with self.assertRaises(frappe.ValidationError):
+			reco.validate()
+		self.assertEqual(
+			self.erpnext_calls, []
+		)  # ERPNext's validate_items_exist never ran
+
+	def test_many_missing_rows_are_capped(self):
+		rows = [{"custom_manufacturing_work_order": f"MWO-{i}"} for i in range(1, 117)]
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._reco(rows).submit()
+		self.assertIn("... and 106 more", str(raised.exception))
+
+	# -- the ERPNext background submit is marked; nothing else is -------------------------------
+
+	def test_queued_submit_is_marked_other_actions_are_not(self):
+		reco = self._reco([{"item_code": "M1"}])
+		calls = []
+		with patch.object(
+			sr.StockReconciliation,
+			"queue_action",
+			lambda _self, action, **kwargs: calls.append((action, kwargs)),
+		):
+			reco.queue_action("submit", timeout=4600)
+			reco.queue_action("cancel")
+		self.assertEqual(
+			calls,
+			[("submit", {"timeout": 4600, "restore_on_failure": 1}), ("cancel", {})],
+		)
+
+	def _failing(self, reco, error=None):
+		def failing_submit(_self):
+			raise error or frappe.ValidationError("Items None do not exist")
+
+		self.stack.enter_context(
+			patch.object(sr.StockReconciliation, "_submit", failing_submit)
+		)
+
+	def test_unmarked_submit_still_raises(self):
+		# This request (100 rows or fewer) and Frappe's Submission Queue call _submit() unmarked.
+		reco = self._reco([{"item_code": "M1"}])
+		self._failing(reco)
+		with self.assertRaises(frappe.ValidationError):
+			reco._submit()
+
+	# -- the marked background submit fails -----------------------------------------------------
+
+	def _background_failure(
+		self, workflow=True, versions=None, set_value_error=None, current="Submitted"
+	):
+		reco = self._reco(self.WORK_ORDER_ROWS)
+		self._failing(reco)
+		self.db_calls, self.comments, self.popups, self.notifications, self.logged = (
+			[],
+			[],
+			[],
+			[],
+			[],
+		)
+
+		def set_value(*args, **kwargs):
+			if set_value_error:
+				raise set_value_error
+			self.db_calls.append(("set_value", args, kwargs))
+
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					rollback=lambda *a, **k: self.db_calls.append("rollback"),
+					commit=lambda *a, **k: self.db_calls.append("commit"),
+					get_value=lambda *a, **k: current,
+					set_value=set_value,
+				),
+			)
+		)
+		self._workflow(workflow)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				return_value=self.VERSIONS if versions is None else versions,
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"publish_realtime",
+				side_effect=lambda event, data, user=None: self.popups.append(
+					(event, user, data)
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"enqueue_create_notification",
+				side_effect=lambda users, doc: self.notifications.append((users, doc)),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"log_error",
+				side_effect=lambda *a, **k: self.logged.append(k.get("title")),
+			)
+		)
+		reco.add_comment = lambda comment_type, text: self.comments.append(text)
+		with patch.object(
+			frappe, "session", frappe._dict(user="approver@gkexport.com")
+		):
+			reco._submit(
+				restore_on_failure=1
+			)  # execute_action -> _submit(**kwargs): no raise
+		return reco
+
+	def _workflow(self, workflow=True):
+		wf = SimpleNamespace(
+			states=[
+				SimpleNamespace(state="Draft", doc_status="0"),
+				SimpleNamespace(state="Send For Approval", doc_status="0"),
+				SimpleNamespace(state="Submitted", doc_status="1"),
+				SimpleNamespace(state="Cancelled", doc_status="2"),
+			],
+			transitions=[
+				SimpleNamespace(state="Draft", next_state="Submitted"),
+				SimpleNamespace(state="Draft", next_state="Send For Approval"),
+				SimpleNamespace(state="Send For Approval", next_state="Submitted"),
+				SimpleNamespace(state="Submitted", next_state="Cancelled"),
+			],
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"get_workflow_name",
+				return_value="Stock Reconciliation" if workflow else None,
+			)
+		)
+		self.stack.enter_context(
+			patch.object(sr, "get_workflow_state_field", return_value="workflow_state")
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_cached_doc", return_value=wf)
+		)
+		return wf
+
+	def _restored(self):
+		return [
+			c for c in self.db_calls if isinstance(c, tuple) and c[0] == "set_value"
+		]
+
+	def test_background_failure_restores_comments_and_notifies(self):
+		reco = self._background_failure()
+		self.assertEqual(self.db_calls[0], "rollback")
+		restored = self._restored()
+		self.assertEqual(
+			restored[0][1],
+			(
+				"Stock Reconciliation",
+				"MAT-RECO-2026-00016",
+				"workflow_state",
+				"Send For Approval",
+			),
+		)
+		self.assertEqual(restored[0][2], {"update_modified": False})
+		self.assertEqual(reco.workflow_state, "Send For Approval")
+		self.assertNotIn(
+			"commit", self.db_calls
+		)  # the job runner commits, not this code
+		self.assertTrue(self.comments[0].startswith("Action Failed"))
+		# the approver hears about it at once and in the bell
+		self.assertEqual(self.popups[0][:2], ("msgprint", "approver@gkexport.com"))
+		self.assertIn(
+			"MAT-RECO-2026-00016 was not submitted", self.popups[0][2]["message"]
+		)
+		users, notification = self.notifications[0]
+		self.assertEqual(users, "approver@gkexport.com")
+		self.assertEqual(notification["document_name"], "MAT-RECO-2026-00016")
+
+	def test_no_matching_version_falls_back_to_the_approval_state(self):
+		self._background_failure(
+			versions=[json.dumps({"changed": [["posting_time", "a", "b"]]})]
+		)
+		self.assertEqual(self._restored()[0][1][3], "Send For Approval")
+
+	def test_restore_failing_still_comments_and_notifies(self):
+		self._background_failure(set_value_error=RuntimeError("gone away"))
+		self.assertEqual(self._restored(), [])
+		self.assertEqual(len(self.comments), 1)
+		self.assertEqual(len(self.notifications), 1)
+		self.assertTrue(
+			any("workflow state not restored" in (t or "") for t in self.logged)
+		)
+
+	def test_without_workflow_only_comments_and_notifies(self):
+		self._background_failure(workflow=False)
+		self.assertEqual(self.db_calls, ["rollback"])
+		self.assertEqual(len(self.comments), 1)
+		self.assertEqual(len(self.notifications), 1)
+
+	def test_state_not_submitted_is_left_alone(self):
+		self._background_failure(current="Send For Approval")
+		self.assertEqual(self._restored(), [])
+
+	# -- fallback state ---------------------------------------------------------------------------
+
+	def test_fallback_prefers_the_approval_state_over_the_first_state(self):
+		wf = self._workflow()
+		self.assertEqual(
+			sr.fallback_workflow_state(wf, "Submitted"), "Send For Approval"
+		)
+		wf.transitions = [SimpleNamespace(state="Draft", next_state="Submitted")]
+		self.assertEqual(sr.fallback_workflow_state(wf, "Submitted"), "Draft")
+		wf.transitions = []
+		self.assertEqual(sr.fallback_workflow_state(wf, "Submitted"), "Draft")
+
+	# -- hourly self-heal (worker killed: no code ran) ------------------------------------------
+
+	def _heal(self, stuck, workflow=True):
+		self._workflow(workflow)
+		self.queries, self.inserted, self.notifications, self.restores = [], [], [], []
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			self.queries.append((doctype, filters))
+			return [frappe._dict(r) for r in stuck]
+
+		class _Comment(dict):
+			def insert(inner, ignore_permissions=False):
+				self.inserted.append(dict(inner))
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_doc", side_effect=lambda d: _Comment(d))
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"restore_workflow_state",
+				side_effect=lambda dt, name: self.restores.append(name)
+				or ("workflow_state", "Send For Approval"),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"notify_submit_failure",
+				side_effect=lambda dt, name, user, msg: self.notifications.append(
+					(name, user)
+				),
+			)
+		)
+		sr.heal_stuck_submissions()
+
+	def test_heal_picks_only_old_draft_documents_labelled_submitted(self):
+		self._heal(
+			[{"name": "MAT-RECO-2026-00016", "modified_by": "mansi_d@gkexport.com"}]
+		)
+		doctype, filters = self.queries[0]
+		self.assertEqual(doctype, "Stock Reconciliation")
+		self.assertEqual(filters["docstatus"], 0)
+		self.assertEqual(filters["workflow_state"], ["in", ["Submitted"]])
+		self.assertEqual(filters["modified"][0], "<")
+		self.assertEqual(self.restores, ["MAT-RECO-2026-00016"])
+		self.assertIn("Send For Approval", self.inserted[0]["content"])
+		self.assertEqual(
+			self.notifications, [("MAT-RECO-2026-00016", "mansi_d@gkexport.com")]
+		)
+
+	def test_heal_without_workflow_does_nothing(self):
+		self._heal([{"name": "X", "modified_by": "u"}], workflow=False)
+		self.assertEqual(self.queries, [])
+		self.assertEqual(self.restores, [])
+
+	def test_heal_is_scheduled_hourly(self):
+		self.assertIn(
+			f"{SR_PATH}.heal_stuck_submissions", hooks.scheduler_events["hourly"]
+		)
+
+
+class TestChildItemCodeMandatory(_Base):
+	"""Child Stock Reconcilation: Item Code on every row without a work order (as on the parent)."""
+
+	def _child(self, rows, previous=0):
+		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation.child_stock_reconcilation import (
+			ChildStockReconcilation,
+		)
+
+		child = ChildStockReconcilation.__new__(ChildStockReconcilation)
+		child.__dict__.update(
+			doctype="Child Stock Reconcilation",
+			previous_child_stock_reconciliation=previous,
+			items=[_row(idx=i, **row) for i, row in enumerate(rows, start=1)],
+		)
+		return child
+
+	def test_normal_row_without_item_code_is_refused(self):
+		# MAT-CRECO-2026-00014 (gkexport-dummy-v16): row 2 had no Item Code and no work order.
+		child = self._child(
+			[
+				{"item_code": "M-G-22KT-91.75-Y", "qty": 3.148},
+				{"item_code": "", "qty": 0.02},
+			]
+		)
+		with self.assertRaises(frappe.ValidationError) as raised:
+			child.validate_item_codes()
+		self.assertIn("Row #2", str(raised.exception))
+
+	def test_work_order_row_without_item_code_is_allowed(self):
+		self._child(
+			[{"manufacturing_work_order": "MWO-1", "qty": 1}]
+		).validate_item_codes()
+
+	def test_previous_child_reconciliation_is_exempt(self):
+		self._child([{"item_code": None, "qty": 1}], previous=1).validate_item_codes()
+
+	def test_form_rule_reads_the_parent_flag_and_the_row_work_order(self):
+		import os
+
+		path = os.path.join(
+			os.path.dirname(sr.__file__),
+			"..",
+			"..",
+			"doctype",
+			"child_stock_reconcilation_item",
+			"child_stock_reconcilation_item.json",
+		)
+		with open(path) as f:
+			fields = {d["fieldname"]: d for d in json.load(f)["fields"]}
+		self.assertEqual(
+			fields["item_code"]["mandatory_depends_on"],
+			"eval:!(parent && parent.previous_child_stock_reconciliation) && !doc.manufacturing_work_order",
+		)
+		self.assertEqual(
+			fields["warehouse"]["mandatory_depends_on"],
+			"eval:!(parent && parent.previous_child_stock_reconciliation)",
+		)

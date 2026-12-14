@@ -8,7 +8,11 @@ from erpnext.stock.doctype.stock_reconciliation.stock_reconciliation import (
 	get_items as erpnext_get_items,
 )
 from frappe import _
-from frappe.utils import cint, cstr, flt
+from frappe.desk.doctype.notification_log.notification_log import (
+	enqueue_create_notification,
+)
+from frappe.model.workflow import get_workflow_name, get_workflow_state_field
+from frappe.utils import add_to_date, cint, cstr, flt, now_datetime, strip_html
 
 from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
 	prefetch_purity_percentages,
@@ -26,6 +30,14 @@ GRAM_FACTORS = {"Gram": 1.0, "Carat": 0.2}
 
 # Pending transit legs listed in the error, at most.
 MAX_LISTED_LEGS = 10
+
+# Rows without an Item Code listed in the submit error, at most.
+MAX_LISTED_ROWS = 10
+
+# A background submit still in the "submitted" workflow state but in Draft this long after its
+# last change can no longer be running (ERPNext queues it with a 4600 s timeout): the hourly
+# heal_stuck_submissions puts its workflow state back.
+STUCK_SUBMIT_AFTER_HOURS = 2
 
 # Item groups that never get a pure weight. Alloy items are variants of the metal family "M" and
 # some carry a Metal Purity, but their pure weight is not wanted.
@@ -180,8 +192,11 @@ def build_item_group_summary(rows, purities=None):
 		key = (cstr(row.get("item_group")), cstr(row.get("stock_uom")))
 		totals[key] = totals.get(key, 0.0) + flt(row.get("qty"))
 		if key[0] not in NO_PURE_WEIGHT_GROUPS and row.item_code in purities:
-			pure[key] = pure.get(key, 0.0) + pure_weight(
-				row.get("qty"), purities[row.item_code]
+			# Unrounded, rounded once per group (format_pure_weight): rounding every row first
+			# drifted the total (646 Finding rows: 3117.253 instead of 3397.539 x 91.75% = 3117.242).
+			pure[key] = (
+				pure.get(key, 0.0)
+				+ flt(row.get("qty")) * flt(purities[row.item_code]) / 100
 			)
 
 	summary, grand_total = [], 0.0
@@ -682,6 +697,164 @@ def submit_child_reconciliations(self, method=None):
 			)
 
 
+# ------------------------------------------------------------------------------------------------
+# Failed background submit: workflow state, notification, hourly self-heal
+# ------------------------------------------------------------------------------------------------
+
+
+def _failure_message():
+	entry = frappe.message_log[-1] if frappe.message_log else None
+	if isinstance(entry, str):
+		try:
+			entry = json.loads(entry)
+		except ValueError:
+			return entry
+	if isinstance(entry, dict) and entry.get("message"):
+		return cstr(entry.get("message"))
+	return "<pre><code>" + frappe.get_traceback() + "</code></pre>"
+
+
+def _workflow(doctype):
+	name = get_workflow_name(doctype)
+	if not name:
+		return None, None
+	return frappe.get_cached_doc("Workflow", name), get_workflow_state_field(name)
+
+
+def fallback_workflow_state(workflow, current):
+	"""A draft (doc_status 0) state that leads into ``current``, preferring one other than the
+	workflow's first state (e.g. "Send For Approval" before "Draft"); else the first draft state."""
+	draft_states = [s.state for s in workflow.states if cint(s.doc_status) == 0]
+	if not draft_states:
+		return None
+	sources = []
+	for transition in workflow.transitions:
+		if (
+			transition.next_state == current
+			and transition.state in draft_states
+			and transition.state not in sources
+		):
+			sources.append(transition.state)
+	sources.sort(key=lambda state: state == draft_states[0])
+	return sources[0] if sources else draft_states[0]
+
+
+def previous_workflow_state(doctype, name, field, current, workflow):
+	"""The value ``field`` had before it moved to ``current`` (latest Version that changed it),
+	else ``fallback_workflow_state``."""
+	for data in frappe.get_all(
+		"Version",
+		filters={"ref_doctype": doctype, "docname": name},
+		pluck="data",
+		order_by="creation desc",
+		limit_page_length=20,
+	):
+		try:
+			changed = json.loads(data or "{}").get("changed") or []
+		except ValueError:
+			continue
+		for change in changed:
+			if len(change) != 3:
+				continue
+			fieldname, old, new = change
+			if fieldname == field and new == current and old and old != current:
+				return old
+	return fallback_workflow_state(workflow, current)
+
+
+def restore_workflow_state(doctype, name):
+	"""Put a draft document's workflow state back from a submitted state to the one before it.
+	Returns ``(field, restored_state)``, or None when there is no workflow or nothing to do."""
+	workflow, field = _workflow(doctype)
+	if not workflow or not field:
+		return None
+	current = frappe.db.get_value(doctype, name, field)
+	submitted_states = {s.state for s in workflow.states if cint(s.doc_status) == 1}
+	if current not in submitted_states:
+		return None
+	previous = previous_workflow_state(doctype, name, field, current, workflow)
+	if not previous or previous == current:
+		return None
+	frappe.db.set_value(doctype, name, field, previous, update_modified=False)
+	return field, previous
+
+
+def notify_submit_failure(doctype, name, user, message):
+	"""Tell ``user`` (the approver) at once and in the bell: the background submit failed."""
+	if not user or user == "Guest":
+		return
+	text = strip_html(cstr(message)).strip()[:300]
+	subject = _("{0} {1} was not submitted: {2}").format(doctype, name, text)
+	try:
+		frappe.publish_realtime(
+			"msgprint",
+			{"message": subject, "title": _("Submit Failed"), "indicator": "red"},
+			user=user,
+		)
+	except Exception:
+		frappe.log_error(title=f"{doctype} {name}: failure popup not sent")
+	try:
+		enqueue_create_notification(
+			user,
+			{
+				"type": "Alert",
+				"document_type": doctype,
+				"document_name": name,
+				"subject": subject,
+				"email_content": cstr(message),
+			},
+		)
+	except Exception:
+		frappe.log_error(title=f"{doctype} {name}: failure notification not sent")
+
+
+def heal_stuck_submissions():
+	"""hourly: a Stock Reconciliation still in Draft while its workflow says submitted, and
+	unchanged for STUCK_SUBMIT_AFTER_HOURS, is a background submit that never finished (worker
+	killed, out of memory, restart): no code ran to put its state back. Restore it, comment and
+	notify whoever last changed it."""
+	doctype = "Stock Reconciliation"
+	workflow, field = _workflow(doctype)
+	if not workflow or not field:
+		return
+	submitted_states = [s.state for s in workflow.states if cint(s.doc_status) == 1]
+	if not submitted_states:
+		return
+	stuck = frappe.get_all(
+		doctype,
+		filters={
+			"docstatus": 0,
+			field: ["in", submitted_states],
+			"modified": [
+				"<",
+				add_to_date(now_datetime(), hours=-STUCK_SUBMIT_AFTER_HOURS),
+			],
+		},
+		fields=["name", "modified_by"],
+	)
+	for row in stuck:
+		try:
+			restored = restore_workflow_state(doctype, row.name)
+			if not restored:
+				continue
+			message = _(
+				"The background submit did not complete, so the status was put back to {0}. "
+				"Approve again."
+			).format(restored[1])
+			frappe.get_doc(
+				{
+					"doctype": "Comment",
+					"comment_type": "Comment",
+					"reference_doctype": doctype,
+					"reference_name": row.name,
+					"content": _("Action Failed") + "<br><br>" + message,
+				}
+			).insert(ignore_permissions=True)
+			notify_submit_failure(doctype, row.name, row.modified_by, message)
+		except Exception:
+			frappe.log_error(title=f"{doctype} {row.name}: stuck submit not healed")
+
+
 class CustomStockReconciliation(StockReconciliation):
 	def has_custom_mwo(self):
 		"""Return True if any row has custom_manufacturing_work_order checked.
@@ -712,8 +885,92 @@ class CustomStockReconciliation(StockReconciliation):
 		if self.docstatus == 0:
 			return
 
-		# If not draft, run standard validations
+		# If not draft, run standard validations. A clear error first: ERPNext's
+		# validate_items_exist crashes (TypeError) on a row without Item Code.
+		self.validate_item_codes_for_submit()
 		return super().validate()
+
+	def validate_item_codes_for_submit(self):
+		"""Every row needs an Item Code to submit (work-order rows may skip it only in draft)."""
+		missing = [row for row in self.get("items") or [] if not row.get("item_code")]
+		if not missing:
+			return
+		listed = "".join(
+			"<li>{0}</li>".format(
+				_("Row #{0} ({1})").format(
+					row.idx, row.get("custom_manufacturing_work_order")
+				)
+				if row.get("custom_manufacturing_work_order")
+				else _("Row #{0}").format(row.idx)
+			)
+			for row in missing[:MAX_LISTED_ROWS]
+		)
+		if len(missing) > MAX_LISTED_ROWS:
+			listed += _("<li>... and {0} more</li>").format(
+				len(missing) - MAX_LISTED_ROWS
+			)
+		frappe.throw(
+			_("Item Code is required on every row to submit this Stock Reconciliation.")
+			+ f"<ul>{listed}</ul>",
+			title=_("Missing Item Code"),
+		)
+
+	def submit(self):
+		"""Checked before ERPNext queues a submit of more than 100 rows: a failure here fails the
+		approval itself, so the whole request rolls back (workflow state, parent and children stay
+		as they were) instead of a background job failing after the workflow said "Submitted"."""
+		self.validate_item_codes_for_submit()
+		return super().submit()
+
+	def queue_action(self, action, **kwargs):
+		"""ERPNext queues a submit of more than 100 rows here. Mark that job so its ``_submit`` (run
+		by ``execute_action(**kwargs)``) handles a failure itself; every other caller of
+		``_submit`` (this request, Frappe's Submission Queue) keeps raising as usual."""
+		if action == "submit":
+			kwargs["restore_on_failure"] = 1
+		return super().queue_action(action, **kwargs)
+
+	def _submit(self, restore_on_failure=0):
+		if not cint(restore_on_failure):
+			return super()._submit()
+		try:
+			return super()._submit()
+		except Exception:
+			# Not re-raised: execute_action would roll the restored state back again. The job
+			# ends normally and the job runner commits.
+			self.handle_background_submit_failure()
+
+	def handle_background_submit_failure(self):
+		"""Undo the failed submit, put the workflow state back, leave the "Action Failed" comment
+		and tell the approver. Each step is guarded so one failing does not skip the others."""
+		message = _failure_message()
+		try:
+			frappe.db.rollback()
+		except Exception:
+			frappe.log_error(
+				title=f"Stock Reconciliation {self.name}: rollback after failed submit"
+			)
+		try:
+			restored = restore_workflow_state(self.doctype, self.name)
+			if restored:
+				setattr(self, restored[0], restored[1])
+		except Exception:
+			frappe.log_error(
+				title=f"Stock Reconciliation {self.name}: workflow state not restored"
+			)
+		try:
+			self.add_comment("Comment", _("Action Failed") + "<br><br>" + message)
+		except Exception:
+			frappe.log_error(
+				title=f"Stock Reconciliation {self.name}: failure comment not added"
+			)
+		notify_submit_failure(self.doctype, self.name, frappe.session.user, message)
+
+	def restore_previous_workflow_state(self):
+		restored = restore_workflow_state(self.doctype, self.name)
+		if restored:
+			setattr(self, restored[0], restored[1])
+		return restored
 
 	def validate_item_code_or_work_order(self):
 		for row in self.get("items") or []:

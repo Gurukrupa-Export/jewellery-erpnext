@@ -728,7 +728,10 @@ scheduler_events = {
 	},
 	# Hourly cleanup: auto-releases any EOD sync lock that outlived its 2-hour window.
 	"hourly": [
-		"jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock.release_expired_eod_sync_lock"
+		"jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock.release_expired_eod_sync_lock",
+		# Puts back the workflow state of a Stock Reconciliation whose background submit never
+		# finished (worker killed / restarted): Draft, yet labelled submitted.
+		"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.heal_stuck_submissions",
 	],
 }
 

@@ -2,6 +2,7 @@
 # For license information, please see license.txt
 
 import frappe
+from frappe import _
 from frappe.model.document import Document
 
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
@@ -14,7 +15,21 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import 
 
 class ChildStockReconcilation(Document):
 	def validate(self):
+		self.validate_item_codes()
 		self.set_pure_weight()
+
+	def validate_item_codes(self):
+		"""Item Code is required on every row without a Manufacturing Work Order, unless
+		Previous Child Stock Reconciliation is ticked (as on the Stock Reconciliation). The form's
+		mandatory_depends_on says the same; the server does not evaluate it."""
+		if self.get("previous_child_stock_reconciliation"):
+			return
+		for row in self.get("items") or []:
+			if not row.get("item_code") and not row.get("manufacturing_work_order"):
+				frappe.throw(
+					_("Row #{0}: Item Code is required.").format(row.idx),
+					title=_("Missing Item Code"),
+				)
 
 	def set_pure_weight(self):
 		"""Pure weight of each row: qty x purity % / 100 (items with a metal purity except
