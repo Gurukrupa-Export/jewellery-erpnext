@@ -373,11 +373,28 @@ def _delete_orphans(plan):
 	from jewellery_erpnext.jewellery_erpnext.lock_order import update_by_primary_key
 
 	for name in plan.orphans:
-		live = frappe.db.count(
-			"MOP Log", {"manufacturing_operation": name, "is_cancelled": 0}
-		)
-		if live:
-			raise Refused(f"{name} still has {live} live MOP Log row(s)")
+		previous = frappe.db.get_value("Manufacturing Operation", name, "previous_mop")
+		carried, other = [], []
+		for log in frappe.get_all(
+			"MOP Log",
+			{"manufacturing_operation": name, "is_cancelled": 0},
+			["name", "voucher_type", "voucher_no", "qty_change", "pcs_change"],
+		):
+			# The balance the submit copied over from the previous operation, changing nothing
+			# (MOP-2612-REL7KZ carries the post this way). Anything else means real movement.
+			if (
+				log.voucher_type == "Manufacturing Operation"
+				and log.voucher_no == previous
+				and not flt(log.qty_change)
+				and not flt(log.pcs_change)
+			):
+				carried.append(log.name)
+			else:
+				other.append(log.name)
+		if other:
+			raise Refused(f"{name} still has {len(other)} live MOP Log row(s): {other}")
+		for log_name in carried:
+			frappe.db.set_value("MOP Log", log_name, "is_cancelled", 1)
 		# Cancelled Department IR rows naming it would fail delete_doc's link check.
 		update_by_primary_key(
 			"Department IR Operation",

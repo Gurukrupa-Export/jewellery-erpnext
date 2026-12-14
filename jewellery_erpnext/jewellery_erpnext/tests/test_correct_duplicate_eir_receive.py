@@ -94,13 +94,30 @@ class TestPlanOrphans(unittest.TestCase):
 
 
 class TestDeleteOrphans(unittest.TestCase):
-	def test_deletes_after_clearing_cancelled_department_rows(self):
+	CARRIED = frappe._dict(
+		name="log-post",
+		voucher_type="Manufacturing Operation",
+		voucher_no="MOP-2612-WUX3KG",
+		qty_change=0,
+		pcs_change=0,
+	)
+
+	def _delete(self, logs):
 		plan = frappe._dict(orphans=["MOP-2612-REL7KZ"])
 		with ExitStack() as stack:
-			stack.enter_context(patch.object(frappe.db, "count", return_value=0))
+			stack.enter_context(
+				patch.object(frappe.db, "get_value", return_value="MOP-2612-WUX3KG")
+			)
+			stack.enter_context(patch.object(frappe, "get_all", return_value=logs))
+			set_value = stack.enter_context(patch.object(frappe.db, "set_value"))
 			clear = stack.enter_context(patch(f"{_LOCK}.update_by_primary_key"))
 			delete = stack.enter_context(patch.object(frappe, "delete_doc"))
 			fix._delete_orphans(plan)
+		return set_value, clear, delete
+
+	def test_deletes_after_clearing_cancelled_department_rows(self):
+		set_value, clear, delete = self._delete([])
+		set_value.assert_not_called()
 		clear.assert_called_once_with(
 			"Department IR Operation",
 			{"docstatus": 2, "manufacturing_operation": "MOP-2612-REL7KZ"},
@@ -111,16 +128,19 @@ class TestDeleteOrphans(unittest.TestCase):
 			"Manufacturing Operation", "MOP-2612-REL7KZ", ignore_permissions=1
 		)
 
-	def test_refuses_while_live_mop_log_rows_remain(self):
-		plan = frappe._dict(orphans=["MOP-2612-REL7KZ"])
-		with ExitStack() as stack:
-			stack.enter_context(patch.object(frappe.db, "count", return_value=2))
-			clear = stack.enter_context(patch(f"{_LOCK}.update_by_primary_key"))
-			delete = stack.enter_context(patch.object(frappe, "delete_doc"))
-			with self.assertRaisesRegex(fix.Refused, "still has 2 live MOP Log"):
-				fix._delete_orphans(plan)
-		clear.assert_not_called()
-		delete.assert_not_called()
+	def test_carried_balance_rows_are_cancelled_then_deleted(self):
+		# MOP-2612-REL7KZ / 2C5ILH carry the post from their previous operation, unchanged.
+		set_value, clear, delete = self._delete([self.CARRIED])
+		set_value.assert_called_once_with("MOP Log", "log-post", "is_cancelled", 1)
+		delete.assert_called_once()
+
+	def test_refuses_while_other_live_mop_log_rows_remain(self):
+		moved = frappe._dict(self.CARRIED, name="log-move", qty_change=-0.01)
+		elsewhere = frappe._dict(self.CARRIED, name="log-other", voucher_no="MOP-X")
+		for logs in ([moved], [elsewhere], [self.CARRIED, moved]):
+			with self.subTest(logs=[x.name for x in logs]):
+				with self.assertRaisesRegex(fix.Refused, "still has 1 live MOP Log"):
+					self._delete(logs)
 
 
 class TestPerItemCheck(unittest.TestCase):
