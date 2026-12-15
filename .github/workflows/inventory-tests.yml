@@ -116,6 +116,8 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stamping_no
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_batch_bundle_transfer
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.customization.stock.test_batch_valuation_ledger
+          # Casting receive batch pick: one pool read per row + guarded future-batch filter skip. Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_casting_receive_batch_pick_perf
           # NOT registered here on purpose: tests.test_customer_gold_integration. It requires the
           # disposable site's masters (company, warehouses, Gold Rates, accounts) and exercises the
           # Nominal valuation policy, which must never run against a shared CI site. It runs with:
