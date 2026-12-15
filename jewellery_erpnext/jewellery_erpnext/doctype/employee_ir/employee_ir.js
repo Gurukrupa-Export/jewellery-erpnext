@@ -277,18 +277,16 @@ frappe.ui.form.on("Employee IR", {
 				])
 				.then((r) => {
 					let values = r.message;
-					// console.log("scan_mwo debug", { query_filters, result: values });
 
 					if (values.manufacturing_work_order) {
 						add_qc_row(values);
 					} else {
 						frappe.throw({
 							title: __("Message"),
-							message:
-								__("No Manufacturing Operation Found") +
-								"<br><br><b>Debug filters:</b><pre>" +
-								JSON.stringify(query_filters, null, 2) +
-								"</pre>",
+							message: __("No Manufacturing Operation found for {0} in {1}", [
+								frappe.utils.escape_html(scanned),
+								frm.doc.department,
+							]),
 						});
 					}
 					frm.set_value("scan_mwo", "");
