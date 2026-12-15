@@ -410,7 +410,36 @@ def validate_loss_qty(self):
 
 def validate_employee_ir_receive_delay(doc):
 	"""Block Employee IR Receive submission until each row's Issue-configured
-	delay (Department Operation.employee_ir_receive_delay) has elapsed.
+	delay (Department Operation.employee_ir_receive_delay) has elapsed."""
+	if receive_delay_wait_minutes(doc) > 0:
+		throw_receive_delay()
+
+
+def throw_receive_delay():
+	frappe.throw(
+		_(
+			"This Employee IR Receive entry cannot be submitted at this stage. Please try again later."
+		)
+	)
+
+
+def receive_delay_refuses(doc):
+	"""Would ``validate_employee_ir_receive_delay`` refuse this Receive right now? Read-only and
+	quiet: it never throws and leaves no message behind. Any error while reading (an ambiguous
+	Issue, for one) answers False, so the submit takes its usual path and meets that error where
+	it always did."""
+	message_log = getattr(frappe.local, "message_log", None)
+	logged = len(message_log) if message_log is not None else 0
+	try:
+		return receive_delay_wait_minutes(doc) > 0
+	except Exception:
+		if message_log is not None:
+			del message_log[logged:]
+		return False
+
+
+def receive_delay_wait_minutes(doc):
+	"""Minutes still to wait before this Receive may be submitted (0: it may be submitted now).
 
 	Correspondence between a Receive row and its Issue reuses the same
 	resolver ``on_submit_receive`` already relies on for MOP Log lineage
@@ -464,12 +493,7 @@ def validate_employee_ir_receive_delay(doc):
 			if remaining_minutes > worst_wait:
 				worst_wait = remaining_minutes
 
-	if worst_wait > 0:
-		frappe.throw(
-			_(
-				"This Employee IR Receive entry cannot be submitted at this stage. Please try again later."
-			)
-		)
+	return worst_wait
 
 
 def validate_receive_not_already_done(doc):
