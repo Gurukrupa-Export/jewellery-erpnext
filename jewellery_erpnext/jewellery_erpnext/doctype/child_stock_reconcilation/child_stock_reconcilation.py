@@ -6,7 +6,11 @@ from frappe import _
 from frappe.model.document import Document
 
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
+	CHILD_STATUS_FIELD,
+	DRAFT_STATE,
+	_has_field,
 	purity_items,
+	reconciliation_status,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import (
 	pure_weight,
@@ -15,8 +19,61 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import 
 
 class ChildStockReconcilation(Document):
 	def validate(self):
+		self.validate_stock_reconciliation_link()
+		self.set_stock_reconciliation_status()
 		self.validate_item_codes()
 		self.set_pure_weight()
+
+	def _stock_reconciliation(self):
+		fields = ["docstatus"]
+		for field in ("workflow_state", "custom_department"):
+			if _has_field("Stock Reconciliation", field):
+				fields.append(field)
+		return frappe.db.get_value(
+			"Stock Reconciliation", self.stock_reconcillation, fields, as_dict=True
+		)
+
+	def validate_stock_reconciliation_link(self):
+		"""A draft child may only be linked to a Stock Reconciliation in Draft, of the child's own
+		department (the form's dropdown offers only those). Checked when the link is set or
+		changed; a child submitted together with its (by then submitted) parent is not."""
+		if self.docstatus != 0 or not self.get("stock_reconcillation"):
+			return
+		if not (self.is_new() or self.has_value_changed("stock_reconcillation")):
+			return
+		reco = self._stock_reconciliation()
+		if not reco:
+			return
+		state = reconciliation_status(reco.get("workflow_state"), reco.docstatus)
+		if reco.docstatus != 0 or (reco.get("workflow_state") and state != DRAFT_STATE):
+			frappe.throw(
+				_(
+					"Stock Reconciliation {0} is {1}. Link a Stock Reconciliation in Draft."
+				).format(frappe.bold(self.stock_reconcillation), state),
+				title=_("Stock Reconciliation Not in Draft"),
+			)
+		department = reco.get("custom_department")
+		if department and self.get("department") and department != self.department:
+			frappe.throw(
+				_("Stock Reconciliation {0} belongs to {1}, not {2}.").format(
+					frappe.bold(self.stock_reconcillation), department, self.department
+				),
+				title=_("Different Department"),
+			)
+
+	def set_stock_reconciliation_status(self):
+		"""Show the linked Stock Reconciliation's status (kept in step by its hooks)."""
+		if not _has_field(self.doctype, CHILD_STATUS_FIELD) or not self.get(
+			"stock_reconcillation"
+		):
+			return
+		reco = self._stock_reconciliation()
+		if reco:
+			setattr(
+				self,
+				CHILD_STATUS_FIELD,
+				reconciliation_status(reco.get("workflow_state"), reco.docstatus),
+			)
 
 	def validate_item_codes(self):
 		"""Item Code is required on every row without a Manufacturing Work Order, unless

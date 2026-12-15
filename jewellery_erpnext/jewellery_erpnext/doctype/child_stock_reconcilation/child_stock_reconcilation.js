@@ -2,6 +2,14 @@
 // For license information, please see license.txt
 
 frappe.ui.form.on("Child Stock Reconcilation", {
+	setup(frm) {
+		// Only the Stock Reconciliations in Draft, of this child's department.
+		frm.set_query("stock_reconcillation", () => ({
+			query: "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.draft_stock_reconciliation_query",
+			filters: { department: frm.doc.department || "" },
+		}));
+	},
+
 	stock_reconcillation(frm) {
 		//     if(frm.doc.previous_child_stock_reconciliation==0){
 		//         {frm.doc.items.forEach(function(item) {
