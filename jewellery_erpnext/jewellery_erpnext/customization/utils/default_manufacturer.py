@@ -11,7 +11,10 @@ more than one Manufacturer and no user default nothing is guessed, and the manda
 stops the save. A value already on the document is never replaced.
 
 Called from ``before_insert`` -- Frappe names the document right after it, before
-``before_validate`` -- and again from ``before_validate`` for drafts saved later.
+``before_validate`` -- and again from ``before_validate`` for drafts saved later. The forms call
+``get_default_manufacturer`` on load, whenever the field is blanked (site Client Scripts on kggk-prod
+set it from the user's Employee record, which is often empty) and in ``validate``, which runs
+before the form's mandatory check.
 """
 
 import frappe
@@ -25,6 +28,13 @@ def set_default_manufacturer(doc):
 	manufacturer = resolve_default_manufacturer()
 	if manufacturer:
 		doc.manufacturer = manufacturer
+
+
+@frappe.whitelist()
+def get_default_manufacturer():
+	"""The same fallback for the form, which must fill the field itself: Manufacturer is mandatory,
+	so the form's own required-field check stops a blank save before the server sees it."""
+	return resolve_default_manufacturer()
 
 
 def resolve_default_manufacturer():

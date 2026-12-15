@@ -190,21 +190,6 @@ def _sub_category_si(*categories):
 	)
 
 
-def _get_doc_side_effect(cpt, eii_or_map):
-	"""frappe.get_doc side-effect: the Customer Payment Terms doc for that doctype,
-	else the E Invoice Item doc — either a single doc, or a name -> doc map. The map
-	is a plain dict (frappe._dict is itself a dict subclass, so exclude it)."""
-
-	def _get_doc(doctype, name):
-		if doctype == "Customer Payment Terms":
-			return cpt
-		if isinstance(eii_or_map, dict) and not isinstance(eii_or_map, frappe._dict):
-			return eii_or_map[name]
-		return eii_or_map
-
-	return _get_doc
-
-
 def _run_with_patches(si, method, *patchers):
 	"""Enter *patchers, call the doc-event hook method(si, None), and return a
 	namespace of the mocks keyed by their last path segment (e.g. mocks.get_value,
@@ -707,8 +692,8 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
 			patch(
-				f"{SI}.frappe.get_doc",
-				side_effect=lambda dt, name: {
+				f"{SI}._bom_values",
+				side_effect=lambda name, fields: {
 					"BOM-1": _bom(making_charge=10.5),
 					"BOM-2": _bom(making_charge=20.25),
 				}[name],
@@ -756,7 +741,7 @@ class TestOnSubmit(_SIBase):
 		)
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
@@ -800,7 +785,7 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		new_si.insert = MagicMock(side_effect=Exception("boom"))
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
@@ -969,53 +954,48 @@ class TestGetAllowedItemTypes(_SIBase):
 			"Customer Payment Terms", {"customer": "CUST-1"}
 		)
 
-	def test_no_matching_sales_type_returns_empty(self):
-		cpt = frappe._dict(customer_payment_details=[frappe._dict(item_type="METAL")])
-		eii = frappe._dict(sales_type=[frappe._dict(sales_type="Outwork")])
+	def _run(self, item_types, matching_parents):
+		"""Run get_allowed_item_types for a customer whose payment terms list
+		item_types; matching_parents is what the one Sales Type Multiselect query
+		returns (the E Invoice Items that carry the invoice's sales type)."""
+		cpt = frappe._dict(
+			customer_payment_details=[frappe._dict(item_type=t) for t in item_types]
+		)
 		with (
 			patch(f"{SI}.frappe.db.get_value", return_value="CPT-1"),
-			patch(f"{SI}.frappe.get_doc", side_effect=_get_doc_side_effect(cpt, eii)),
+			patch(f"{SI}.frappe.get_doc", return_value=cpt),
+			patch(
+				f"{SI}.frappe.get_all", return_value=matching_parents
+			) as mock_get_all,
 		):
 			result = si_events.get_allowed_item_types("CUST-1", "Outright")
+		return result, mock_get_all
+
+	def test_no_matching_sales_type_returns_empty(self):
+		result, _ = self._run(["METAL"], [])
 		self.assertEqual(result, set())
 
 	def test_matching_sales_type_adds_item_type(self):
-		cpt = frappe._dict(
-			customer_payment_details=[
-				frappe._dict(item_type="METAL"),
-				frappe._dict(item_type="STONE"),
-			]
-		)
-		eii = frappe._dict(sales_type=[frappe._dict(sales_type="Outright")])
-		with (
-			patch(f"{SI}.frappe.db.get_value", return_value="CPT-1"),
-			patch(f"{SI}.frappe.get_doc", side_effect=_get_doc_side_effect(cpt, eii)),
-		):
-			result = si_events.get_allowed_item_types("CUST-1", "Outright")
+		result, _ = self._run(["METAL", "STONE"], ["METAL", "STONE"])
 		self.assertEqual(result, {"METAL", "STONE"})
 
 	def test_mixed_matching_and_non_matching_item_types(self):
-		cpt = frappe._dict(
-			customer_payment_details=[
-				frappe._dict(item_type="METAL"),
-				frappe._dict(item_type="STONE"),
-				frappe._dict(item_type="DIAMOND"),
-			]
-		)
-		eii_by_type = {
-			"METAL": frappe._dict(sales_type=[frappe._dict(sales_type="Outright")]),
-			"STONE": frappe._dict(sales_type=[frappe._dict(sales_type="Outright")]),
-			"DIAMOND": frappe._dict(sales_type=[frappe._dict(sales_type="Outwork")]),
-		}
-		with (
-			patch(f"{SI}.frappe.db.get_value", return_value="CPT-1"),
-			patch(
-				f"{SI}.frappe.get_doc",
-				side_effect=_get_doc_side_effect(cpt, eii_by_type),
-			),
-		):
-			result = si_events.get_allowed_item_types("CUST-1", "Outright")
+		result, _ = self._run(["METAL", "STONE", "DIAMOND"], ["METAL", "STONE"])
 		self.assertEqual(result, {"METAL", "STONE"})
+
+	def test_one_query_for_all_item_types_filtered_by_sales_type(self):
+		_, mock_get_all = self._run(["METAL", "STONE"], [])
+		mock_get_all.assert_called_once()
+		filters = mock_get_all.call_args.kwargs["filters"]
+		self.assertEqual(filters["parenttype"], "E Invoice Item")
+		self.assertEqual(filters["sales_type"], "Outright")
+		self.assertEqual(filters["parent"][0], "in")
+		self.assertEqual(set(filters["parent"][1]), {"METAL", "STONE"})
+
+	def test_no_payment_rows_skips_the_query(self):
+		result, mock_get_all = self._run([], ["METAL"])
+		self.assertEqual(result, set())
+		mock_get_all.assert_not_called()
 
 
 class TestSetGstDetails(_SIBase):
@@ -1392,6 +1372,8 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 				# Two different reads: customer_group gates the pricing block,
 				# custom_precision_variable is handed to round() and must be an int.
 				return 2 if fields == "custom_precision_variable" else "External"
+			if doctype == "Metal Criteria":
+				return self.CUSTOMER_PURITY
 			return None
 
 		def _fake_making_charges(row_s, bom, bom_row, gold_rate):
@@ -1403,10 +1385,7 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 		with (
 			patch(f"{SI}.frappe.db.get_value", side_effect=_get_value),
 			patch(f"{SI}.frappe.get_doc", return_value=bom_doc),
-			patch(
-				f"{SI}.frappe.db.get_single_value", return_value=self.GST
-			),
-			patch(f"{SI}.frappe.db.sql", return_value=[{"metal_purity": self.CUSTOMER_PURITY}]),
+			patch(f"{SI}.frappe.db.get_single_value", return_value=self.GST),
 			patch(f"{SI}.update_making_charges", side_effect=_fake_making_charges),
 			patch(f"{SI}.update_income_account"),
 			patch(f"{SI}.update_si_data"),
@@ -1461,3 +1440,37 @@ class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
 			round(self._full_rate() * 4.0, 2),
 			msg="total_metal_amount included metal the customer supplied",
 		)
+
+
+class TestGetCustomerMetalPurity(IntegrationTestCase):
+	"""The Metal Criteria lookup is a bound filter, and a missing row names the item row."""
+
+	def _row(self):
+		return SimpleNamespace(metal_type="Gold", metal_touch="18K")
+
+	def test_returns_purity_and_filters_by_customer_type_and_touch(self):
+		with patch(f"{SI}.frappe.db.get_value", return_value=75.0) as get_value:
+			purity = si_events._get_customer_metal_purity(
+				"CUST-1", self._row(), SimpleNamespace(idx=3)
+			)
+
+		self.assertEqual(purity, 75.0)
+		get_value.assert_called_once_with(
+			"Metal Criteria",
+			{"parent": "CUST-1", "metal_type": "Gold", "metal_touch": "18K"},
+			"metal_purity",
+		)
+
+	def test_missing_criteria_throws_naming_the_row(self):
+		with (
+			patch(f"{SI}.frappe.db.get_value", return_value=None),
+			patch(f"{SI}.frappe.throw", side_effect=frappe.ValidationError) as throw,
+		):
+			with self.assertRaises(frappe.ValidationError):
+				si_events._get_customer_metal_purity(
+					"CUST-1", self._row(), SimpleNamespace(idx=3)
+				)
+
+		message = throw.call_args[0][0]
+		self.assertIn("3", message)
+		self.assertIn("CUST-1", message)
