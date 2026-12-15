@@ -1004,8 +1004,20 @@ class TestWorkOrderRowsWithoutItemCode(_Base):
 		self._reco([{"item_code": "M1", "warehouse": "W"}]).validate()
 		self.assertEqual(self.erpnext_calls, ["validate"])
 
-	def test_submit_without_item_code_is_refused(self):
+	def test_work_order_reconciliation_submits_as_a_record(self):
+		# MAT-RECO-2026-00023: only work-order rows, no Item Code -- nothing to post.
 		reco = self._reco([{"custom_manufacturing_work_order": "MWO-1"}], docstatus=1)
+		reco.on_submit()
+		self.assertEqual(self.erpnext_calls, [])  # no stock ledger / GL
+
+	def test_mixed_submit_without_item_code_is_refused(self):
+		reco = self._reco(
+			[
+				{"custom_manufacturing_work_order": "MWO-1"},
+				{"custom_manufacturing_work_order": "MWO-2", "item_code": "M1"},
+			],
+			docstatus=1,
+		)
 		with self.assertRaises(frappe.ValidationError):
 			reco.on_submit()
 		self.assertEqual(self.erpnext_calls, [])
@@ -1068,6 +1080,8 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 		{"custom_manufacturing_work_order": "MWO-1", "warehouse": "W"},
 		{"custom_manufacturing_work_order": "MWO-2", "warehouse": "W"},
 	]
+	# stock rows plus work-order rows without Item Code: posts stock, so every row needs one
+	MIXED_ROWS = WORK_ORDER_ROWS + [{"item_code": "M1", "warehouse": "W"}]
 	VERSIONS = [
 		json.dumps({"changed": [["workflow_state", "Send For Approval", "Submitted"]]}),
 		json.dumps({"changed": [["workflow_state", "Draft", "Send For Approval"]]}),
@@ -1084,7 +1098,7 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 			workflow_state="Submitted",
 		)
 		self.erpnext_calls = []
-		for method in ("validate", "submit", "_submit"):
+		for method in ("validate", "submit", "_submit", "on_submit", "on_cancel"):
 			self.stack.enter_context(
 				patch.object(
 					sr.StockReconciliation,
@@ -1094,8 +1108,8 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 			)
 		return reco
 
-	def test_approve_without_item_codes_fails_before_anything_is_queued(self):
-		reco = self._reco(self.WORK_ORDER_ROWS)
+	def test_approve_mixed_without_item_codes_fails_before_anything_is_queued(self):
+		reco = self._reco(self.MIXED_ROWS)
 		with self.assertRaises(frappe.ValidationError) as raised:
 			reco.submit()
 		self.assertIn("Row #1 (MWO-1)", str(raised.exception))
@@ -1109,7 +1123,7 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 		self.assertEqual(self.erpnext_calls, ["submit"])
 
 	def test_submit_validate_gives_a_clear_error_not_a_type_error(self):
-		reco = self._reco(self.WORK_ORDER_ROWS, docstatus=1)
+		reco = self._reco(self.MIXED_ROWS, docstatus=1)
 		with self.assertRaises(frappe.ValidationError):
 			reco.validate()
 		self.assertEqual(
@@ -1118,9 +1132,50 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 
 	def test_many_missing_rows_are_capped(self):
 		rows = [{"custom_manufacturing_work_order": f"MWO-{i}"} for i in range(1, 117)]
+		rows.append({"item_code": "M1", "warehouse": "W"})
 		with self.assertRaises(frappe.ValidationError) as raised:
 			self._reco(rows).submit()
 		self.assertIn("... and 106 more", str(raised.exception))
+
+	# -- work-order reconciliation: approved and submitted as a record --------------------------
+
+	def test_is_work_order_reconciliation(self):
+		self.assertTrue(self._reco(self.WORK_ORDER_ROWS).is_work_order_reconciliation())
+		self.assertFalse(self._reco(self.MIXED_ROWS).is_work_order_reconciliation())
+		self.assertFalse(
+			self._reco(
+				[{"custom_manufacturing_work_order": "MWO-1", "item_code": "M1"}]
+			).is_work_order_reconciliation()
+		)
+		self.assertFalse(
+			self._reco([{"warehouse": "W"}]).is_work_order_reconciliation()
+		)
+		self.assertFalse(self._reco([]).is_work_order_reconciliation())
+
+	def test_approve_work_order_reconciliation_without_item_codes(self):
+		# 37 work-order rows, no Item Code (MAT-RECO-2026-00023): approval goes on.
+		rows = [
+			{
+				"custom_manufacturing_work_order": f"MWO-{i}",
+				"warehouse": "Pre Polish WO",
+			}
+			for i in range(1, 38)
+		]
+		self._reco(rows).submit()
+		self.assertEqual(self.erpnext_calls, ["submit"])
+
+	def test_work_order_reconciliation_skips_stock_validate_posting_and_cancel(self):
+		reco = self._reco(self.WORK_ORDER_ROWS, docstatus=1)
+		reco.validate()
+		reco.on_submit()
+		reco.on_cancel()
+		self.assertEqual(self.erpnext_calls, [])
+
+	def test_normal_reconciliation_posts_and_cancels_through_erpnext(self):
+		reco = self._reco([{"item_code": "M1", "warehouse": "W"}], docstatus=1)
+		reco.on_submit()
+		reco.on_cancel()
+		self.assertEqual(self.erpnext_calls, ["on_submit", "on_cancel"])
 
 	# -- the ERPNext background submit is marked; nothing else is -------------------------------
 
