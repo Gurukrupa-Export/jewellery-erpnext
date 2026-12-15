@@ -215,11 +215,19 @@ doc_events = {
 			# Fills inventory_type / customer from the source batch, so the SLE this row
 			# writes carries a lane instead of NULL. See the module docstring.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.inventory_dimension.set_sales_inventory_type",
+			# After the line above, so the Sales Type decides the lane: Outright is Regular
+			# Stock, Outwork is Customer Goods. Delivery Note only.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.delivery_note.set_row_inventory_dimension",
 		],
 		# C12/CG-T139: entitlement must BLOCK before any SLE exists. before_submit is the only
 		# slot both late enough to see the batch and early enough to stop the movement -- see
 		# validate_customer_gold_entitlement for why validate and on_submit are not.
-		"before_submit": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.validate_customer_gold_entitlement",
+		"before_submit": [
+			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.validate_customer_gold_entitlement",
+			# Outright / Outwork fix the row lane, so name the pieces that are in stock in the
+			# other lane before ERPNext refuses them with its generic message.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.delivery_note.validate_serial_lane",
+		],
 		# C12: a Delivery Note ALWAYS posts stock -- there is no update_stock field on it --
 		# so every submitted DN is a physical fulfilment and gets a customer-gold event.
 		# Delivery Note previously had no on_submit hook at all.
