@@ -47,6 +47,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 GUARD = "jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard"
 MWO_MOD = "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order"
 CO = "jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open"
+REFINERY = "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo"
 MPM = "Manufacturing Plan & Management - T"
 
 
@@ -813,6 +814,8 @@ class TestProblems(_Base):
 		drafts=(),
 		kinds=False,
 		held=None,
+		refinery=(),
+		refinery_left=(),
 	):
 		def _stock_entry(*args, **kwargs):
 			if "outgoing_stock_entry" in (kwargs.get("filters") or {}):
@@ -829,6 +832,8 @@ class TestProblems(_Base):
 			patch(f"{CO}._is_planning_department", return_value=False),
 			patch(f"{CO}._draft_transactions", return_value=list(drafts)),
 			patch(f"{CO}._held_statuses", return_value=dict(held or {})),
+			patch(f"{REFINERY}.refinery_mwo_names", return_value=set(refinery)),
+			patch(f"{REFINERY}.refinery_material_left", return_value=list(refinery_left)),
 			patch(
 				"frappe.get_all",
 				side_effect=_keyed_get_all(
@@ -858,6 +863,32 @@ class TestProblems(_Base):
 		)
 		self.assertIn("MWO-1", problem)
 		self.assertNotIn("MWO-2", problem)
+
+	def test_an_empty_refinery_work_order_in_its_department_does_not_block_close(self):
+		"""A Refinery Work Order never leaves the refinery department and keeps its header at
+		0: once its material is cleared it neither needs planning nor counts as weight."""
+		docs = _docs(
+			mops=[_mop("MOP-R", "MWO-R", gross_wt=5)],
+			mwos=[_mwo("MWO-R", department="Central - T", pointer="MOP-R"), _mwo("MWO-1")],
+		)
+		self.assertEqual(self._problems("Close", docs, refinery={"MWO-R"}), [])
+
+	def test_a_refinery_work_order_holding_material_blocks_close_and_is_not_requestable(self):
+		docs = _docs(
+			mops=[_mop("MOP-R", "MWO-R")],
+			mwos=[_mwo("MWO-R", department="Central - T", pointer="MOP-R")],
+		)
+		problems = self._problems(
+			"Close", docs, refinery={"MWO-R"}, refinery_left=[("MWO-R", 3)], kinds=True
+		)
+		self.assertEqual([kind for kind, _m in problems], [close_open.PROBLEM_REFINERY])
+		self.assertIn("still holds material", problems[0][1])
+		self.assertIn("MWO-R (3 item rows)", problems[0][1])
+		self.assertNotIn(close_open.PROBLEM_REFINERY, close_open.REQUESTABLE_PROBLEMS)
+		# A Hold freezes it as it is.
+		self.assertEqual(
+			self._problems("Hold", docs, refinery={"MWO-R"}, refinery_left=[("MWO-R", 3)]), []
+		)
 
 	def test_draft_work_orders_are_not_checked(self):
 		docs = _docs(mwos=[_mwo("MWO-1", status="Draft", docstatus=0, department=None)])

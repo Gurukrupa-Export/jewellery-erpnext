@@ -594,6 +594,12 @@ class ManufacturingOperation(Document):
 
 	@frappe.whitelist()
 	def create_fg(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+			refuse_refinery_mwo,
+		)
+
+		# A Refinery Work Order carries refinery material, never a finished good.
+		refuse_refinery_mwo(self.manufacturing_work_order, _("Finished Goods"))
 		se_name, _fg_serial = create_manufacturing_entry(self)
 		pmo = frappe.db.get_value(
 			"Manufacturing Work Order",
@@ -4114,6 +4120,16 @@ def get_linked_stock_entries_for_serial_number_creator(
 
 @frappe.whitelist()
 def get_linked_stock_entries(mwo, department):
+	from jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility import (
+		get_viewer_departments,
+		is_viewer_only,
+	)
+
+	# A Department Voucher Viewer may only list stock entries of their own department.
+	if is_viewer_only("Stock Entry"):
+		company = frappe.db.get_value("Manufacturing Work Order", mwo, "company")
+		if not department or get_viewer_departments().get(company) != department:
+			return
 	target_wh = frappe.db.get_value(
 		"Warehouse", {"disabled": 0, "department": department}
 	)
@@ -4520,10 +4536,21 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		out: dict = {}
 		clean_total = 0
 		lossy = []
+		# The server (create_mr_wo_stock_entry) refuses more pcs than the MOP Log
+		# batch balance whenever that balance is positive. A transfer typed with
+		# the wrong count leaves the balance below the transfer's own pcs:
+		# MOP-2612-HST9J8 sent 0.582 ct back in as 18 pcs after it left as 23,
+		# so the balance read 18 while the last transfer said 23, and the popup
+		# offered 23 that the server then rejected. Untouched lines therefore
+		# share the positive balance too, never more than it in total.
+		clean_cap = cint(balance_pcs) if cint(balance_pcs) > 0 else None
 		for tok, rem in lines:
 			t = matched.get(tok)
 			if t and abs(flt(t["qty_change"]) - flt(rem)) <= tolerance:
-				out[tok] = cint(t["pcs_change"])
+				pcs = cint(t["pcs_change"])
+				if clean_cap is not None:
+					pcs = max(0, min(pcs, clean_cap - clean_total))
+				out[tok] = pcs
 				clean_total += out[tok]
 			else:
 				lossy.append((tok, t))
@@ -4545,11 +4572,23 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		balance_pcs = (
 			cint(bal_row.get("pcs_after_transaction_batch_based")) if bal_row else 0
 		)
-		pcs_by_token.update(
-			_allocate_key_pcs(
-				lines, transfer_by_key.get(key) or [], balance_pcs, is_pcs_item
-			)
+		allocated = _allocate_key_pcs(
+			lines, transfer_by_key.get(key) or [], balance_pcs, is_pcs_item
 		)
+		# When these lines hold all the batch's carats, receiving them all must
+		# receive the whole count (create_mr_wo_stock_entry refuses anything
+		# else). Transfer rows can carry fewer pcs than the count -- dummy
+		# MOP-2610-JSX5XZ read 5 against a 4-pc transfer after a receive left
+		# 1 pc behind -- so the rest goes to the largest line; otherwise the
+		# dialog, which caps each line at its offered pcs, could never reach it.
+		if is_pcs_item and balance_pcs > 0 and lines and bal_row:
+			lines_qty = sum(flt(rem) for _tok, rem in lines)
+			batch_qty = flt(bal_row.get("qty_after_transaction_batch_based"))
+			left = balance_pcs - sum(allocated.values())
+			if left > 0 and lines_qty >= batch_qty - tolerance:
+				largest = max(lines, key=lambda line: flt(line[1]))[0]
+				allocated[largest] = allocated.get(largest, 0) + left
+		pcs_by_token.update(allocated)
 
 	rows = []
 	skipped = []
@@ -5013,6 +5052,16 @@ def create_mr_wo_stock_entry(
 	validated_rows = []
 	# sre_actions: list of dicts describing what to do with each SRE post-submit.
 	sre_actions = []
+	# PCS and qty asked for in THIS receive, per D/G (item, batch), with the rows
+	# that asked and the batch's MOP Log count and carats. Two rules use it:
+	# - the pcs total may not exceed the count. Each row's own check compares it
+	#   with the batch's whole count, so two rows of one batch could together take
+	#   more: MOP-2612-HST9J8's MAT-STE-112057 took 23 + 5 against 23 and left the
+	#   count at -5;
+	# - receiving all the carats must receive all the pcs. Otherwise stones stay
+	#   on the count with no carats and the next transfer over-counts: dummy
+	#   MOP-2610-JSX5XZ's MAT-STE-75259 took all 0.35 ct as 3 of 4 pcs.
+	pcs_requested: dict = {}
 	for row in se_data.get("receive_items"):
 		sre_name = row.get("stock_reservation_entry")
 		if not sre_name:
@@ -5210,6 +5259,32 @@ def create_mr_wo_stock_entry(
 						ctx["available_pcs"],
 					)
 				)
+			asked = pcs_requested.setdefault(
+				(sre.item_code, batch_no),
+				{
+					"pcs": 0,
+					"qty": 0.0,
+					"rows": [],
+					"count": cint(ctx["available_pcs"]),
+					"carats": flt(ctx["mop_log_balance_qty"]),
+				},
+			)
+			asked["pcs"] += req_pcs
+			asked["qty"] += req_qty
+			asked["rows"].append(str(row.get("idx") or "?"))
+			if ctx["available_pcs"] and asked["pcs"] > ctx["available_pcs"]:
+				frappe.throw(
+					_(
+						"Rows {0} item {1} batch {2}: Receive PCS {3} in this entry "
+						"exceeds MOP available PCS {4}"
+					).format(
+						", ".join(asked["rows"]),
+						sre.item_code,
+						batch_no,
+						asked["pcs"],
+						ctx["available_pcs"],
+					)
+				)
 
 		# The SRE row being received IS the physical location of this material,
 		# so the source warehouse is read straight off it — exactly what
@@ -5272,6 +5347,30 @@ def create_mr_wo_stock_entry(
 				"full": full,
 			}
 		)
+
+	# All the carats of a batch received -> all its pcs must be received. Checked
+	# after every row is in, since the carats can arrive over several rows. A
+	# count of 0 or below carries no pcs signal and stays unchecked, as above.
+	for (item_code, batch_no), asked in pcs_requested.items():
+		if (
+			asked["count"] > 0
+			and asked["carats"] > tolerance
+			and asked["qty"] >= asked["carats"] - tolerance
+			and asked["pcs"] != asked["count"]
+		):
+			frappe.throw(
+				_(
+					"Rows {0} item {1} batch {2}: receiving all {3} ct must receive "
+					"all {4} pcs (entered {5}). If the count is wrong, correct it first."
+				).format(
+					", ".join(asked["rows"]),
+					item_code,
+					batch_no,
+					round(asked["carats"], precision),
+					asked["count"],
+					asked["pcs"],
+				)
+			)
 
 	# Each row now carries the warehouse of its OWN reservation, so the rows of
 	# one receive can legitimately span warehouses. The header default only

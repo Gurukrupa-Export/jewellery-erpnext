@@ -130,8 +130,8 @@ frappe.ui.form.on("Manufacturing Operation", {
 		if (frm.is_new() || !frm.doc.department || !frm.doc.manufacturing_work_order) {
 			return;
 		}
-		// The closed statuses are decided by can_book_loss alone (CLOSED_STATUSES), so the
-		// list lives in one place.
+		// The statuses (Not Started / WIP) are decided by can_book_loss alone
+		// (BOOKABLE_STATUSES), so the list lives in one place.
 		frappe
 			.call({
 				method: MOP_LOSS_BOOKING_METHOD + ".can_book_loss",
@@ -846,6 +846,25 @@ function open_wo_transfer_dialog(frm, opts) {
 								fieldname: "qty_to_receive",
 								in_list_view: 1,
 								default: 0,
+								// Receiving a stone line's full qty fills in its full pcs.
+								// The server refuses all of a batch's carats with fewer
+								// than all its pcs, so an untouched 0 would only fail.
+								onchange: function () {
+									const row = this.doc;
+									if (
+										row &&
+										row.is_pcs_item &&
+										!flt(row.pcs_to_receive) &&
+										flt(row.qty_to_receive) > 0 &&
+										flt(row.qty_to_receive) >=
+											flt(row.available_to_receive_qty) - 0.0005
+									) {
+										row.pcs_to_receive = row.available_to_receive_pcs || 0;
+										if (this.grid_row) {
+											this.grid_row.refresh_field("pcs_to_receive");
+										}
+									}
+								},
 							},
 							{
 								label: __("PCS to Receive"),

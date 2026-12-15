@@ -1384,6 +1384,9 @@ def _stamp_se_header(se, eir, row, mwo=None):
 	se.employee_ir = eir.name
 	se.custom_eir_operation_row = row.name
 	se.auto_created = 1
+	# Header only, as loss_stock_entry does: the injection targets this department's MFG
+	# warehouse (_resolve_department_warehouse), and a form-built transfer always carries it.
+	se.to_department = eir.department
 	tree_name = row_tree_name(row)
 	if tree_name:
 		se.custom_tree_number = tree_name

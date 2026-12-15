@@ -940,19 +940,13 @@ def _build_combined_loss_se(eir, pending):
 	if manufacturing_order:
 		se.manufacturing_order = manufacturing_order
 
-	# Carry the source batch's customer voucher type onto the SE header so the
-	# scrap batches minted from the produce rows inherit it
-	# (Batch.update_inventory_dimentions reads customer_voucher_type off the SE).
-	# One EIR loss is a single customer context in practice, so the first
-	# customer-owned loss row's batch is authoritative.
-	for entry in pending:
-		if entry["customer"]:
-			voucher_type = frappe.db.get_value(
-				"Batch", entry["row"].batch_no, "custom_customer_voucher_type"
-			)
-			if voucher_type:
-				se.customer_voucher_type = voucher_type
-			break
+	# The SE header's customer_voucher_type is deliberately left blank. With it
+	# blank, Batch.update_inventory_dimentions marks each minted scrap batch from
+	# its own consumed source batch (_source_batch_voucher_type), so repair,
+	# subcontracting and sample scrap keep their mark. Copying a batch's voucher
+	# type onto the header instead made validate_customer_voucher reject every
+	# batch item under "Customer Repair", so one 0.001 g repair-gold loss row
+	# blocked the whole Employee IR Receive.
 
 	for entry in pending:
 		row = entry["row"]

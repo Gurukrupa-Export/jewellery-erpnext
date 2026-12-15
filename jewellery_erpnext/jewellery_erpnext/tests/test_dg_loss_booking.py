@@ -276,9 +276,26 @@ class TestOperationBlockReason(_NoDB):
 	def test_department_not_enabled(self):
 		self.assertIn("not enabled", self._reason(enabled=False))
 
-	def test_finished_operation(self):
-		for status in ("Finished", "Revert", "Hold"):
-			self.assertIn(status, self._reason(status=status))
+	def test_not_started_and_wip_can_book(self):
+		for status in ("Not Started", "WIP"):
+			self.assertIsNone(self._reason(status=status), status)
+
+	def test_every_other_status_refused(self):
+		for status in (
+			"On Hold",
+			"QC Pending",
+			"QC Completed",
+			"Finished",
+			"Revert",
+			"Hold",
+		):
+			reason = self._reason(status=status)
+			self.assertIsNotNone(reason, status)
+			self.assertIn(status, reason)
+			self.assertIn("Not Started or WIP", reason)
+
+	def test_blank_status_refused(self):
+		self.assertIsNotNone(self._reason(status=None))
 
 	def test_not_the_current_operation(self):
 		self.assertIn("not the current operation", self._reason(current="MOP-2"))
@@ -770,6 +787,11 @@ class TestGuardLossEntryCancel(_NoDB):
 
 	def test_current_operation_cancels_and_flags_the_entry(self):
 		doc = self._guard()
+		self.assertTrue(doc.flags[mlb.LOSS_ENTRY_FLAG])
+
+	def test_qc_pending_current_operation_still_cancels(self):
+		# Booked while WIP, then sent to QC: the balance is still on the operation.
+		doc = self._guard(status="QC Pending")
 		self.assertTrue(doc.flags[mlb.LOSS_ENTRY_FLAG])
 
 	def test_finished_operation_refused(self):

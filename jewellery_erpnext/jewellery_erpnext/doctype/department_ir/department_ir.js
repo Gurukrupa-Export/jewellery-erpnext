@@ -8,8 +8,14 @@ frappe.ui.form.on("Department IR", {
 	onload(frm) {
 		frm.fields_dict["department_ir_operation"].grid.add_new_row = false;
 		$(frm.fields_dict["department_ir_operation"].grid.wrapper).find(".grid-add-row").hide();
+		if (frm.is_new()) fill_dir_default_manufacturer(frm);
+	},
+	manufacturer(frm) {
+		fill_dir_default_manufacturer(frm);
 	},
 	async validate(frm) {
+		// Before the form's mandatory check, which would otherwise stop a blank Manufacturer.
+		await fill_dir_default_manufacturer(frm);
 		await validate_department_ir_wo_limit(frm);
 	},
 	setup: function (frm) {
@@ -341,4 +347,16 @@ function set_single_destination_process(frm) {
 					}
 				});
 		});
+}
+
+// Manufacturer is mandatory and names the document. Fill a blank one on a draft from the user's
+// session default, else the site's only Manufacturer (same rule as the server's before_insert).
+async function fill_dir_default_manufacturer(frm) {
+	if (frm.doc.docstatus !== 0 || frm.doc.manufacturer) return;
+	const manufacturer = await frappe.xcall(
+		"jewellery_erpnext.jewellery_erpnext.customization.utils.default_manufacturer.get_default_manufacturer"
+	);
+	if (manufacturer && !frm.doc.manufacturer) {
+		await frm.set_value("manufacturer", manufacturer);
+	}
 }

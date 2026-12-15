@@ -348,8 +348,14 @@ class TestPreflightTripwire(_PreflightCase):
 			"company_address": "self.get('billing_address')",
 			"fetch_payment_terms_template": "not self.get('ignore_default_payment_terms_template')",
 			"ignore_permissions": "self.flags.ignore_permissions",
+			# Added by ERPNext 16.63; the refinery PO never sets a contact person, so the
+			# replay's default (None) matches.
+			"contact_person": "self.get('contact_person')",
 		},
 	}
+
+	#: Keywords older ERPNext versions (before 16.63) do not pass yet.
+	KEYWORDS_ADDED_LATER = {"contact_person"}
 
 	#: Fields of the refinery PO that feed that call; create_external_refining_po must leave
 	#: them unset for the replay's defaults (None / True) to match.
@@ -359,6 +365,7 @@ class TestPreflightTripwire(_PreflightCase):
 		"dispatch_address",
 		"billing_address",
 		"ignore_default_payment_terms_template",
+		"contact_person",
 	}
 
 	def test_set_missing_values_still_makes_the_replayed_call(self):
@@ -367,12 +374,21 @@ class TestPreflightTripwire(_PreflightCase):
 		)
 		self.assertEqual(len(calls), 1, "expected exactly one _get_party_details call")
 		call = calls[0]
+		keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
+		expected = self.EXPECTED_SET_MISSING_VALUES_CALL
+		missing_later = self.KEYWORDS_ADDED_LATER - set(keywords)
+		if missing_later:
+			expected = {
+				"args": expected["args"],
+				"keywords": {
+					k: v
+					for k, v in expected["keywords"].items()
+					if k not in missing_later
+				},
+			}
 		self.assertEqual(
-			{
-				"args": [ast.unparse(a) for a in call.args],
-				"keywords": {k.arg: ast.unparse(k.value) for k in call.keywords},
-			},
-			self.EXPECTED_SET_MISSING_VALUES_CALL,
+			{"args": [ast.unparse(a) for a in call.args], "keywords": keywords},
+			expected,
 		)
 
 	def test_buying_controller_calls_the_function_the_preflight_imports(self):
@@ -389,8 +405,10 @@ class TestPreflightTripwire(_PreflightCase):
 			"shipping_address",
 			"dispatch_address",
 			"company_address",
+			"contact_person",  # ERPNext 16.63+
 		):
-			self.assertIsNone(signature.parameters[omitted].default, omitted)
+			if omitted in signature.parameters:
+				self.assertIsNone(signature.parameters[omitted].default, omitted)
 
 	def test_erpnext_still_checks_select_on_the_template_by_name(self):
 		# _denied_po_tax_template reads require_permission's doctype/name locals.

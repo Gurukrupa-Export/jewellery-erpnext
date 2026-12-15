@@ -9,24 +9,24 @@ frappe.ui.form.on("Delivery Note", {
 		get_sales_type(frm);
 	},
 	// onload_post_render: function(frm) {
-    //     // or use refresh / after_save depending on your need
-    //     (frm.doc.items || []).forEach(row => {
-    //         if (row.so_detail && !row.custom_bom) {
-    //             frappe.call({
-    //                 method: "jewellery_erpnext.jewellery_erpnext.doctype.customer_approval.customer_approval.get_bom_no",
-    //                 args: {
-    //                     so_detail: row.so_detail
-    //                 },
-    //                 callback: function(r) {
-    //                     if (r.message) {
-    //                         frappe.model.set_value(row.doctype,row.name,"custom_bom",r.message.name);
+	//     // or use refresh / after_save depending on your need
+	//     (frm.doc.items || []).forEach(row => {
+	//         if (row.so_detail && !row.custom_bom) {
+	//             frappe.call({
+	//                 method: "jewellery_erpnext.jewellery_erpnext.doctype.customer_approval.customer_approval.get_bom_no",
+	//                 args: {
+	//                     so_detail: row.so_detail
+	//                 },
+	//                 callback: function(r) {
+	//                     if (r.message) {
+	//                         frappe.model.set_value(row.doctype,row.name,"custom_bom",r.message.name);
 	// 						// frappe.model.set_value(row.doctype,row.name,"weight_per_unit",r.message.gross_weight);
-    //                     }
-    //                 }
-    //             });
-    //         }
-    //     });
-    // }
+	//                     }
+	//                 }
+	//             });
+	//         }
+	//     });
+	// }
 });
 
 frappe.ui.form.on("Delivery Note Item", {
@@ -1103,12 +1103,9 @@ frappe.ui.form.on("Delivery Note Item", {
 		dialog.show();
 		dialog.$wrapper.find(".modal-dialog").css("max-width", "90%");
 	},
-	
 });
-	
+
 ///////////////////////////////////////////////////
-
-
 
 ///////////////////////////////////////////////////////////////////////////////
 let edit_bom_documents = (
@@ -1149,15 +1146,7 @@ let edit_bom_documents = (
 			},
 		});
 	} else {
-		set_edit_bom_details(
-			doc,
-			dialog,
-			metal_data,
-			diamond_data,
-			gemstone_data,
-			finding_data,
-			other_data
-		);
+		set_edit_bom_details(doc, dialog, metal_data, diamond_data, gemstone_data, finding_data, other_data);
 	}
 };
 
@@ -1345,10 +1334,7 @@ let set_edit_bom_details = (
 	dialog.set_value("diamond_weight", doc.diamond_weight || 0);
 	dialog.set_value("gemstone_weight", doc.gemstone_weight || 0);
 	if (dialog.get_value("sale_key"))
-		dialog.set_value(
-			"saleAmount",
-			dialog.get_value("sale_amount") / dialog.get_value("sale_key")
-		);
+		dialog.set_value("saleAmount", dialog.get_value("sale_amount") / dialog.get_value("sale_key"));
 };
 
 function scan_api_call(input, callback) {
@@ -1402,7 +1388,7 @@ let add_row = (serial_no, frm, row) => {
 					new_row.bom = bom.name;
 					frappe.model.set_value(new_row.doctype, new_row.name, "bom", bom.name);
 					refresh_field("items");
-					frm.trigger("item_code", new_row.doctype, new_row.name);
+					// frm.trigger() is script_manager.trigger(), so one call is enough.
 					frm.script_manager.trigger("item_code", new_row.doctype, new_row.name);
 					row = new_row;
 					resolve(new_row);
