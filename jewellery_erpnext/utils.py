@@ -827,7 +827,7 @@ def finalize_grouped(grouped, concat_keys):
 
 
 def group_aggregate_with_concat(
-	items, group_keys, sum_keys, concat_keys, exclude_keys=[]
+	items, group_keys, sum_keys, concat_keys, exclude_keys=None
 ):
 	"""
 	Group items based on specified keys, sum numerical fields, and concatenate values.
@@ -842,6 +842,7 @@ def group_aggregate_with_concat(
 	Returns:
 	        list[dict]: Aggregated and grouped items, with inconsistent items separated.
 	"""
+	exclude_keys = exclude_keys or []
 	grouped = defaultdict(lambda: {sk: 0 for sk in sum_keys})
 	non_grouped = []
 
@@ -897,10 +898,11 @@ def get_serial_bom(serial_no):
 	"""
 	if not serial_no:
 		return None
-	return frappe.db.get_value("Serial No", serial_no, "custom_bom_no") or frappe.db.exists(
+	return frappe.db.get_value(
+		"Serial No", serial_no, "custom_bom_no"
+	) or frappe.db.exists(
 		"BOM", {"tag_no": serial_no, "bom_type": "Finish Goods", "docstatus": 1}
 	)
-
 
 
 def get_repair_order_design_bom(order_form_type, order_form_id):
@@ -938,5 +940,7 @@ def is_purchase_order_repair(sales_order_item):
 	"""
 	return bool(
 		sales_order_item
-		and frappe.db.get_value("Sales Order Item", sales_order_item, "custom_po_details")
+		and frappe.db.get_value(
+			"Sales Order Item", sales_order_item, "custom_po_details"
+		)
 	)
