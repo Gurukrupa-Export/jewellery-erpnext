@@ -115,7 +115,11 @@ def stock_reconciliation():
 
 
 def create_stock_reconciliation(stock):
-	items = frappe.get_doc("Stock Reconciliation template Item", {"parent": stock.name})
+	from jewellery_erpnext.utils import get_doc_values
+
+	items = get_doc_values(
+		"Stock Reconciliation template Item", {"parent": stock.name}, ["warehouse", "purpose"]
+	)
 	stock_reconciliation_doc = frappe.get_doc(
 		{
 			"doctype": "Stock Reconciliation",
