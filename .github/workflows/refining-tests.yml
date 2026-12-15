@@ -63,6 +63,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_c01_planned_counters
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_snc_mop_log_sync_lock
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_multi_counter_prelock
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_eir_side_counter_naming
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_shard_stock_entry_naming
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_reshard_gurukrupa_naming
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_submission_queue_dedup

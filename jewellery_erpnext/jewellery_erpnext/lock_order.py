@@ -378,27 +378,39 @@ def document_naming_rule_for_doc(doc):
 	``None`` — pre-locking must never break a submit.
 	"""
 	try:
-		from frappe.utils import evaluate_filters
-
-		rules = frappe.cache_manager.get_doctype_map(
-			"Document Naming Rule",
-			doc.doctype,
-			filters={"document_type": doc.doctype, "disabled": 0},
-			order_by="priority desc",
-		)
-		for d in rules:
-			rule = frappe.get_cached_doc("Document Naming Rule", d.name)
-			if rule.conditions and not evaluate_filters(
-				doc,
-				[
-					(rule.document_type, c.field, c.condition, c.value)
-					for c in rule.conditions
-				],
-			):
-				continue
-			return rule.name
+		return matching_document_naming_rule(doc)
 	except Exception:
 		return None
+
+
+def matching_document_naming_rule(doc):
+	"""The name of the active Document Naming Rule frappe's ``set_new_name`` will apply to
+	``doc``, or ``None`` when no rule matches. Unlike :func:`document_naming_rule_for_doc` a
+	failure raises: a caller that MINTS from the answer must never fall back to a different
+	counter than frappe would use.
+
+	Same walk as ``set_naming_from_document_naming_rule`` + ``DocumentNamingRule.apply``:
+	enabled rules for the doctype by priority, the first whose conditions all hold.
+	"""
+	from frappe.utils import evaluate_filters
+
+	rules = frappe.cache_manager.get_doctype_map(
+		"Document Naming Rule",
+		doc.doctype,
+		filters={"document_type": doc.doctype, "disabled": 0},
+		order_by="priority desc",
+	)
+	for d in rules:
+		rule = frappe.get_cached_doc("Document Naming Rule", d.name)
+		if rule.conditions and not evaluate_filters(
+			doc,
+			[
+				(rule.document_type, c.field, c.condition, c.value)
+				for c in rule.conditions
+			],
+		):
+			continue
+		return rule.name
 	return None
 
 
@@ -468,6 +480,20 @@ def _mints_new_name(doc):
 	return not name or str(name).startswith("new-")
 
 
+#: frappe.flags key holding the active side counter while an Employee IR Receive numbers its
+#: Stock Entries on a side connection (``side_counter_naming.receive_scope``).
+SIDE_COUNTER_SCOPE_FLAG = "eir_side_counter"
+
+
+def numbered_on_side_counter(doc):
+	"""True for a Stock Entry inside an active side-counter scope: the ``before_insert`` hook
+	numbers it on a side connection, so this transaction never takes its counter row."""
+	return (
+		getattr(doc, "doctype", None) == "Stock Entry"
+		and frappe.flags.get(SIDE_COUNTER_SCOPE_FLAG) is not None
+	)
+
+
 def preallocate_series_for_docs(*docs):
 	"""Pre-acquire the naming-counter lock (canonical position 2) for each given
 	doc/new_doc, before any Bin lock is taken.
@@ -503,6 +529,13 @@ def preallocate_series_for_docs(*docs):
 	dnr_names = set()
 	for d in docs:
 		if d is None:
+			continue
+		if numbered_on_side_counter(d):
+			# Inside an Employee IR Receive with side-counter naming on: this Stock Entry, and
+			# every one the cascade mints after it, takes its number on a side connection that
+			# commits at once, so no counter row is ever taken in this transaction and there is
+			# nothing to cover. Pinning it here would hold the shared row until commit, which
+			# is exactly what side-counter naming removes.
 			continue
 		dnr = document_naming_rule_for_doc(d)
 		if dnr:
