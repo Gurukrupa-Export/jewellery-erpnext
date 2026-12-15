@@ -23,6 +23,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.material_request.utils.be
 from jewellery_erpnext.jewellery_erpnext.customization.material_request.utils.prefetch import (
 	mri_warehouse_map,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
+	refuse_customer_grade_diamond,
+)
 
 
 def _get_default_gemstone_item(manufacturer):
@@ -1445,10 +1448,13 @@ def validate_customer_diamond_grade(doc, method=None):
 	order = frappe.db.get_value(
 		"Parent Manufacturing Order",
 		pmo,
-		["is_customer_diamond", "diamond_grade"],
+		["is_customer_diamond", "diamond_grade", "sales_type"],
 		as_dict=True,
 	)
 	doc.custom_diamond_substitution_by = None
+	# OR08/HY06: a company-diamond Outright or Hybrid order may not reserve a Customer Diamond
+	# Quality grade. No substitution approval lifts this: it is the wrong owner's stone class.
+	refuse_customer_grade_diamond(order, doc.get("items") or [], pmo_name=pmo)
 	if not order or not order.is_customer_diamond or not order.diamond_grade:
 		return
 

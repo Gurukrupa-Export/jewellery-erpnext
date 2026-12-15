@@ -89,10 +89,10 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			patch.object(
 				snc,
 				"get_batch_qty",
-				side_effect=lambda batch_no, warehouse, item_code: consumable.get(
-					(batch_no, warehouse), 0
-				)
-				- reserved.get((batch_no, warehouse), 0),
+				side_effect=lambda batch_no, warehouse, item_code: (
+					consumable.get((batch_no, warehouse), 0)
+					- reserved.get((batch_no, warehouse), 0)
+				),
 			)
 		)
 
@@ -381,9 +381,7 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			patch.object(snc, "_get_item_purity", return_value=91.75)
 		)
 		# 24KT -> 22KT is one item group (Metal); the group check reads no DB here.
-		self.stack.enter_context(
-			patch.object(snc, "_item_group", return_value="Metal - V")
-		)
+		self.stack.enter_context(patch.object(snc, "_item_class", return_value="M"))
 		self.stack.enter_context(patch.object(snc, "_submit_consuming_stock_entry"))
 		self.stack.enter_context(
 			patch.object(snc, "snc_settlement_conversion", return_value=nullcontext())
@@ -507,9 +505,7 @@ class TestSNCSplitBatches(IntegrationTestCase):
 		self.stack.enter_context(
 			patch.object(snc, "_get_item_purity", return_value=91.75)
 		)
-		self.stack.enter_context(
-			patch.object(snc, "_item_group", return_value="Metal - V")
-		)
+		self.stack.enter_context(patch.object(snc, "_item_class", return_value="M"))
 		self.stack.enter_context(patch.object(snc, "_submit_consuming_stock_entry"))
 		self.stack.enter_context(
 			patch.object(snc, "snc_settlement_conversion", return_value=nullcontext())
