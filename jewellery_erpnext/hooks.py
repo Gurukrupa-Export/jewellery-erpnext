@@ -83,6 +83,7 @@ doctype_js = {
 	"Purchase Receipt": "public/js/doctype_js/purchase_receipt.js",
 	"Purchase Invoice": "public/js/doctype_js/purchase_invoice.js",
 	"Supplier Quotation": "public/js/doctype_js/supplier_quotation.js",
+	"Stock Reconciliation": "public/js/doctype_js/stock_reconciliation.js",
 	"Payment Entry": "public/js/doctype_js/payment_entry.js",
 	"Warehouse": "public/js/doctype_js/warehouse.js",
 }
@@ -281,6 +282,9 @@ doc_events = {
 			# self.items wholesale, and because the six fields are allow_on_submit = 0.
 			"jewellery_erpnext.jewellery_erpnext.customization.utils.material_weights.set_material_totals",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.validate_material_request_warehouses",
+			# Orange note when a WORK ORDER transfer's pcs differ from the Make Receive that
+			# just took the same carats back (MOP-2612-HST9J8). Warns only, never blocks.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.warn_pcs_differs_from_last_receive",
 			# Per-role Stock Entry Type whitelist. Fires only on a direct user save of
 			# the Stock Entry itself, never on the dozen cascades that mint one from
 			# another doctype's lifecycle -- see the module docstring.
@@ -507,17 +511,29 @@ doc_events = {
 	},
 	"Stock Reconciliation": {
 		"validate": [
+			# Empty Department -> the current user's Employee department.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_department_from_employee",
+			# Refuse while a transit transfer from / into one of its departments awaits receipt.
+			# On validate, not before_submit: the user sees it on Save, and a submit of more than
+			# 100 rows (queued by ERPNext) fails before it is queued, not in the background job.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_pending_transit",
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_department",
-			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_transit_warehouse_empty",
+			# Item Group summary, pure weight, signed Stock Comparison difference and its totals.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_reconciliation_summaries",
 		],
 		"before_save": [_EOD_LOCK_VALIDATOR, _RECON_WINDOW_RECON_VALIDATOR],
-		"before_submit": [_EOD_LOCK_VALIDATOR, _RECON_WINDOW_RECON_VALIDATOR],
+		"before_submit": [
+			_EOD_LOCK_VALIDATOR,
+			_RECON_WINDOW_RECON_VALIDATOR,
+		],
 		"before_cancel": _EOD_LOCK_VALIDATOR,
 		# Reverses the custody event a Customer Gold revaluation wrote. ERPNext already
 		# reverses the stock value and the GL on cancel; without this the ledger kept the
 		# event, overstating the liability the settlement JE is computed from. A no-op for
 		# every Stock Reconciliation that wrote no customer gold events.
 		"on_cancel": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
+		# Submits the draft Child Stock Reconcilations of this Stock Reconciliation.
+		"on_submit": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.submit_child_reconciliations",
 	},
 	"Payment Entry": {
 		"on_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.payment_entry.on_submit",
@@ -589,7 +605,10 @@ scheduler_events = {
 	},
 	# Hourly cleanup: auto-releases any EOD sync lock that outlived its 2-hour window.
 	"hourly": [
-		"jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock.release_expired_eod_sync_lock"
+		"jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock.release_expired_eod_sync_lock",
+		# Puts back the workflow state of a Stock Reconciliation whose background submit never
+		# finished (worker killed / restarted): Draft, yet labelled submitted.
+		"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.heal_stuck_submissions",
 	],
 }
 

@@ -73,6 +73,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_warehouse_filters
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_customer_gold_receipt
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_make_receive_entry_mop_cap
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_make_receive_pcs_after_return
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_fg_serial_bom_weights
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_customer_gold_rate
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_tracking_bom_security
@@ -132,3 +133,6 @@ jobs:
           # PMO customer-goods ownership on Material Requests and Stock Entry rows. Pure-logic.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pmo_customer_goods_material_requests
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_entry_customer_ownership_guard
+          # Stock Reconciliation: Item Group summary, +/- difference, pure weight, transit check on
+          # save, employee warehouse fetch, child auto-submit, approval failure handling. Pure-logic.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_reconciliation_enhancements

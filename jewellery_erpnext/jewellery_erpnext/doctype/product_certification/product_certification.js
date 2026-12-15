@@ -407,6 +407,12 @@ frappe.ui.form.on("Product Details", {
 				// Overwritten on a tree change, like the serial_no and work order triggers:
 				// a different tree means a different weight.
 				frappe.model.set_value(cdt, cdn, "total_weight", r.message.total_weight || 0);
+				// A tree row is not a serial row. A row first filled from a serial (Hall Marking,
+				// then switched to Fire Assy) kept that serial's tag no and customer
+				// (CRT-2026-00179 row 1: TNCU0085 on a company casting tree).
+				["serial_no", "jwelex_tag_no", "ref_customer"].forEach((field) => {
+					if (d[field]) frappe.model.set_value(cdt, cdn, field, null);
+				});
 			},
 		});
 	},

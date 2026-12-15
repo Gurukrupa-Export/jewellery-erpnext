@@ -142,4 +142,7 @@ jewellery_erpnext.patches.backfill_customer_gold_gl_narration #2026-11-17 Custom
 jewellery_erpnext.patches.set_customer_gold_rate_precision_3 #2026-11-25 Customer Gold rate fields at 3 decimals
 jewellery_erpnext.patches.add_ref_customer_fields
 jewellery_erpnext.patches.restore_missing_perf_indexes
+jewellery_erpnext.patches.add_stock_reconciliation_summary_fields #2026-11-17 Stock Reconciliation item group summary, pure weight and +/- difference fields
+jewellery_erpnext.patches.stock_reconciliation_employee_raw_material #2026-12-11 Stock Reconciliation: Main Slip -> Employee Raw Material, pure weight moves into the Item Group summary
+jewellery_erpnext.patches.stock_reconciliation_item_code_optional_for_work_orders #2026-12-11 Stock Reconciliation Item: Item Code not mandatory on work-order rows
 jewellery_erpnext.patches.ensure_read_path_indexes

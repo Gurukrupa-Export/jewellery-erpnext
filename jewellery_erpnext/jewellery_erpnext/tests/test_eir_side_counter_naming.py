@@ -481,9 +481,12 @@ class TestReceiveWiring(_SCNTestCase):
 		self.assertEqual(doc.flags.planned_stock_entry_types, (PL,))
 
 	def test_s6_2_with_side_naming_no_counter_is_pinned_and_bins_still_are(self):
+		# The scope only exists when the site config switches side naming on, and the plan is
+		# read from that config (the early take_receive_prelocks runs before the scope opens).
 		frappe.flags[scn.SCOPE_FLAG] = MagicMock()
 		doc = self._receive()
-		calls = self._run(doc, (PL,))
+		with patch.dict(frappe.conf, {scn.CONFIG_KEY: 1}):
+			calls = self._run(doc, (PL,))
 		self.assertEqual(calls, ["tree", "tree", "bins", "loss"])
 		self.assertEqual(doc.flags.planned_stock_entry_types, ())
 		# The empty plan is recorded, so an entry frappe still names is taken NOWAIT.

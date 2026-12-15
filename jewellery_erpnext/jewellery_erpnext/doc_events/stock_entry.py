@@ -902,6 +902,78 @@ def validate_metal_properties(doc):
 		frappe.throw(_("{0}").format(combined_error_msg))
 
 
+def warn_pcs_differs_from_last_receive(self, method=None):
+	"""Warn (never block) when a WORK ORDER transfer sends stones back in with a
+	different count from the Make Receive that just took the same carats out.
+
+	MOP-2612-HST9J8: MAT-STE-112050 took 0.582 ct of D-NT-RO-4-+7.5-8 / I173P
+	back as 23 pcs, and MAT-STE-112051, one minute later, sent the same 0.582 ct
+	in as 18. Nothing said so, and the work order's pcs count stayed 5 short
+	until Make Receive refused the real 23. Transfers are not blocked on pcs
+	(10 Dec decision: users correct counts on the transfer back), so this only
+	shows the earlier count next to the new one.
+	"""
+	if self.get("stock_entry_type") != "Material Transfer (WORK ORDER)":
+		return
+	for row in self.get("items") or []:
+		item_code = row.get("item_code") or ""
+		work_order = row.get("custom_manufacturing_work_order") or self.get(
+			"manufacturing_work_order"
+		)
+		if item_code[:1] not in ("D", "G") or not row.get("batch_no") or not work_order:
+			continue
+		last = frappe.db.sql(
+			"""
+			SELECT l.voucher_no, l.pcs_change
+			FROM `tabMOP Log` l
+			INNER JOIN `tabStock Entry` se ON se.name = l.voucher_no
+			WHERE l.voucher_type = 'Stock Entry'
+			  AND l.is_cancelled = 0
+			  AND l.manufacturing_work_order = %(mwo)s
+			  AND l.item_code = %(item)s
+			  AND l.batch_no = %(batch)s
+			  AND l.qty_change < 0
+			  AND ABS(ABS(l.qty_change) - %(qty)s) <= 0.0005
+			  AND se.docstatus = 1
+			  AND se.stock_entry_type = 'Material Receive (WORK ORDER)'
+			  AND se.name != %(name)s
+			ORDER BY l.creation DESC
+			LIMIT 1
+			""",
+			{
+				"mwo": work_order,
+				"item": item_code,
+				"batch": row.batch_no,
+				"qty": flt(row.get("qty")),
+				"name": self.name or "",
+			},
+			as_dict=True,
+		)
+		if not last or not isinstance(last[0], dict):
+			continue
+		received_pcs = abs(cint(last[0].get("pcs_change")))
+		sending_pcs = cint(row.get("pcs") or 0)
+		if received_pcs != sending_pcs:
+			frappe.msgprint(
+				_(
+					"Row {0} {1} batch {2}: {3} took this {4} ct back as {5} pcs; "
+					"this transfer sends {6}. Check the count before you submit."
+				).format(
+					row.idx,
+					item_code,
+					row.batch_no,
+					last[0].get("voucher_no"),
+					# round(), not flt(x, 3): flt with a precision reads the rounding
+					# method from System Settings, which a validate hook need not do.
+					round(flt(row.get("qty")), 3),
+					received_pcs,
+					sending_pcs,
+				),
+				title=_("Pcs differ from the last receive"),
+				indicator="orange",
+			)
+
+
 def validate_material_request_warehouses(self, method=None):
 	"""A Stock Entry mapped from a Material Request does not own its warehouse routing.
 
@@ -1196,16 +1268,34 @@ def sync_mop_log_for_stock_entry(self, is_cancelled=False):
 	resubmit / replay do not create duplicates.
 	"""
 	if is_cancelled:
-		frappe.db.sql(
-			"""
-			UPDATE `tabMOP Log`
-			SET is_cancelled = 1
-			WHERE voucher_type = 'Stock Entry'
-			  AND voucher_no = %s
-			  AND is_cancelled = 0
-			""",
-			(self.name,),
-		)
+		# Read this voucher's rows first (plain read; they were all written by its own submit,
+		# and the cancel holds the Stock Entry) and flip them by primary key. A voucher-filtered
+		# UPDATE has no index to use on production: it scanned and locked every MOP Log row of
+		# the site until the cancel committed (lock_order RULE E) -- on every Stock Entry
+		# cancel, including those an Employee / Department IR cancel makes after its
+		# current-operation lock block.
+		names = [
+			r[0]
+			for r in frappe.db.sql(
+				"""
+				SELECT name FROM `tabMOP Log`
+				WHERE voucher_type = 'Stock Entry'
+				  AND voucher_no = %s
+				  AND is_cancelled = 0
+				""",
+				(self.name,),
+			)
+		]
+		if names:
+			frappe.db.sql(
+				"""
+				UPDATE `tabMOP Log`
+				SET is_cancelled = 1
+				WHERE name IN %(names)s
+				  AND is_cancelled = 0
+				""",
+				{"names": sorted(names)},
+			)
 		return
 
 	# Nothing to sync unless at least one row is MOP-bound; skip the snapshot query
