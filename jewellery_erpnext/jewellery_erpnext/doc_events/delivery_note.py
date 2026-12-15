@@ -6,6 +6,50 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice import (
 	set_gst_details,
 )
 
+# Sales Type -> the inventory lane every row of the Delivery Note is booked in.
+SALES_TYPE_INVENTORY_TYPE = {
+	"Outright": "Regular Stock",
+	"Outwork": "Customer Goods",
+}
+
+
+def set_row_inventory_dimension(self, method=None):
+	"""Lock each row's Source Inventory Type / Source Customer to the Sales Type.
+
+	Outright books Regular Stock, Outwork books Customer Goods. Any other Sales Type is
+	left exactly as ``set_sales_inventory_type`` resolved it. Runs after that hook, so the
+	Sales Type wins over whatever the batch or the row held, and the user's edit is undone.
+
+	The customer travels only with Customer Goods (``row_ownership`` rule 2): a Regular
+	Stock row carries no customer, so it still matches the serial's last inward entry.
+	"""
+	if self.docstatus > 1:
+		return
+
+	inventory_type = SALES_TYPE_INVENTORY_TYPE.get(self.get("sales_type"))
+	rows = self.get("items") or []
+	if not inventory_type or not rows:
+		return
+
+	meta = frappe.get_meta(rows[0].doctype)
+	if not meta.has_field("inventory_type"):
+		return
+
+	customer = self.customer if inventory_type == "Customer Goods" else None
+	mirror = bool(self.get("is_internal_customer")) and meta.has_field(
+		"to_inventory_type"
+	)
+
+	for row in rows:
+		row.set("inventory_type", inventory_type)
+		if meta.has_field("customer"):
+			row.set("customer", customer)
+		# Same mirror ``set_sales_inventory_type`` keeps for an internal-customer transfer.
+		if mirror and row.get("target_warehouse"):
+			row.set("to_inventory_type", inventory_type)
+			if meta.has_field("to_customer"):
+				row.set("to_customer", customer)
+
 
 def validate(self, method):
 	bom_cache = {}

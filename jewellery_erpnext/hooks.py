@@ -215,6 +215,9 @@ doc_events = {
 			# Fills inventory_type / customer from the source batch, so the SLE this row
 			# writes carries a lane instead of NULL. See the module docstring.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.inventory_dimension.set_sales_inventory_type",
+			# After the line above, so the Sales Type decides the lane: Outright is Regular
+			# Stock, Outwork is Customer Goods. Delivery Note only.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.delivery_note.set_row_inventory_dimension",
 		],
 		# C12/CG-T139: entitlement must BLOCK before any SLE exists. before_submit is the only
 		# slot both late enough to see the batch and early enough to stop the movement -- see

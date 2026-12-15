@@ -2,11 +2,16 @@ frappe.ui.form.on("Delivery Note", {
 	onload_post_render(frm) {
 		filter_customer(frm);
 	},
+	refresh(frm) {
+		lock_row_inventory_dimension(frm);
+	},
 	sales_type(frm) {
 		filter_customer(frm);
+		set_row_inventory_dimension(frm);
 	},
 	customer(frm) {
 		get_sales_type(frm);
+		set_row_inventory_dimension(frm);
 	},
 	// onload_post_render: function(frm) {
 	//     // or use refresh / after_save depending on your need
@@ -29,7 +34,36 @@ frappe.ui.form.on("Delivery Note", {
 	// }
 });
 
+// Outright books Regular Stock, Outwork books Customer Goods (the customer travels only
+// with Customer Goods). Any other Sales Type is left alone. The server sets the same values
+// on save, so this only makes the form show them straight away.
+const SALES_TYPE_INVENTORY_TYPE = {
+	Outright: "Regular Stock",
+	Outwork: "Customer Goods",
+};
+
+function lock_row_inventory_dimension(frm) {
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	if (!grid) return;
+	["inventory_type", "customer"].forEach((fieldname) => {
+		grid.update_docfield_property(fieldname, "read_only", 1);
+	});
+}
+
+function set_row_inventory_dimension(frm) {
+	const inventory_type = SALES_TYPE_INVENTORY_TYPE[frm.doc.sales_type];
+	if (!inventory_type) return;
+	const customer = inventory_type === "Customer Goods" ? frm.doc.customer : "";
+	(frm.doc.items || []).forEach((row) => {
+		frappe.model.set_value(row.doctype, row.name, "inventory_type", inventory_type);
+		frappe.model.set_value(row.doctype, row.name, "customer", customer);
+	});
+}
+
 frappe.ui.form.on("Delivery Note Item", {
+	items_add(frm) {
+		set_row_inventory_dimension(frm);
+	},
 	custom_edit_bom: function (frm, cdt, cdn) {
 		var row = locals[cdt][cdn];
 		// console.log("hiii",row);
