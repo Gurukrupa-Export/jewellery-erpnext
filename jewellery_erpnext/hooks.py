@@ -606,6 +606,19 @@ permission_query_conditions = {
 	# filters in one place -- the link search runs through frappe.get_list. Types with
 	# no roles listed stay visible to everyone.
 	"Stock Entry Type": "jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_type.get_permission_query_conditions",
+	# Department Voucher Viewer: users whose only read on these vouchers comes from that role
+	# see the vouchers their own department took part in. No-op for everyone else.
+	"Department IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.department_ir_query_conditions",
+	"Employee IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.employee_ir_query_conditions",
+	"Stock Entry": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.stock_entry_query_conditions",
+}
+
+# Same rule for a single document (form, API, print). Frappe hooks can only deny, so this
+# narrows the read the Department Voucher Viewer role grants and returns True for all others.
+has_permission = {
+	"Department IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.has_permission",
+	"Employee IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.has_permission",
+	"Stock Entry": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.has_permission",
 }
 
 override_whitelisted_methods = {

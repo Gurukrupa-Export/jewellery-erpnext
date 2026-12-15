@@ -4011,6 +4011,16 @@ def get_linked_stock_entries_for_serial_number_creator(
 
 @frappe.whitelist()
 def get_linked_stock_entries(mwo, department):
+	from jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility import (
+		get_viewer_departments,
+		is_viewer_only,
+	)
+
+	# A Department Voucher Viewer may only list stock entries of their own department.
+	if is_viewer_only("Stock Entry"):
+		company = frappe.db.get_value("Manufacturing Work Order", mwo, "company")
+		if not department or get_viewer_departments().get(company) != department:
+			return
 	target_wh = frappe.db.get_value(
 		"Warehouse", {"disabled": 0, "department": department}
 	)
