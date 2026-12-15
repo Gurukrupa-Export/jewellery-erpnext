@@ -1627,6 +1627,16 @@ class TestChildReconciliationFollowsParent(_Base):
 		self.assertEqual(sr.reconciliation_status("", 1), "Submitted")
 		self.assertEqual(sr.reconciliation_status(None, 2), "Cancelled")
 
+	def test_a_cancel_made_in_code_shows_cancelled(self):
+		# doc.cancel() skips _validate(), so workflow_state stays "Submitted" with docstatus 2
+		self.assertEqual(sr.reconciliation_status("Submitted", 2), "Cancelled")
+		self._capture_set_value()
+		self.stack.enter_context(patch.object(frappe, "get_all", return_value=[]))
+		sr.cancel_child_reconciliations(
+			_Doc(name="MAT-RECO-1", workflow_state="Submitted", docstatus=2)
+		)
+		self.assertEqual(self.writes[0][0][3], "Cancelled")
+
 	def _capture_set_value(self):
 		self.writes = []
 		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))

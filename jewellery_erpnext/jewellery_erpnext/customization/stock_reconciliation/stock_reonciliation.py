@@ -681,7 +681,13 @@ DOCSTATUS_LABELS = {0: "Draft", 1: "Submitted", 2: "Cancelled"}
 
 def reconciliation_status(workflow_state, docstatus):
 	"""What a Child Stock Reconcilation shows as its Stock Reconciliation's status: the workflow
-	state, else Draft / Submitted / Cancelled from the docstatus."""
+	state, else Draft / Submitted / Cancelled from the docstatus.
+
+	A cancelled document is always "Cancelled": a cancel made in code (doc.cancel(), a script, a
+	list-view bulk cancel) skips Frappe's _validate() and so set_workflow_state_on_action, leaving
+	workflow_state at "Submitted" with docstatus 2."""
+	if cint(docstatus) == 2:
+		return DOCSTATUS_LABELS[2]
 	return cstr(workflow_state) or DOCSTATUS_LABELS.get(cint(docstatus), "Draft")
 
 
