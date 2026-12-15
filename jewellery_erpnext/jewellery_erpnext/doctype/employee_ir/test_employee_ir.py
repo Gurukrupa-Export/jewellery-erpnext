@@ -944,6 +944,9 @@ _EIR_MODULE = "jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_
 _EOD_LOCK_MODULE = "jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock"
 _RECON_WINDOW_MODULE = "jewellery_erpnext.jewellery_erpnext.stock_recon_window"
 _MAIN_SLIP_INJECT_MODULE = "jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.main_slip_inject"
+_RECEIVE_NAMING_MODULE = (
+	"jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.receive_naming"
+)
 
 
 class _Stop(Exception):
@@ -4156,6 +4159,12 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				patch.object(
 					lock_order, "series_stubs", return_value=["stock-entry-stub"]
 				),
+				# C-01: the counters pinned are the types the receive can mint; one is enough
+				# to keep the Series step in the order under test.
+				patch(
+					f"{_RECEIVE_NAMING_MODULE}.receive_mint_types",
+					return_value=("Process Loss",),
+				),
 				patch.object(
 					lock_order,
 					"preallocate_series_for_docs",
@@ -4485,6 +4494,11 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				return_value="WH-MSL",
 			),
 			patch.object(lock_order, "series_stubs", return_value=["stock-entry-stub"]),
+			# C-01: the counters pinned are the types the receive can mint.
+			patch(
+				f"{_RECEIVE_NAMING_MODULE}.receive_mint_types",
+				return_value=("Process Loss",),
+			),
 			patch.object(
 				lock_order,
 				"preallocate_series_for_docs",
@@ -4510,6 +4524,108 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 			bins.call_args.args[0],
 			[("M-GOLD", "WH-T"), ("M-GOLD", "WH-T"), ("F-HOOK", "WH-MSL")],
 		)
+		self.assertIs(doc.flags[guard.RECEIVE_PRELOCKS_FLAG], True)
+
+	def test_take_receive_prelocks_of_a_receive_that_mints_nothing_takes_no_counter(
+		self,
+	):
+		"""C-01 (lock_order RULE F) on the guard's early path: a receive whose cascade can mint
+		no Stock Entry pins no naming counter (MAT-STE- / Repack rule), only trees and Bins."""
+		from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir import (
+			take_receive_prelocks,
+		)
+
+		calls = []
+		doc = self._receive_doc()
+		with (
+			patch(
+				f"{_EIR_MODULE}.resolve_receive_tree_numbers",
+				side_effect=_rec(calls, "resolve trees"),
+			),
+			patch(
+				f"{_EIR_MODULE}.lock_trees_for_eir",
+				side_effect=_rec(calls, "lock trees"),
+			),
+			patch(
+				f"{_EIR_MODULE}.lock_finding_repack_trees",
+				side_effect=_rec(calls, "lock finding trees"),
+			),
+			patch(f"{_EIR_MODULE}.finding_bin_pairs", return_value=[]),
+			patch(
+				f"{_MAIN_SLIP_INJECT_MODULE}._resolve_source_warehouse_raw_material",
+				return_value="WH-MSL",
+			),
+			patch(f"{_RECEIVE_NAMING_MODULE}.receive_mint_types", return_value=()),
+			patch.object(lock_order, "series_stubs", return_value=["stock-entry-stub"]),
+			patch.object(
+				lock_order,
+				"preallocate_series_for_docs",
+				side_effect=_rec(calls, "lock series"),
+			),
+			patch.object(lock_order, "lock_bins", side_effect=_rec(calls, "lock bins")),
+			patch.object(frappe.db, "get_value", return_value="WH-T"),
+		):
+			take_receive_prelocks(doc)
+		self.assertEqual(
+			calls,
+			["resolve trees", "lock trees", "lock finding trees", "lock bins"],
+		)
+		self.assertEqual(doc.flags.planned_stock_entry_types, ())
+		self.assertIs(doc.flags[guard.RECEIVE_PRELOCKS_FLAG], True)
+
+	def test_take_receive_prelocks_with_side_counter_naming_on_takes_no_counter(self):
+		"""With site_config eir_receive_side_counter_naming on, the guard's early prelock runs
+		BEFORE on_submit opens receive_scope. It must still pin no naming counter: a counter
+		pinned here would be held by this transaction while the receive's own side connection
+		waits on that row, and every receive that mints a Stock Entry would be refused as
+		"Numbering busy" after the side wait."""
+		from jewellery_erpnext.jewellery_erpnext import side_counter_naming
+		from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir import (
+			take_receive_prelocks,
+		)
+
+		calls = []
+		doc = self._receive_doc()
+		doc.employee_loss_details = [FrappeDict(item_code="M-GOLD")]
+		with (
+			patch.dict(frappe.conf, {side_counter_naming.CONFIG_KEY: 1}),
+			patch(
+				f"{_EIR_MODULE}.resolve_receive_tree_numbers",
+				side_effect=_rec(calls, "resolve trees"),
+			),
+			patch(
+				f"{_EIR_MODULE}.lock_trees_for_eir",
+				side_effect=_rec(calls, "lock trees"),
+			),
+			patch(
+				f"{_EIR_MODULE}.lock_finding_repack_trees",
+				side_effect=_rec(calls, "lock finding trees"),
+			),
+			patch(f"{_EIR_MODULE}.finding_bin_pairs", return_value=[]),
+			patch(
+				f"{_MAIN_SLIP_INJECT_MODULE}._resolve_source_warehouse_raw_material",
+				return_value="WH-MSL",
+			),
+			patch(
+				f"{_RECEIVE_NAMING_MODULE}.receive_mint_types",
+				return_value=("Process Loss",),
+			),
+			patch.object(lock_order, "series_stubs", return_value=["stock-entry-stub"]),
+			patch.object(
+				lock_order,
+				"preallocate_series_for_docs",
+				side_effect=_rec(calls, "lock series"),
+			),
+			patch.object(lock_order, "lock_bins", side_effect=_rec(calls, "lock bins")),
+			patch.object(frappe.db, "get_value", return_value="WH-T"),
+		):
+			self.assertIsNone(side_counter_naming.active_counter())
+			take_receive_prelocks(doc)
+		self.assertEqual(
+			calls,
+			["resolve trees", "lock trees", "lock finding trees", "lock bins"],
+		)
+		self.assertEqual(doc.flags.planned_stock_entry_types, ())
 		self.assertIs(doc.flags[guard.RECEIVE_PRELOCKS_FLAG], True)
 
 
