@@ -89,6 +89,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.qc.test_qc
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.combine_job_card.test_combine_job_card
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.swap_metal.test_swap_metal
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.employee_loss_entry.test_employee_loss_entry
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_request_department_transfer
           # Added 2026-12-08: test modules that were in the repo but in no workflow.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_loss_item_stockable
