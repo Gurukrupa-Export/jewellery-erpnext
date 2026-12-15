@@ -53,7 +53,7 @@ class SketchOrder(Document):
 			setattr(s, count_field, len(self.get(source_field, [])))
 
 		label = "Hold" if count_field == "hold" else "Rejected"
-		frappe.msgprint(_(f"{label} Image is approved"))
+		frappe.msgprint(_("{0} Image is approved").format(_(label)))
 
 	def on_submit(self):
 		self.make_items()
