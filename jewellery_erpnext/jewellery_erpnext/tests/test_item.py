@@ -993,9 +993,11 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 			wax_to_gold_22=13.0,
 			wax_to_silver=14.0,
 		)
-		get_doc = patch.object(item_events.frappe, "get_doc", return_value=settings)
-		get_doc.start()
-		self.addCleanup(get_doc.stop)
+		get_settings = patch.object(
+			item_events.frappe, "get_cached_doc", return_value=settings
+		)
+		get_settings.start()
+		self.addCleanup(get_settings.stop)
 
 	def test_estimated_weights_follow_the_settings_ratios(self):
 		doc = item_events.calculate_item_wt_details({"cad_weight": 100.0})
@@ -1050,7 +1052,7 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		settings = SimpleNamespace(cad_to_rpt=0, rpt_to_wax=2.0,
 			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
 			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(frappe.ValidationError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
@@ -1063,7 +1065,7 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		settings = SimpleNamespace(cad_to_rpt=0, rpt_to_wax=2.0,
 			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
 			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(ZeroDivisionError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
@@ -1077,7 +1079,7 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		settings = SimpleNamespace(cad_to_rpt=5.0, rpt_to_wax=0,
 			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
 			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(frappe.ValidationError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
@@ -1090,7 +1092,7 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		settings = SimpleNamespace(cad_to_rpt=5.0, rpt_to_wax=0,
 			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
 			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(ZeroDivisionError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
