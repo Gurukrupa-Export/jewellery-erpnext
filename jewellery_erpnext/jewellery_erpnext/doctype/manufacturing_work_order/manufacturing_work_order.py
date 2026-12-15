@@ -34,6 +34,7 @@ from jewellery_erpnext.utils import (
 	carat_to_gram,
 	get_item_from_attribute,
 	get_repair_order_design_bom,
+	set_value_for_names,
 	set_values_in_bulk,
 )
 
@@ -112,10 +113,10 @@ class ManufacturingWorkOrder(Document):
 				pluck="name",
 			)
 			if mop_list:
-				for mop in mop_list:
-					frappe.db.set_value(
-						"Manufacturing Operation", mop, "status", "Finished"
-					)
+				# One UPDATE for all of them instead of one per operation.
+				set_value_for_names(
+					"Manufacturing Operation", mop_list, {"status": "Finished"}
+				)
 
 		create_manufacturing_operation(self)
 		if self.split_from:
@@ -523,7 +524,10 @@ class ManufacturingWorkOrder(Document):
 		if not design_bom:
 			return
 		frappe.db.set_value(
-			"Parent Manufacturing Order", self.manufacturing_order, "master_bom", design_bom
+			"Parent Manufacturing Order",
+			self.manufacturing_order,
+			"master_bom",
+			design_bom,
 		)
 		self.db_set("master_bom", design_bom)
 
