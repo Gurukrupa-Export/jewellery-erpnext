@@ -9,7 +9,7 @@ from frappe.utils import cint, cstr, flt
 from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority import (
 	stamp_produce_rows_from_consumes,
 )
-from jewellery_erpnext.utils import get_item_from_attribute
+from jewellery_erpnext.utils import get_doc_values, get_item_from_attribute
 
 
 class MainSlip(Document):
@@ -330,6 +330,19 @@ class MainSlip(Document):
 					"Below mentioned Manufacturing Operations are not finished yet.<br> {0}"
 				).format(",".join(not_finished_mop))
 			)
+		# Each loss row mints a metal-loss Repack and then a Material Transfer to
+		# Department, each after the previous entry's Bins. Take both counters once, here,
+		# before any Bin; with per-type naming the second one would otherwise be taken while
+		# Bins are held.
+		if self.loss_details:
+			from jewellery_erpnext.jewellery_erpnext.lock_order import (
+				preallocate_series_for_docs,
+				series_stubs,
+			)
+
+			preallocate_series_for_docs(
+				*series_stubs(self.company, "Repack", "Material Transfer to Department")
+			)
 		frappe.db.MAX_WRITES_PER_TRANSACTION *= 16
 		for row in self.loss_details:
 			create_loss_stock_entries(
@@ -567,7 +580,19 @@ def create_process_loss(
 	qty = flt(qty, 3)
 	metal_loss = flt(metal_loss, 3)
 
-	doc = frappe.get_doc("Main Slip", main_slip)
+	doc = get_doc_values(
+		"Main Slip",
+		main_slip,
+		[
+			"name",
+			"company",
+			"department",
+			"employee",
+			"manufacturer",
+			"raw_material_warehouse",
+			"subcontractor",
+		],
+	)
 
 	se_doc = frappe.new_doc("Stock Entry")
 	se_doc.stock_entry_type = "Process Loss"

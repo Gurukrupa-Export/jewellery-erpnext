@@ -24,8 +24,8 @@ def create_custom_fields():
 	CUSTOM_FIELDS = {}
 	print("Creating/Updating Custom Fields....")
 	path = os.path.join(os.path.dirname(__file__), "jewellery_erpnext/custom_fields")
-	for file in os.listdir(path):
-		with open(os.path.join(path, file), "r") as f:
+	for filename in os.listdir(path):
+		with open(os.path.join(path, filename), "r") as f:
 			CUSTOM_FIELDS.update(json.load(f))
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
@@ -38,8 +38,8 @@ def create_property_setter():
 	PPS = {}
 	print("Creating/Updating Property Setter....")
 	path = os.path.join(os.path.dirname(__file__), "jewellery_erpnext/property_setter")
-	for file in os.listdir(path):
-		with open(os.path.join(path, file), "r") as f:
+	for filename in os.listdir(path):
+		with open(os.path.join(path, filename), "r") as f:
 			args = json.load(f)
 			PPS.update(args)
 
