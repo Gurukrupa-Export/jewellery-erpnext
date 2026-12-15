@@ -2995,6 +2995,17 @@ def create_test_data():
 
 			_ensure_warehouse_msl_tracking_field()
 
+			# Sales Order Item ownership-split amounts (custom_company_owned_amount /
+			# custom_customer_supplied_amount) and the Hybrid charge-row flag
+			# (custom_is_subcontracting_charge_row). Declared only in the inert
+			# custom_fields/sales_order_item.json, so provision them here for test_site too,
+			# else _update_bom_totals silently drops every value it writes.
+			from jewellery_erpnext.patches.add_sales_order_item_ownership_amount_fields import (
+				execute as _ensure_so_item_ownership_amount_fields,
+			)
+
+			_ensure_so_item_ownership_amount_fields()
+
 			from jewellery_erpnext.patches.add_conversion_lane_tag_field import (
 				execute as _ensure_conversion_lane_tag_field,
 			)
