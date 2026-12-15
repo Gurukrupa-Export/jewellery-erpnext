@@ -82,6 +82,32 @@ class TestDefaultManufacturer(IntegrationTestCase):
 		self.assertIsNone(self._resolve(doc))
 
 
+class TestDefaultManufacturerForTheForm(IntegrationTestCase):
+	"""The form asks the server for the same fallback: its mandatory check runs before any save."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def test_the_form_gets_the_servers_fallback(self):
+		with patch.object(
+			dm, "resolve_default_manufacturer", return_value="Labh"
+		) as resolve:
+			self.assertEqual(dm.get_default_manufacturer(), "Labh")
+		resolve.assert_called_once_with()
+
+	def test_the_form_gets_nothing_when_the_server_would_not_guess(self):
+		with patch.object(dm, "resolve_default_manufacturer", return_value=None):
+			self.assertIsNone(dm.get_default_manufacturer())
+
+	def test_it_is_callable_from_the_form(self):
+		self.assertIn(
+			dm.get_default_manufacturer,
+			frappe.whitelisted,
+			"get_default_manufacturer is not whitelisted",
+		)
+
+
 class TestDefaultManufacturerWiring(IntegrationTestCase):
 	"""Both doctypes fill it in before_insert -- before Frappe names them from it."""
 

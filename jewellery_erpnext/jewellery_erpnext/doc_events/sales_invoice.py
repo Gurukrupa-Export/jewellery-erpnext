@@ -76,28 +76,51 @@ def _cached_run(cache, query):
 	return cache[key]
 
 
-def _customer_metal_purity(customer, metal_type, metal_touch):
-	"""The customer's Metal Criteria purity for this metal type and touch.
-
-	Parameterized (the values used to be pasted into the SQL) and checked: a customer
-	with no matching Metal Criteria row used to fail with a bare IndexError.
-	"""
-	rows = frappe.db.sql(
-		"""
-		select metal_purity from `tabMetal Criteria`
-		where parent = %s and metal_type = %s and metal_touch = %s
-		""",
-		(customer, metal_type, metal_touch),
-		as_dict=True,
+def _labour_e_invoice_item(metal_touch):
+	"""(name, hsn_code, uom) of the labour E Invoice Item for a metal purity, or a clear error."""
+	item = frappe.db.get_value(
+		"E Invoice Item",
+		{"is_for_labour": 1, "metal_purity": metal_touch},
+		["name", "hsn_code", "uom"],
 	)
-	if not rows:
+	if not item:
 		frappe.throw(
 			_(
-				"No Metal Criteria found on Customer {0} for Metal Type {1} and Metal Touch {2}."
-			).format(customer, metal_type, metal_touch),
-			title=_("Metal Criteria Missing"),
+				"Set up an E Invoice Item with 'Is For Labour' ticked for purity {0}."
+			).format(metal_touch)
 		)
-	return rows[0]["metal_purity"]
+	return item
+
+
+def _get_customer_metal_purity(customer, row, row_s):
+	"""Purity the customer is billed at for this metal type/touch; throws if not set."""
+	purity = frappe.db.get_value(
+		"Metal Criteria",
+		{
+			"parent": customer,
+			"metal_type": row.metal_type,
+			"metal_touch": row.metal_touch,
+		},
+		"metal_purity",
+	)
+	if purity is None:
+		frappe.throw(
+			_(
+				"Item row {0}: Metal Criteria is not set for customer {1} ({2}, {3})"
+			).format(row_s.idx, customer, row.metal_type, row.metal_touch)
+		)
+	return purity
+
+
+def _bom_values(bom_name, fields):
+	"""Read only ``fields`` of a BOM (attribute access, like the document).
+
+	Same failure as ``frappe.get_doc`` when the BOM does not exist.
+	"""
+	values = frappe.db.get_value("BOM", bom_name, fields, as_dict=True)
+	if not values:
+		frappe.throw(_("BOM {0} not found").format(bom_name), frappe.DoesNotExistError)
+	return values
 
 
 def before_validate(self, method):
@@ -170,8 +193,8 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = _customer_metal_purity(
-							self.customer, row.metal_type, row.metal_touch
+						customer_metal_purity = _get_customer_metal_purity(
+							self.customer, row, row_s
 						)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
@@ -205,8 +228,8 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = _customer_metal_purity(
-							self.customer, row.metal_type, row.metal_touch
+						customer_metal_purity = _get_customer_metal_purity(
+							self.customer, row, row_s
 						)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
@@ -269,7 +292,19 @@ def validate(self, method):
 		)
 		for row_s in self.items:
 			if row_s.bom:
-				bom_doc = frappe.get_doc("BOM", row_s.bom)
+				bom_doc = _bom_values(
+					row_s.bom,
+					[
+						"total_diamond_pcs",
+						"total_gemstone_pcs",
+						"total_other_weight",
+						"total_metal_weight",
+						"finding_weight",
+						"total_diamond_weight_in_gms",
+						"total_gemstone_weight_in_gms",
+						"gross_weight",
+					],
+				)
 				row_s.custom_diamond_pcs = bom_doc.total_diamond_pcs
 				row_s.custom_gemstone_pcs = bom_doc.total_gemstone_pcs
 				row_s.custom_other_weight = bom_doc.total_other_weight
@@ -410,16 +445,26 @@ def get_allowed_item_types(customer, sales_type):
 	customer_payment_term_doc = frappe.get_doc(
 		"Customer Payment Terms", customer_payment_term_name
 	)
-	for row in customer_payment_term_doc.customer_payment_details:
-		item_type = row.item_type
-		e_invoice_item = frappe.get_doc("E Invoice Item", item_type)
-		matched_sales_type_row = None
-		for st_row in e_invoice_item.sales_type:
-			if st_row.sales_type == sales_type:
-				matched_sales_type_row = st_row
-				break
-		if matched_sales_type_row:
-			allowed_item_types.add(item_type)
+	item_types = {
+		row.item_type
+		for row in customer_payment_term_doc.customer_payment_details
+		if row.item_type
+	}
+	if not item_types:
+		return allowed_item_types
+
+	# One query instead of loading every E Invoice Item document.
+	allowed_item_types.update(
+		frappe.get_all(
+			"Sales Type Multiselect",
+			filters={
+				"parenttype": "E Invoice Item",
+				"parent": ["in", list(item_types)],
+				"sales_type": sales_type,
+			},
+			pluck="parent",
+		)
+	)
 
 	return allowed_item_types
 
@@ -433,7 +478,7 @@ def on_submit(self, method):
 			if row.item_code == "Subcontracting Charges":
 				return
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += round(bom_doc.making_charge, 2)
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -470,11 +515,7 @@ def on_submit(self, method):
 				"custom_is_subcontracting_charge_row": 1,
 			},
 		)
-		custom_item, hsn_code, uom = frappe.db.get_value(
-			"E Invoice Item",
-			{"is_for_labour": 1, "metal_purity": bom_doc.metal_touch},
-			["name", "hsn_code", "uom"],
-		)
+		custom_item, hsn_code, uom = _labour_e_invoice_item(bom_doc.metal_touch)
 		new_si.append(
 			"invoice_item",
 			{
@@ -519,7 +560,7 @@ def on_submit(self, method):
 		total_making_charge = 0
 		for row in self.items:
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += bom_doc.making_charge
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -556,11 +597,7 @@ def on_submit(self, method):
 				"custom_is_subcontracting_charge_row": 1,
 			},
 		)
-		custom_item, hsn_code, uom = frappe.db.get_value(
-			"E Invoice Item",
-			{"is_for_labour": 1, "metal_purity": bom_doc.metal_touch},
-			["name", "hsn_code", "uom"],
-		)
+		custom_item, hsn_code, uom = _labour_e_invoice_item(bom_doc.metal_touch)
 		new_si.append(
 			"invoice_item",
 			{
@@ -599,13 +636,20 @@ def on_submit(self, method):
 		for row in self.items:
 			if not row.bom:
 				continue
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["certification_amount"])
 			if bom_doc.certification_amount and separate_hallmarking_invoice:
-				custom_item, hsn_code, uom = frappe.db.get_value(
+				certification_item = frappe.db.get_value(
 					"E Invoice Item",
 					{"is_for_certification": 1},
 					["name", "hsn_code", "uom"],
 				)
+				if not certification_item:
+					frappe.throw(
+						_(
+							"Set up an E Invoice Item with 'Is For Certification' ticked."
+						)
+					)
+				custom_item, hsn_code, uom = certification_item
 				certification_items.append(
 					{
 						"qty": 1,
@@ -1206,12 +1250,19 @@ def update_si_data(self):
 					}
 
 			if bom_doc.certification_amount and not separate_hallmarking_invoice:
-				custom_item, hsn_code, uom = _cached_get_value(
+				certification_item = _cached_get_value(
 					cache,
 					"E Invoice Item",
 					{"is_for_certification": 1},
 					["name", "hsn_code", "uom"],
 				)
+				if not certification_item:
+					frappe.throw(
+						_(
+							"Set up an E Invoice Item with 'Is For Certification' ticked."
+						)
+					)
+				custom_item, hsn_code, uom = certification_item
 				if invoice_data.get(custom_item):
 					invoice_data[custom_item]["qty"] += 1
 					invoice_data[custom_item]["amount"] += bom_doc.certification_amount

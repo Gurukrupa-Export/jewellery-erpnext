@@ -1594,3 +1594,65 @@ class TestSREProvenance(IntegrationTestCase):
 				inspect.getsource(fn),
 				"%s must route its provenance through %s" % (fn.__name__, helper),
 			)
+
+
+class TestWorkOrderReservationIsNotCappedBySalesOrderLine(IntegrationTestCase):
+	"""ERPNext 16.63 caps a Sales Order reservation made from a Stock Entry at the line's pending
+	stock_qty. A work-order reservation holds grams of raw material against a line of 1 piece, so
+	that cap refused every transfer over 1 g ("Cannot reserve more than Allowed Qty 1.0")."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _sre(self, **fields):
+		base = {
+			"voucher_type": "Sales Order",
+			"voucher_no": "SO-1",
+			"voucher_detail_no": "SOI-1",
+			"item_code": "M-G-22KT-91.6-Y",
+			"manufacturing_work_order": "MWO-1",
+			"from_voucher_type": "Stock Entry",
+		}
+		base.update(fields)
+		return _bare_sre(**base)
+
+	def test_a_work_order_reservation_is_not_capped_by_its_line(self):
+		sre = self._sre()
+		with (
+			patch(f"{_SRE_MODULE}.frappe.db") as db,
+			patch.object(
+				StockReservationEntry,
+				"get_sales_order_row_pending_qty",
+				create=True,
+				return_value=1.0,
+			) as erpnext_cap,
+		):
+			pending = sre.get_sales_order_row_pending_qty()
+		self.assertEqual(pending, float("inf"))
+		# 1.3 g -- the quantity CI's reservation was refused for -- now passes the line cap.
+		self.assertEqual(min(1.3, pending), 1.3)
+		erpnext_cap.assert_not_called()
+		self.assertFalse(db.mock_calls)
+
+	def test_a_plain_sales_order_reservation_keeps_erpnexts_cap(self):
+		sre = self._sre(manufacturing_work_order=None)
+		with patch.object(
+			StockReservationEntry,
+			"get_sales_order_row_pending_qty",
+			create=True,
+			return_value=1.0,
+		) as erpnext_cap:
+			self.assertEqual(sre.get_sales_order_row_pending_qty(), 1.0)
+		erpnext_cap.assert_called_once_with()
+
+	def test_a_work_order_reservation_on_another_voucher_keeps_erpnexts_cap(self):
+		sre = self._sre(voucher_type="Work Order")
+		with patch.object(
+			StockReservationEntry,
+			"get_sales_order_row_pending_qty",
+			create=True,
+			return_value=1.0,
+		) as erpnext_cap:
+			self.assertEqual(sre.get_sales_order_row_pending_qty(), 1.0)
+		erpnext_cap.assert_called_once_with()
