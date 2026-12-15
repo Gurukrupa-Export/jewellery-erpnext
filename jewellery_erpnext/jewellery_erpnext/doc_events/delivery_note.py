@@ -1,10 +1,130 @@
 import frappe
+from frappe import _
 from frappe.utils import flt
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.serial_ownership import (
+	_as_of,
+	_row_serials,
+	last_inward_lanes,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice import (
 	get_allowed_item_types,
 	set_gst_details,
 )
+
+# Sales Type -> the inventory lane every row of the Delivery Note is booked in.
+SALES_TYPE_INVENTORY_TYPE = {
+	"Outright": "Regular Stock",
+	"Outwork": "Customer Goods",
+}
+
+
+def set_row_inventory_dimension(self, method=None):
+	"""Lock each row's Source Inventory Type / Source Customer to the Sales Type.
+
+	Outright books Regular Stock, Outwork books Customer Goods. Any other Sales Type is
+	left exactly as ``set_sales_inventory_type`` resolved it. Runs after that hook, so the
+	Sales Type wins over whatever the batch or the row held, and the user's edit is undone.
+
+	The customer travels only with Customer Goods (``row_ownership`` rule 2): a Regular
+	Stock row carries no customer, so it still matches the serial's last inward entry.
+	"""
+	if self.docstatus > 1:
+		return
+
+	inventory_type = SALES_TYPE_INVENTORY_TYPE.get(self.get("sales_type"))
+	rows = self.get("items") or []
+	if not inventory_type or not rows:
+		return
+
+	meta = frappe.get_meta(rows[0].doctype)
+	if not meta.has_field("inventory_type"):
+		return
+
+	customer = self.customer if inventory_type == "Customer Goods" else None
+	mirror = bool(self.get("is_internal_customer")) and meta.has_field(
+		"to_inventory_type"
+	)
+
+	for row in rows:
+		row.set("inventory_type", inventory_type)
+		if meta.has_field("customer"):
+			row.set("customer", customer)
+		# Same mirror ``set_sales_inventory_type`` keeps for an internal-customer transfer.
+		if mirror and row.get("target_warehouse"):
+			row.set("to_inventory_type", inventory_type)
+			if meta.has_field("to_customer"):
+				row.set("to_customer", customer)
+
+
+def validate_serial_lane(self, method=None):
+	"""Before submit: refuse, naming the rows, a piece that is in stock in another lane.
+
+	ERPNext (``StockLedgerEntry.validate_serial_no_inventory_dimension``) refuses an outward
+	serialized entry whose Inventory Type / Customer differs from that serial's last inward
+	entry. ``set_row_inventory_dimension`` fixes every row's lane from the Sales Type, so a
+	piece received in the other lane can never be delivered on that note -- for example a
+	company-made piece (Regular Stock) on an Outwork note. Say so here, with the row and both
+	lanes, instead of the generic "not available in the selected inventory dimensions".
+
+	Only a lane that is known and different is reported; a piece with no recorded lane is left
+	to ERPNext. Other Sales Types are untouched.
+	"""
+	inventory_type = SALES_TYPE_INVENTORY_TYPE.get(self.get("sales_type"))
+	if not inventory_type:
+		return
+
+	rows = [
+		row
+		for row in self.get("items") or []
+		if row.get("serial_no") or row.get("serial_and_batch_bundle")
+	]
+	serials_by_row = _row_serials(rows)
+	if not serials_by_row:
+		return
+
+	lanes = last_inward_lanes(
+		{
+			(row.item_code, serial)
+			for row in rows
+			for serial in serials_by_row.get(id(row), ())
+		},
+		_as_of(self),
+	)
+
+	expected = (
+		inventory_type,
+		self.customer if inventory_type == "Customer Goods" else None,
+	)
+	wrong = []
+	for row in rows:
+		for serial in serials_by_row.get(id(row), ()):
+			lane = lanes.get((row.item_code, serial))
+			if lane and lane[0] and (lane[0], lane[1] or None) != expected:
+				wrong.append((row.idx, serial, lane))
+
+	if not wrong:
+		return
+
+	def _lane_text(inventory_type, customer):
+		return f"{inventory_type} ({customer})" if customer else inventory_type
+
+	lines = [
+		_("Row {0}: Serial No {1} is in stock as {2}").format(
+			idx, serial, _lane_text(*lane)
+		)
+		for idx, serial, lane in wrong[:10]
+	]
+	if len(wrong) > 10:
+		lines.append(_("... and {0} more").format(len(wrong) - 10))
+	frappe.throw(
+		_(
+			"Sales Type {0} books {1}, but these pieces are in stock in another lane and cannot be delivered on this note:"
+		).format(self.sales_type, _lane_text(*expected))
+		+ "<br>"
+		+ "<br>".join(lines),
+		title=_("Inventory Type mismatch"),
+	)
 
 
 def validate(self, method):
