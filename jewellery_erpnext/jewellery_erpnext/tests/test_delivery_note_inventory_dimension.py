@@ -94,3 +94,78 @@ class TestSetRowInventoryDimension(IntegrationTestCase):
 		row = _row(target_warehouse="Stores - X")
 		_run(_dn("Outwork", [row]))
 		self.assertNotIn("to_inventory_type", row)
+
+
+def _serial_row(idx, serial, item_code="ITEM-1"):
+	return frappe._dict(
+		idx=idx, item_code=item_code, serial_no=serial, serial_and_batch_bundle=None
+	)
+
+
+def _check(doc, lanes):
+	"""Run the submit check with the serials' last inward lanes supplied by the test."""
+	with patch.object(dn_module, "last_inward_lanes", return_value=lanes):
+		dn_module.validate_serial_lane(doc)
+
+
+class TestValidateSerialLane(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def test_outwork_with_a_regular_stock_piece_is_refused_naming_the_row(self):
+		doc = _dn("Outwork", [_serial_row(1, "S1"), _serial_row(2, "S2")])
+		lanes = {
+			("ITEM-1", "S1"): ("Customer Goods", "GJCU0009"),
+			("ITEM-1", "S2"): ("Regular Stock", None),
+		}
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			_check(doc, lanes)
+		message = str(ctx.exception)
+		self.assertIn("Row 2", message)
+		self.assertIn("S2", message)
+		self.assertIn("Regular Stock", message)
+		self.assertNotIn("Row 1", message)
+
+	def test_outright_with_a_customer_goods_piece_is_refused(self):
+		doc = _dn("Outright", [_serial_row(1, "S1")])
+		with self.assertRaises(frappe.ValidationError):
+			_check(doc, {("ITEM-1", "S1"): ("Customer Goods", "GJCU0009")})
+
+	def test_matching_lane_passes(self):
+		_check(
+			_dn("Outwork", [_serial_row(1, "S1")]),
+			{("ITEM-1", "S1"): ("Customer Goods", "GJCU0009")},
+		)
+		_check(
+			_dn("Outright", [_serial_row(1, "S1")]),
+			{("ITEM-1", "S1"): ("Regular Stock", None)},
+		)
+
+	def test_customer_goods_for_another_customer_is_refused(self):
+		doc = _dn("Outwork", [_serial_row(1, "S1")])
+		with self.assertRaises(frappe.ValidationError):
+			_check(doc, {("ITEM-1", "S1"): ("Customer Goods", "OTHER")})
+
+	def test_piece_with_no_recorded_lane_is_left_to_erpnext(self):
+		_check(_dn("Outwork", [_serial_row(1, "S1")]), {})
+		_check(_dn("Outwork", [_serial_row(1, "S1")]), {("ITEM-1", "S1"): (None, None)})
+
+	def test_other_sales_type_is_not_checked(self):
+		_check(
+			_dn("Hybrid", [_serial_row(1, "S1")]),
+			{("ITEM-1", "S1"): ("Customer Goods", "X")},
+		)
+
+	def test_rows_without_a_serial_are_ignored(self):
+		row = frappe._dict(
+			idx=1, item_code="CHARGE", serial_no=None, serial_and_batch_bundle=None
+		)
+		_check(_dn("Outwork", [row]), {})
+
+	def test_long_list_is_capped(self):
+		rows = [_serial_row(i, f"S{i}") for i in range(1, 13)]
+		lanes = {("ITEM-1", f"S{i}"): ("Regular Stock", None) for i in range(1, 13)}
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			_check(_dn("Outwork", rows), lanes)
+		self.assertIn("2 more", str(ctx.exception))

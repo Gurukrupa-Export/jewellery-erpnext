@@ -7,6 +7,7 @@ frappe.ui.form.on("Delivery Note", {
 	},
 	sales_type(frm) {
 		filter_customer(frm);
+		lock_row_inventory_dimension(frm);
 		set_row_inventory_dimension(frm);
 	},
 	customer(frm) {
@@ -42,11 +43,14 @@ const SALES_TYPE_INVENTORY_TYPE = {
 	Outwork: "Customer Goods",
 };
 
+// Locked only where the server fills the lane (Outright / Outwork). Any other Sales Type keeps
+// the fields editable, because there the lane is what the user entered on the row.
 function lock_row_inventory_dimension(frm) {
 	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
 	if (!grid) return;
+	const locked = SALES_TYPE_INVENTORY_TYPE[frm.doc.sales_type] ? 1 : 0;
 	["inventory_type", "customer"].forEach((fieldname) => {
-		grid.update_docfield_property(fieldname, "read_only", 1);
+		grid.update_docfield_property(fieldname, "read_only", locked);
 	});
 }
 

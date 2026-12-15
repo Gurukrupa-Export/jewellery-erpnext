@@ -222,7 +222,12 @@ doc_events = {
 		# C12/CG-T139: entitlement must BLOCK before any SLE exists. before_submit is the only
 		# slot both late enough to see the batch and early enough to stop the movement -- see
 		# validate_customer_gold_entitlement for why validate and on_submit are not.
-		"before_submit": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.validate_customer_gold_entitlement",
+		"before_submit": [
+			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.validate_customer_gold_entitlement",
+			# Outright / Outwork fix the row lane, so name the pieces that are in stock in the
+			# other lane before ERPNext refuses them with its generic message.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.delivery_note.validate_serial_lane",
+		],
 		# C12: a Delivery Note ALWAYS posts stock -- there is no update_stock field on it --
 		# so every submitted DN is a physical fulfilment and gets a customer-gold event.
 		# Delivery Note previously had no on_submit hook at all.
