@@ -25,17 +25,29 @@ frappe.ui.form.on("Manufacturing Work Order", {
 									response.message.make_receive && response.message.make_receive.docname
 										? response.message.make_receive.docname
 										: __("Not created");
+								// Gold taken back from another work order that ran on it (a swap).
+								const swaps = (response.message.swaps || [])
+									.map((swap) =>
+										__("{0}: Material Receive {1}, Material Transfer {2}", [
+											swap.lender,
+											swap.make_receive || __("None"),
+											swap.transfer || __("None"),
+										])
+									)
+									.join("<br>");
 								frappe.msgprint({
 									title: __("SNC Created"),
 									indicator: "green",
-									message: __(
-										"Material Receive: {0}<br>Metal Conversion: {1}<br>Material Transfer: {2}",
-										[
-											make_receive,
-											(response.message.conversions || []).join(", ") || __("None"),
-											(response.message.transfers || []).join(", ") || __("None"),
-										]
-									),
+									message:
+										__(
+											"Material Receive: {0}<br>Metal Conversion: {1}<br>Material Transfer: {2}",
+											[
+												make_receive,
+												(response.message.conversions || []).join(", ") || __("None"),
+												(response.message.transfers || []).join(", ") || __("None"),
+											]
+										) +
+										(swaps ? "<br><br>" + __("Taken back from:") + "<br>" + swaps : ""),
 								});
 								frm.reload_doc();
 							},

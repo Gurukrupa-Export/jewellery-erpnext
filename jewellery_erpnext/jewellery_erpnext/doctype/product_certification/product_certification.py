@@ -168,6 +168,7 @@ class ProductCertification(Document):
 			frappe.throw(_("Please set warehouse for selected supplier"))
 
 		self._normalise_sample_names()
+		self._normalise_blank_identity_fields()
 		self.validate_duplicate_product_rows()
 		self.validate_unique_sample_name()
 		self.validate_serial_warehouse_department()
@@ -232,13 +233,10 @@ class ProductCertification(Document):
 	def _normalise_sample_names(self):
 		"""A blank Sample Name is stored as NULL, never as "".
 
-		``receive_status.stored_identity`` reads the column raw while ``match_identity``
-		normalises a blank to ``None`` -- an asymmetry that is deliberate and documented
-		there. ``sample_name`` is the first field in that tuple an operator routinely types
-		into and clears, and a cleared cell arrives as ``""``; the grid's own CSV round trip
-		is worse, writing ``value || ""`` into every row. Pinning every blank to NULL keeps
-		the stored side on one value, so probe and stored agree on legacy rows (NULL from the
-		ALTER TABLE) and on new ones alike.
+		``sample_name`` is the field in the identity tuple an operator routinely types into and
+		clears, and a cleared cell arrives as ``""``; the grid's own CSV round trip is worse,
+		writing ``value || ""`` into every row. Pinning every blank to NULL keeps the stored
+		side on one value (``_normalise_blank_identity_fields`` does the same for the rest).
 
 		Stripping is not cosmetic either -- ``_slip_key`` is an exact match, so " S1" and
 		"S1" would otherwise be two groups and two exploded trios.
@@ -247,6 +245,20 @@ class ProductCertification(Document):
 			row.sample_name = (row.get("sample_name") or "").strip() or None
 		for row in self.exploded_product_details:
 			row.sample_name = (row.get("sample_name") or "").strip() or None
+
+	def _normalise_blank_identity_fields(self):
+		"""Blank Serial No / Work Order / Order / Tree No on Product Details are stored as NULL.
+
+		A cleared Link cell arrives as ``""``. CRT-2026-00179 row 1 was first filled from a
+		serial and then turned into a tree row; its Serial No was saved as ``""`` while every
+		scanned tree row has NULL. ``stored_identity`` now treats both as blank, but storing one
+		value keeps the column clean for every other reader too.
+		"""
+		fields = [f for f in MATCH_FIELDS if f not in ("item_code", "sample_name")]
+		for row in self.product_details:
+			for field in fields:
+				if row.get(field) == "":
+					row.set(field, None)
 
 	def validate_unique_sample_name(self):
 		"""A Sample Name identifies one physical assay sample, so it may appear on exactly
@@ -537,9 +549,8 @@ class ProductCertification(Document):
 		# identity of a Product Details row, as validate_items defines it" -- sharing it is
 		# what stops the two drifting apart.
 		#
-		# The stored side is deliberately NOT normalised: the filter this replaces sent a
-		# blank as None, which the query builder turns into IS NULL, so a stored "" never
-		# matched a blank row. Comparing raw values keeps that distinction.
+		# The stored side is normalised the same way (stored_identity): an Issue row that
+		# stored a cleared Serial No as "" must still match its own Receive row.
 		issued = {
 			stored_identity(issue_row)
 			for issue_row in frappe.get_all(
