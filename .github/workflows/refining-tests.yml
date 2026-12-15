@@ -66,3 +66,5 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_tree_receive_split_backfill
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_bounded_retry
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_db_isolation
+          # Added 2026-12-08: test modules that were in the repo but in no workflow.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_submission_queue

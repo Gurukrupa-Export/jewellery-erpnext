@@ -20,6 +20,10 @@ from frappe.utils import (
 	time_diff_in_seconds,
 )
 
+from jewellery_erpnext.customer_subcontracting.customer_goods_eligibility import (
+	CUSTOMER_GOODS_FLAG_LABEL,
+	can_be_customer_goods,
+)
 from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils import (
 	carry_rates_from_source_batches,
 )
@@ -124,6 +128,14 @@ class ManufacturingOperation(Document):
 		if self.is_new():
 			return
 
+		# A desk / API save must not reopen an operation the work order has moved past: that
+		# recreates two "current" operations. Internal writers set flags.ignore_validation
+		# (returned above) or write with set_value, so they never reach this check.
+		from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard import (
+			validate_manual_reopen,
+		)
+
+		validate_manual_reopen(self)
 		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
 			validate_operation_hold,
 		)
@@ -570,8 +582,23 @@ class ManufacturingOperation(Document):
 		# Save the child document
 		child_doc.insert()
 
-	@frappe.whitelist()
 	def create_fg(self):
+		"""NOT whitelisted -- it cannot work as written, so it must not be exposed.
+
+		``create_finished_goods_bom`` requires ``mo_data`` (see its signature), and the
+		call below supplies only ``(self, se_name)``. Every invocation therefore raises
+		``TypeError``. While this carried ``@frappe.whitelist()`` that was an
+		API-reachable crash for any authenticated session.
+
+		The decorator is removed rather than the call repaired, because what ``mo_data``
+		should be on the Manufacturing Operation path is a business question, not a
+		mechanical one -- the working caller
+		(``serial_number_creator.py:1177``) builds an ``operation_data`` structure for it.
+		The only UI caller is already commented out
+		(``manufacturing_operation.js:42``), so nothing loses a working entry point.
+
+		Whoever re-enables that button must supply ``mo_data`` and re-add the decorator.
+		"""
 		se_name, _fg_serial = create_manufacturing_entry(self)
 		pmo = frappe.db.get_value(
 			"Manufacturing Work Order",
@@ -875,6 +902,58 @@ class ManufacturingOperation(Document):
 				)
 
 
+def _finished_goods_ownership(row_data):
+	"""Who owns the finished piece, derived from the metal actually consumed.
+
+	WHY THE FINISHED ROW CANNOT JUST BE "Regular Stock"
+	----------------------------------------------------
+	It was, hardcoded, and that silently broke the whole customer-gold flow. A piece made
+	entirely from one customer's metal was minted as company stock, so
+	``customer_gold_fulfilment._batch_owner`` -- which reads ``Batch.custom_customer`` and
+	``custom_inventory_type``, not the batch NAME -- returned ``None`` for it. ``record_fulfilment``
+	then skipped the row, ``settle_customer_gold_liability`` received an empty list, and delivering
+	the finished jewellery released no liability at all.
+
+	The batch is *named* after the customer (``batch_rename.create_child_batches`` takes the name
+	from the row or header), which is exactly why the bug survived: the id looked right while the
+	ownership fields said company stock. The SOP's Examples C and D -- settle the booked customer
+	value on delivery -- could never close for anything that had been manufactured.
+
+	WHY A SINGLE OWNER ONLY
+	-----------------------
+	Returning a customer for a job that consumed TWO customers' metal would put a number in the
+	liability account that nobody computed. Apportioning a finished piece across owners is a
+	business rule (which customer's grams does the delivered piece discharge, and in what ratio)
+	that has not been specified, and ``Batch Component`` is where that answer belongs once it is.
+	Until then a mixed job stays company-owned and says so out loud, which is recoverable; a
+	guessed split posted to a liability account is not.
+
+	Returns ``(inventory_type, customer)`` ready to splat onto the finished row.
+	"""
+	owners = {
+		entry.get("customer")
+		for entry in row_data or []
+		if entry.get("inventory_type") == "Customer Goods" and entry.get("customer")
+	}
+
+	if len(owners) == 1:
+		return "Customer Goods", owners.pop()
+
+	if len(owners) > 1:
+		frappe.log_error(
+			title="Customer Gold: mixed-owner manufacture left as company stock",
+			message=(
+				f"A manufacture consumed metal owned by {len(owners)} different customers "
+				f"({', '.join(sorted(owners))}). The finished row is booked as Regular Stock "
+				f"because apportioning one finished piece across owners is not defined, so "
+				f"delivering it will release no customer gold liability. Split the job per "
+				f"customer, or specify the apportionment rule."
+			),
+		)
+
+	return "Regular Stock", None
+
+
 def create_manufacturing_entry(doc, row_data, mo_data=None):
 	if mo_data is None:
 		mo_data = []
@@ -1103,6 +1182,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 	if fg_mop_logs:
 		fg_to_wh = fg_mop_logs[0].to_warehouse
 
+	fg_inventory_type, fg_customer = _finished_goods_ownership(row_data)
+
 	se.append(
 		"items",
 		{
@@ -1112,12 +1193,18 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 			"s_warehouse": None,
 			"department": doc.department,
 			"to_department": doc.department,
-			"inventory_type": "Regular Stock",
+			# Derived from the consumed rows, never hardcoded -- see
+			# _finished_goods_ownership for what the hardcoded "Regular Stock" broke.
+			"inventory_type": fg_inventory_type,
+			"customer": fg_customer,
 			"manufacturing_operation": op_name,
 			"use_serial_batch_fields": 1,
 			"serial_no": sr_no,
 			"is_finished_item": 1,
-			"custom_gross_wt": doc.total_weight,
+			# F22: ``gross_weight`` is the Stock Entry Detail field. The old key,
+			# ``custom_gross_wt``, is a Serial No field that Stock Entry Detail does not have,
+			# so every finished row on kg-gk (1,302 of 1,302) recorded 0 g.
+			"gross_weight": doc.total_weight,
 		},
 	)
 
@@ -1710,11 +1797,16 @@ def _snc_se_detail_maps(se_name):
 			MAX(inventory_type = 'Customer Goods') AS is_customer_goods
 		FROM `tabStock Entry Detail`
 		WHERE parent = %s
+			AND IFNULL(s_warehouse, '') != ''
+			AND is_finished_item = 0
 		GROUP BY item_code
 		""",
 		(se_name,),
 		as_dict=True,
 	)
+	# Consumed rows only (F27). A produced row -- the finished piece, or scrap booked back as
+	# the same metal item -- would otherwise be averaged into that item's consumed rate and
+	# could mark it Customer Goods on the strength of an output.
 	rate_map = {r.item_code: r.rate for r in se_rates}
 	inv_map = {
 		r.item_code: ("Customer Goods" if r.is_customer_goods else "Regular Stock")
@@ -1732,6 +1824,60 @@ def _stone_se_rate(consumed_rate, item_valuation_rate):
 	left blank. Returns 0.0 only when neither source has a value.
 	"""
 	return flt(consumed_rate) or flt(item_valuation_rate)
+
+
+def _keep_as_built_bom_off_default(bom):
+	"""An as-built FG BOM describes one piece; it must never become the item's default (F21).
+
+	``BOM.is_default`` is ``no_copy`` with a default of 1, so ``copy_doc`` handed every as-built
+	BOM ``is_default = 1``, and ERPNext's ``manage_default_bom`` then made it the item's default
+	and unchecked the design BOM. KLHGX62F1119's own BOM became ``EA02652-001``'s default, so any
+	flow resolving the item's default BOM got one piece's composition. With 0 here ERPNext still
+	defaults it when the item has no other submitted default, and not otherwise.
+	"""
+	bom.is_default = 0
+
+
+def _consumed_bom_items(data, fg_item):
+	"""Standard BOM Item rows for an as-built BOM: each consumed material once, summed.
+
+	Never the finished item itself, and never a sub-assembly link: ``do_not_explode`` makes
+	ERPNext blank ``bom_no`` instead of filling it from ``Item.default_bom`` (bom.py
+	set_bom_material_details / get_bom_material_detail), so neither validate_bom_no nor the
+	recursion check can see a BOM these rows never referred to.
+	"""
+	rows = {}
+	for d in data or []:
+		item_code = d.get("item_code")
+		qty = flt(d.get("qty"))
+		if not item_code or item_code == fg_item or qty <= 0:
+			continue
+		row = rows.setdefault(
+			item_code,
+			{
+				"item_code": item_code,
+				"qty": 0.0,
+				"uom": d.get("uom"),
+				"rate": 0,
+				"do_not_explode": 1,
+			},
+		)
+		row["qty"] += qty
+	return list(rows.values())
+
+
+def _detail_tables_rebuild_items(bom):
+	"""Whether doc_events/bom.py _set_bom_items_by_child_tables will re-add standard items."""
+	return any(
+		flt(row.get("quantity"))
+		for table in (
+			"metal_detail",
+			"diamond_detail",
+			"gemstone_detail",
+			"finding_detail",
+		)
+		for row in bom.get(table) or []
+	) or bool(bom.get("other_detail"))
 
 
 def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
@@ -1825,6 +1971,7 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	new_bom = frappe.copy_doc(bom_doc)
 	new_bom.gold_rate_with_gst = flt(gold_rate_with_gst)
 	new_bom.is_active = 1
+	_keep_as_built_bom_off_default(new_bom)
 	new_bom.custom_creation_doctype = self.doctype
 	new_bom.custom_creation_docname = self.name
 	new_bom.company = self.company
@@ -1855,6 +2002,20 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	new_bom.gemstone_detail = []
 	new_bom.other_detail = []
 	new_bom.operations = []
+	# The design BOM's standard items are not this piece's materials: a design BOM made by
+	# the order form carries the finished item itself as its only row. Copied here, ERPNext
+	# fills that row's bom_no from Item.default_bom and then refuses the draft default ("BOM
+	# ... must be submitted", SNC 48ara8a7ti) or, with a submitted default, raises BOM
+	# recursion. The as-built BOM lists what was actually consumed.
+	new_bom.items = []
+	for row in _consumed_bom_items(data, new_bom.item):
+		new_bom.append("items", row)
+	if not new_bom.items:
+		frappe.throw(
+			_(
+				"{0} {1} consumed no materials to build the finished goods BOM from"
+			).format(_(self.doctype), self.name)
+		)
 
 	# Reset header totals to avoid stale data from copied template
 	for field in [
@@ -3558,6 +3719,12 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 		)
 
 	new_bom.insert(ignore_mandatory=True, ignore_links=True)
+	# doc_events/bom.py rebuilds the standard items from the detail tables on submit and
+	# APPENDS them without removing what is there; hand it an empty table, or every material
+	# would be listed twice. Kept only when there is nothing to rebuild from, so the BOM is
+	# never submitted without raw materials.
+	if _detail_tables_rebuild_items(new_bom):
+		new_bom.items = []
 	new_bom.submit()
 	frappe.db.set_value("Serial No", new_bom.tag_no, "custom_bom_no", new_bom.name)
 	self.fg_bom = new_bom.name
@@ -4222,10 +4389,21 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		out: dict = {}
 		clean_total = 0
 		lossy = []
+		# The server (create_mr_wo_stock_entry) refuses more pcs than the MOP Log
+		# batch balance whenever that balance is positive. A transfer typed with
+		# the wrong count leaves the balance below the transfer's own pcs:
+		# MOP-2612-HST9J8 sent 0.582 ct back in as 18 pcs after it left as 23,
+		# so the balance read 18 while the last transfer said 23, and the popup
+		# offered 23 that the server then rejected. Untouched lines therefore
+		# share the positive balance too, never more than it in total.
+		clean_cap = cint(balance_pcs) if cint(balance_pcs) > 0 else None
 		for tok, rem in lines:
 			t = matched.get(tok)
 			if t and abs(flt(t["qty_change"]) - flt(rem)) <= tolerance:
-				out[tok] = cint(t["pcs_change"])
+				pcs = cint(t["pcs_change"])
+				if clean_cap is not None:
+					pcs = max(0, min(pcs, clean_cap - clean_total))
+				out[tok] = pcs
 				clean_total += out[tok]
 			else:
 				lossy.append((tok, t))
@@ -4247,11 +4425,23 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 		balance_pcs = (
 			cint(bal_row.get("pcs_after_transaction_batch_based")) if bal_row else 0
 		)
-		pcs_by_token.update(
-			_allocate_key_pcs(
-				lines, transfer_by_key.get(key) or [], balance_pcs, is_pcs_item
-			)
+		allocated = _allocate_key_pcs(
+			lines, transfer_by_key.get(key) or [], balance_pcs, is_pcs_item
 		)
+		# When these lines hold all the batch's carats, receiving them all must
+		# receive the whole count (create_mr_wo_stock_entry refuses anything
+		# else). Transfer rows can carry fewer pcs than the count -- dummy
+		# MOP-2610-JSX5XZ read 5 against a 4-pc transfer after a receive left
+		# 1 pc behind -- so the rest goes to the largest line; otherwise the
+		# dialog, which caps each line at its offered pcs, could never reach it.
+		if is_pcs_item and balance_pcs > 0 and lines and bal_row:
+			lines_qty = sum(flt(rem) for _tok, rem in lines)
+			batch_qty = flt(bal_row.get("qty_after_transaction_batch_based"))
+			left = balance_pcs - sum(allocated.values())
+			if left > 0 and lines_qty >= batch_qty - tolerance:
+				largest = max(lines, key=lambda line: flt(line[1]))[0]
+				allocated[largest] = allocated.get(largest, 0) + left
+		pcs_by_token.update(allocated)
 
 	rows = []
 	skipped = []
@@ -4628,6 +4818,8 @@ def create_mr_wo_stock_entry(
 	- After SE submit, cancels (full) or cancels+recreates (partial) each SRE.
 	- Relies on doc_events/stock_entry.sync_mop_log_for_stock_entry to bridge
 	  MOP Log rows (is_synced=1).
+	- A receive item may carry its own ``t_warehouse`` (Create SNC lands each borrowed
+	  row where its settlement draws from); otherwise it uses the call's target.
 	"""
 	if isinstance(se_data, str):
 		se_data = json.loads(se_data)
@@ -4700,6 +4892,16 @@ def create_mr_wo_stock_entry(
 	validated_rows = []
 	# sre_actions: list of dicts describing what to do with each SRE post-submit.
 	sre_actions = []
+	# PCS and qty asked for in THIS receive, per D/G (item, batch), with the rows
+	# that asked and the batch's MOP Log count and carats. Two rules use it:
+	# - the pcs total may not exceed the count. Each row's own check compares it
+	#   with the batch's whole count, so two rows of one batch could together take
+	#   more: MOP-2612-HST9J8's MAT-STE-112057 took 23 + 5 against 23 and left the
+	#   count at -5;
+	# - receiving all the carats must receive all the pcs. Otherwise stones stay
+	#   on the count with no carats and the next transfer over-counts: dummy
+	#   MOP-2610-JSX5XZ's MAT-STE-75259 took all 0.35 ct as 3 of 4 pcs.
+	pcs_requested: dict = {}
 	for row in se_data.get("receive_items"):
 		sre_name = row.get("stock_reservation_entry")
 		if not sre_name:
@@ -4878,6 +5080,32 @@ def create_mr_wo_stock_entry(
 						ctx["available_pcs"],
 					)
 				)
+			asked = pcs_requested.setdefault(
+				(sre.item_code, batch_no),
+				{
+					"pcs": 0,
+					"qty": 0.0,
+					"rows": [],
+					"count": cint(ctx["available_pcs"]),
+					"carats": flt(ctx["mop_log_balance_qty"]),
+				},
+			)
+			asked["pcs"] += req_pcs
+			asked["qty"] += req_qty
+			asked["rows"].append(str(row.get("idx") or "?"))
+			if ctx["available_pcs"] and asked["pcs"] > ctx["available_pcs"]:
+				frappe.throw(
+					_(
+						"Rows {0} item {1} batch {2}: Receive PCS {3} in this entry "
+						"exceeds MOP available PCS {4}"
+					).format(
+						", ".join(asked["rows"]),
+						sre.item_code,
+						batch_no,
+						asked["pcs"],
+						ctx["available_pcs"],
+					)
+				)
 
 		# The SRE row being received IS the physical location of this material,
 		# so the source warehouse is read straight off it — exactly what
@@ -4916,6 +5144,7 @@ def create_mr_wo_stock_entry(
 				"pcs": req_pcs,
 				"batch_no": batch_no,
 				"s_warehouse": resolved_warehouse,
+				"t_warehouse": row.get("t_warehouse") or t_warehouse,
 				"inventory_type": row_inventory_type,
 				"customer": row_customer,
 			}
@@ -4940,12 +5169,39 @@ def create_mr_wo_stock_entry(
 			}
 		)
 
+	# All the carats of a batch received -> all its pcs must be received. Checked
+	# after every row is in, since the carats can arrive over several rows. A
+	# count of 0 or below carries no pcs signal and stays unchecked, as above.
+	for (item_code, batch_no), asked in pcs_requested.items():
+		if (
+			asked["count"] > 0
+			and asked["carats"] > tolerance
+			and asked["qty"] >= asked["carats"] - tolerance
+			and asked["pcs"] != asked["count"]
+		):
+			frappe.throw(
+				_(
+					"Rows {0} item {1} batch {2}: receiving all {3} ct must receive "
+					"all {4} pcs (entered {5}). If the count is wrong, correct it first."
+				).format(
+					", ".join(asked["rows"]),
+					item_code,
+					batch_no,
+					round(asked["carats"], precision),
+					asked["count"],
+					asked["pcs"],
+				)
+			)
+
 	# Each row now carries the warehouse of its OWN reservation, so the rows of
 	# one receive can legitimately span warehouses. The header default only
 	# means anything when they all agree; stamping row 0's warehouse on a mixed
 	# receive would mislabel the entry (the per-row `s_warehouse` below is what
 	# actually drives the ledger either way).
 	source_warehouses = {vrow["s_warehouse"] for vrow in validated_rows}
+	# Same rule for targets: rows normally share the call's target, but a row may
+	# carry its own, and then the header is left blank.
+	target_warehouses = {vrow["t_warehouse"] for vrow in validated_rows}
 
 	# Build the Stock Entry. All preceding validations succeeded.
 	frappe.db.savepoint("make_receive_entry")
@@ -4958,20 +5214,30 @@ def create_mr_wo_stock_entry(
 				"manufacturing_order": mo.manufacturing_order,
 				"manufacturing_operation": mo.name,
 				"department": mo.department,
-				"to_warehouse": t_warehouse,
+				"to_warehouse": next(iter(target_warehouses))
+				if len(target_warehouses) == 1
+				else None,
 				"from_warehouse": next(iter(source_warehouses))
 				if len(source_warehouses) == 1
 				else None,
 			}
 		)
 
-		# Checked against every row's source, not just the header: a mixed
-		# receive leaves the header blank, and one bad row must still be caught.
-		if t_warehouse and t_warehouse in source_warehouses:
+		# Checked per row, not against the header: a mixed receive leaves the header
+		# blank, and one bad row must still be caught. Per row, like ERPNext's own
+		# check -- with per-row targets one row's target may be another row's source.
+		clashing = sorted(
+			{
+				vrow["t_warehouse"]
+				for vrow in validated_rows
+				if vrow["t_warehouse"] == vrow["s_warehouse"]
+			}
+		)
+		if clashing:
 			frappe.throw(
 				_(
 					"Source Warehouse and Target Warehouse cannot be the same ({0}). Please check the department's warehouse configuration."
-				).format(t_warehouse)
+				).format(", ".join(clashing))
 			)
 
 		if request_id:
@@ -4988,7 +5254,7 @@ def create_mr_wo_stock_entry(
 					"batch_no": vrow["batch_no"],
 					"manufacturing_operation": mo.name,
 					"s_warehouse": vrow["s_warehouse"],
-					"t_warehouse": t_warehouse,
+					"t_warehouse": vrow["t_warehouse"],
 					"inventory_type": vrow["inventory_type"],
 					"customer": vrow["customer"],
 				},
@@ -5712,15 +5978,17 @@ def _unused_row_ownership(row, target_item):
 	source = (inventory_type, customer)
 	if inventory_type not in ("Customer Goods", "Customer Stock"):
 		return source, source
-	if not frappe.db.get_value(
-		"Item", target_item, "custom_inventory_type_can_be_customer_goods"
-	):
+	if not can_be_customer_goods(target_item):
 		frappe.msgprint(
 			_(
 				"{0} cannot hold customer goods, so the unused/loose material received "
-				"from {1} is booked as Regular Stock. Enable <b>Inventory Type Can Be "
-				"Customer Goods</b> on {0} to retain the customer's ownership."
-			).format(frappe.bold(target_item), frappe.bold(row.item_code)),
+				"from {1} is booked as Regular Stock. Enable {2} on {0} to retain the "
+				"customer's ownership."
+			).format(
+				frappe.bold(target_item),
+				frappe.bold(row.item_code),
+				frappe.bold(_(CUSTOMER_GOODS_FLAG_LABEL)),
+			),
 			indicator="orange",
 			alert=True,
 		)
@@ -6184,8 +6452,8 @@ def _report_inherited_negative_baselines(new_mop, negative_baselines):
 
 	* ``frappe.log_error`` -- the durable one. Employee IR submit can run through
 	  Frappe's Submission Queue, where a ``msgprint`` lands in the job log and
-	  never reaches the operator (same reason ``_warn_customer_loss_spill`` in
-	  employee_ir.py keeps a durable ``flags`` trace alongside its message).
+	  never reaches the operator (the same reason employee_ir.py's
+	  ``_announce_customer_loss_posted`` leaves a timeline comment).
 	* ``frappe.msgprint`` without ``alert=True`` -- a dialog the operator must
 	  dismiss, not a toast that vanishes during the submit's form reload.
 
