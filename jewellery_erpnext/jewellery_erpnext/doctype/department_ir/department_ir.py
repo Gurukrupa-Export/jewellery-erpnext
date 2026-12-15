@@ -358,8 +358,10 @@ class DepartmentIR(Document):
 			doc.add_start_time_log(
 				frappe._dict({"department_from_time": get_datetime(dt_string)})
 			)
-			# The PMO weight roll-up reads only the PMO's work orders, which this loop
-			# does not change: run it once per PMO after the loop, not once per row.
+			# The PMO weight roll-up re-sums the PMO's work orders from the table. After a
+			# PMO's last row nothing below changes those work orders (sync_mwo_weights above
+			# runs before each save, as before), so one roll-up per PMO after the loop writes
+			# the same values the last per-row roll-up wrote.
 			doc.flags.skip_pmo_weight_details = True
 			doc.save()
 			if doc.manufacturing_order:
