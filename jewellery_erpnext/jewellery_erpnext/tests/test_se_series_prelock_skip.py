@@ -93,8 +93,8 @@ class TestSeriesStatementsIssued(unittest.TestCase):
 	def _series_sql(self, se):
 		db = MagicMock()
 		with patch.object(se_events.frappe, "conf", frappe._dict()), patch.object(
-			lock_order.frappe, "db", db
-		), patch.object(
+			lock_order.frappe, "flags", frappe._dict()
+		), patch.object(lock_order.frappe, "db", db), patch.object(
 			lock_order, "document_naming_rule_for_doc", return_value=None
 		), patch.object(
 			lock_order, "series_prefix_for_doc", return_value="MAT-STE-"
