@@ -1,4 +1,4 @@
-"""Provision the ownership-split amount fields on ``Sales Order Item``.
+"""Provision the ownership-split amount fields and the charge-row flag on ``Sales Order Item``.
 
 ``_update_bom_totals`` in ``doc_events/sales_order.py`` splits every row's amount into the
 portion priced from company-owned material (metal, finding, diamond, gemstone plus the
@@ -12,6 +12,11 @@ config on real and CI sites: the ``after_migrate`` hook that would sync it is di
 (``hooks.py``) and ``install-app`` marks patches complete without running them on fresh
 sites. Without the columns the values assigned in ``_update_bom_totals`` are silently
 dropped on save, so the header totals always read zero.
+
+``custom_is_subcontracting_charge_row`` marks the aggregated "Subcontracting Charges" row
+that ``add_hybrid_outwork_row`` appends to a Hybrid order. ``before_validate`` drops the
+previous save's row by that flag before rebuilding it; without the column the flag is never
+stored, so every re-save of a Hybrid order appends another charge row.
 
 ``insert_after`` anchors on the STANDARD ``base_price_list_rate``: ``post_model_sync``
 patches run before ``sync_fixtures()`` / ``sync_customizations()``, so no custom field is
@@ -46,11 +51,21 @@ def execute():
 				"label": "Customer Supplied Amount",
 				"module": "Jewellery Erpnext",
 			},
+			{
+				"fieldname": "custom_is_subcontracting_charge_row",
+				"fieldtype": "Check",
+				"insert_after": "custom_customer_supplied_amount",
+				"label": "Is Subcontracting Charge Row",
+				"hidden": 1,
+				"read_only": 1,
+				"module": "Jewellery Erpnext",
+			},
 		]
 	}
 
 	create_custom_fields(custom_fields, ignore_validate=True)
 	frappe.logger().info(
 		"add_sales_order_item_ownership_amount_fields: ensured "
-		"custom_company_owned_amount / custom_customer_supplied_amount on Sales Order Item"
+		"custom_company_owned_amount / custom_customer_supplied_amount / "
+		"custom_is_subcontracting_charge_row on Sales Order Item"
 	)
