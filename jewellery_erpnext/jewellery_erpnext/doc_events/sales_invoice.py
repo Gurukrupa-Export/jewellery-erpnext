@@ -92,6 +92,37 @@ def _labour_e_invoice_item(metal_touch):
 	return item
 
 
+def _get_customer_metal_purity(customer, row, row_s):
+	"""Purity the customer is billed at for this metal type/touch; throws if not set."""
+	purity = frappe.db.get_value(
+		"Metal Criteria",
+		{
+			"parent": customer,
+			"metal_type": row.metal_type,
+			"metal_touch": row.metal_touch,
+		},
+		"metal_purity",
+	)
+	if purity is None:
+		frappe.throw(
+			_(
+				"Item row {0}: Metal Criteria is not set for customer {1} ({2}, {3})"
+			).format(row_s.idx, customer, row.metal_type, row.metal_touch)
+		)
+	return purity
+
+
+def _bom_values(bom_name, fields):
+	"""Read only ``fields`` of a BOM (attribute access, like the document).
+
+	Same failure as ``frappe.get_doc`` when the BOM does not exist.
+	"""
+	values = frappe.db.get_value("BOM", bom_name, fields, as_dict=True)
+	if not values:
+		frappe.throw(_("BOM {0} not found").format(bom_name), frappe.DoesNotExistError)
+	return values
+
+
 def before_validate(self, method):
 	if self.is_return:
 		for row in self.get("invoice_item") or []:
@@ -162,10 +193,9 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						customer_metal_purity = _get_customer_metal_purity(
+							self.customer, row, row_s
+						)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -198,10 +228,9 @@ def before_validate(self, method):
 							row.wastage_amount = 0
 							continue
 
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						customer_metal_purity = _get_customer_metal_purity(
+							self.customer, row, row_s
+						)
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -263,7 +292,19 @@ def validate(self, method):
 		)
 		for row_s in self.items:
 			if row_s.bom:
-				bom_doc = frappe.get_doc("BOM", row_s.bom)
+				bom_doc = _bom_values(
+					row_s.bom,
+					[
+						"total_diamond_pcs",
+						"total_gemstone_pcs",
+						"total_other_weight",
+						"total_metal_weight",
+						"finding_weight",
+						"total_diamond_weight_in_gms",
+						"total_gemstone_weight_in_gms",
+						"gross_weight",
+					],
+				)
 				row_s.custom_diamond_pcs = bom_doc.total_diamond_pcs
 				row_s.custom_gemstone_pcs = bom_doc.total_gemstone_pcs
 				row_s.custom_other_weight = bom_doc.total_other_weight
@@ -437,7 +478,7 @@ def on_submit(self, method):
 			if row.item_code == "Subcontracting Charges":
 				return
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += round(bom_doc.making_charge, 2)
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -519,7 +560,7 @@ def on_submit(self, method):
 		total_making_charge = 0
 		for row in self.items:
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += bom_doc.making_charge
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -595,7 +636,7 @@ def on_submit(self, method):
 		for row in self.items:
 			if not row.bom:
 				continue
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			bom_doc = _bom_values(row.bom, ["certification_amount"])
 			if bom_doc.certification_amount and separate_hallmarking_invoice:
 				certification_item = frappe.db.get_value(
 					"E Invoice Item",
