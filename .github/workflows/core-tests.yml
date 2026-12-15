@@ -91,6 +91,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_variant_v_group
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_not_allowed_attribute_values
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_data_export
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_ensure_read_path_indexes
           # Added 2026-12-08: test modules that were in the repo but in no workflow.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_sales_inventory_dimension
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_backfill_non_stock_entry_dimensions
