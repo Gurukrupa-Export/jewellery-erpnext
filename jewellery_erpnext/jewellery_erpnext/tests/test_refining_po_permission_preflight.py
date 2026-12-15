@@ -351,6 +351,12 @@ class TestPreflightTripwire(_PreflightCase):
 		},
 	}
 
+	#: Added to that call by later ERPNext v16 releases. The preflight leaves it out: the
+	#: refinery PO never sets contact_person, so both calls get the parameter's None default.
+	OPTIONAL_SET_MISSING_VALUES_KEYWORDS = {
+		"contact_person": "self.get('contact_person')",
+	}
+
 	#: Fields of the refinery PO that feed that call; create_external_refining_po must leave
 	#: them unset for the replay's defaults (None / True) to match.
 	PO_FIELDS_THE_REPLAY_LEAVES_UNSET = {
@@ -359,6 +365,7 @@ class TestPreflightTripwire(_PreflightCase):
 		"dispatch_address",
 		"billing_address",
 		"ignore_default_payment_terms_template",
+		"contact_person",
 	}
 
 	def test_set_missing_values_still_makes_the_replayed_call(self):
@@ -367,11 +374,12 @@ class TestPreflightTripwire(_PreflightCase):
 		)
 		self.assertEqual(len(calls), 1, "expected exactly one _get_party_details call")
 		call = calls[0]
+		keywords = {k.arg: ast.unparse(k.value) for k in call.keywords}
+		for name, value in self.OPTIONAL_SET_MISSING_VALUES_KEYWORDS.items():
+			if keywords.get(name) == value:
+				del keywords[name]
 		self.assertEqual(
-			{
-				"args": [ast.unparse(a) for a in call.args],
-				"keywords": {k.arg: ast.unparse(k.value) for k in call.keywords},
-			},
+			{"args": [ast.unparse(a) for a in call.args], "keywords": keywords},
 			self.EXPECTED_SET_MISSING_VALUES_CALL,
 		)
 
@@ -391,6 +399,8 @@ class TestPreflightTripwire(_PreflightCase):
 			"company_address",
 		):
 			self.assertIsNone(signature.parameters[omitted].default, omitted)
+		if "contact_person" in signature.parameters:
+			self.assertIsNone(signature.parameters["contact_person"].default)
 
 	def test_erpnext_still_checks_select_on_the_template_by_name(self):
 		# _denied_po_tax_template reads require_permission's doctype/name locals.

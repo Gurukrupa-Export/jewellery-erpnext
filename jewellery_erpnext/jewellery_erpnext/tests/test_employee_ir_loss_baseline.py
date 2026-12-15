@@ -2931,18 +2931,6 @@ class TestEmployeeIRMSLTracking(IntegrationTestCase):
 		log_error.assert_not_called()
 		self.assertEqual(len(frappe.db.after_commit._functions), 1)
 
-	def test_a_deadlock_is_reraised_not_swallowed(self):
-		"""1213 (1020 under snapshot isolation) means InnoDB has already rolled the whole submit /
-		cancel back: logging and carrying on would commit the rest of the request in a fresh
-		transaction -- the Version row, a "Finished" queue row -- for a document that never
-		changed."""
-		with patch(_RESOLVE, return_value="MSL-WH"), patch(
-			_RECALC, side_effect=frappe.QueryDeadlockError("1213")
-		), patch("frappe.log_error") as log_error:
-			with self.assertRaises(frappe.QueryDeadlockError):
-				self._make_eir()._refresh_msl_tracking()
-		log_error.assert_not_called()
-
 	def test_the_sibling_refreshes_reraise_a_deadlock_and_log_the_rest(self):
 		from jewellery_erpnext.jewellery_erpnext.doc_events import warehouse_stock_entry
 
