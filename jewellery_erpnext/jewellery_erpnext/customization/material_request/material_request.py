@@ -91,6 +91,12 @@ def make_mop_stock_entry(self, **kwargs):
 		return new_se_doc.name
 
 	except Exception as e:
+		# A frappe.throw above (or in the Stock Entry's own validation) has already shown
+		# its message -- frappe stamps such exceptions with __frappe_exc_id. Throwing it
+		# again showed the message twice and filed an Error Log for an ordinary
+		# validation, so pass it on unchanged. Anything else is logged and surfaced.
+		if getattr(e, "__frappe_exc_id", None):
+			raise
 		frappe.log_error("data Error", e)
 		frappe.throw(str(e))
 		return e

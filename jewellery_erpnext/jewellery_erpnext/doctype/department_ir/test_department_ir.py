@@ -2297,8 +2297,13 @@ class TestDepartmentIRCurrentOperationWiring(IntegrationTestCase):
 		set_values = []
 
 		def get_value(doctype, filters=None, *args, **kwargs):
-			if doctype == "Manufacturing Operation" and isinstance(filters, dict):
-				return "MOP-NEW"
+			if doctype == "Manufacturing Operation":
+				if isinstance(filters, dict):
+					# The operation this issue created.
+					return "MOP-NEW"
+				if filters == "MOP-NEW":
+					# get_doc_values reads only its name, not the whole document.
+					return FrappeDict(name="MOP-NEW")
 			return None
 
 		with (
