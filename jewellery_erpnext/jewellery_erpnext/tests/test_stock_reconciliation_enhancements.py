@@ -1503,7 +1503,8 @@ class TestChildItemCodeMandatory(_Base):
 		)
 		self.assertEqual(
 			fields["warehouse"]["mandatory_depends_on"],
-			"eval:!(parent && parent.previous_child_stock_reconciliation)",
+			# Employee Raw Material (main_slip) children count by parent warehouse: no row warehouse
+			"eval:!(parent && (parent.previous_child_stock_reconciliation || parent.main_slip))",
 		)
 
 
@@ -1986,3 +1987,109 @@ class TestChildItemsLockedInApproval(_Base):
 
 	def test_a_new_child_goes_through(self):
 		self._child(_locked_rows(qty=3.0), before=False).before_validate()
+
+
+def _comparison_rows(**overrides):
+	"""Two Stock Comparison rows; ``overrides`` change the second one."""
+	rows = [
+		_row(
+			name="c1",
+			item_code="M-G-22KT-91.75-Y",
+			qty=10.0,
+			currenty_qty=9.5,
+			diff_qty=0.5,
+		),
+		_row(
+			name="c2",
+			item_code="D-1",
+			qty=2.0,
+			currenty_qty=2.0,
+			diff_qty=0.0,
+			qty_to_adjust=0,
+		),
+	]
+	rows[1].update(overrides)
+	return rows
+
+
+class TestStockComparisonLockedInApproval(_Base):
+	"""Stock Reconciliation: the Stock Comparison rows are fixed in Send For Approval, as Items."""
+
+	def _changed(self, new_rows):
+		return sr.items_changed(
+			_Doc(custom_stock_comparison=new_rows),
+			_Doc(custom_stock_comparison=_comparison_rows()),
+			sr.LOCKED_COMPARISON_FIELDS,
+			"custom_stock_comparison",
+		)
+
+	@staticmethod
+	def _doc(comparison, items=None, before_state="Send For Approval", docstatus=0):
+		saved = _Doc(
+			workflow_state=before_state,
+			items=_locked_rows(),
+			custom_stock_comparison=_comparison_rows(),
+		)
+		doc = _Doc(
+			name="MAT-RECO-1",
+			workflow_state=before_state,
+			docstatus=docstatus,
+			items=items if items is not None else _locked_rows(),
+			custom_stock_comparison=comparison,
+		)
+		doc.get_doc_before_save = lambda: saved
+		return doc
+
+	def test_the_same_comparison_is_unchanged(self):
+		self.assertFalse(self._changed(_comparison_rows()))
+
+	def test_a_qty_to_adjust_change_counts(self):
+		self.assertTrue(self._changed(_comparison_rows(qty_to_adjust=0.25)))
+
+	def test_a_counted_qty_change_counts(self):
+		self.assertTrue(self._changed(_comparison_rows(currenty_qty=1.5)))
+
+	def test_an_added_comparison_row_counts(self):
+		self.assertTrue(
+			self._changed(_comparison_rows() + [_row(name="c3", item_code="D-3")])
+		)
+
+	def test_recomputed_difference_and_pure_weight_do_not_count(self):
+		self.assertFalse(
+			self._changed(_comparison_rows(diff_qty=-3.0, pure_weight=1.2))
+		)
+
+	def test_a_comparison_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(
+				self._doc(_comparison_rows(qty_to_adjust=1))
+			)
+		self.assertIn("Stock Comparison", str(raised.exception))
+		self.assertIn("MAT-RECO-1", str(raised.exception))
+
+	def test_an_items_change_in_approval_still_names_items(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(
+				self._doc(_comparison_rows(), items=_locked_rows(qty=3.0))
+			)
+		self.assertIn("Items can't be changed", str(raised.exception))
+
+	def test_both_tables_stay_editable_in_draft(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(
+				_comparison_rows(qty_to_adjust=1),
+				items=_locked_rows(qty=3.0),
+				before_state="Draft",
+			)
+		)
+
+	def test_approve_goes_through(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_comparison_rows(qty_to_adjust=1), docstatus=1)
+		)
+
+	def test_the_child_locks_only_its_items(self):
+		self.assertEqual(list(sr.LOCKED_CHILD_TABLES), ["items"])
+		self.assertEqual(
+			list(sr.LOCKED_RECONCILIATION_TABLES), ["items", "custom_stock_comparison"]
+		)

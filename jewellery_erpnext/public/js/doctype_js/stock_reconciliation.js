@@ -342,6 +342,8 @@ function sr_get_employee_items_dialog(frm) {
 				},
 				onchange() {
 					dialog.set_value("item_codes", []);
+					// Default Warehouse follows the first Parent Warehouse: set, replaced or cleared.
+					sr_set_default_warehouse(frm, (dialog.get_value("parent_warehouses") || [])[0]);
 				},
 			},
 			{
@@ -434,8 +436,9 @@ function sr_add_fetched_items(frm, rows) {
 	});
 }
 
-// While the Stock Reconciliation waits for approval its rows are fixed (the server refuses a change:
-// stock_reonciliation.validate_items_locked_in_approval). Header fields stay editable.
+// While the Stock Reconciliation waits for approval its Items and Stock Comparison rows are fixed
+// (the server refuses a change: stock_reonciliation.validate_items_locked_in_approval). Header
+// fields stay editable.
 const SR_APPROVAL_STATE = "Send For Approval";
 // Buttons that add or replace rows. "Get Work Orders" comes from the DB Client Script
 // "Stock Reconciliation Get work Order", whose refresh runs after this one.
@@ -465,9 +468,16 @@ function sr_lock_items_for_approval(frm) {
 	// ERPNext's refresh already resets items' read_only (it keeps an Adjustment Entry read-only),
 	// so only the lock is set here.
 	if (locked) frm.set_df_property("items", "read_only", 1);
-	if (frm.fields_dict.scan_barcode) {
-		const base = frappe.meta.get_docfield(frm.doctype, "scan_barcode");
-		frm.set_df_property("scan_barcode", "read_only", locked ? 1 : cint(base?.read_only));
+	// Stock Comparison and the scan field: locked, else back to their meta values.
+	["scan_barcode", "custom_stock_comparison"].forEach((fieldname) => {
+		if (!frm.fields_dict[fieldname]) return;
+		const base = frappe.meta.get_docfield(frm.doctype, fieldname);
+		frm.set_df_property(fieldname, "read_only", locked ? 1 : cint(base?.read_only));
+	});
+	// "Get Child Stock Reconcilliation" fills Stock Comparison.
+	if (frm.fields_dict.custom_get_child_stock_reconcilliation) {
+		const base = frappe.meta.get_docfield(frm.doctype, "custom_get_child_stock_reconcilliation");
+		frm.toggle_display("custom_get_child_stock_reconcilliation", !locked && !cint(base?.hidden));
 	}
 	if (!locked) return;
 	const remove_row_buttons = () => {
