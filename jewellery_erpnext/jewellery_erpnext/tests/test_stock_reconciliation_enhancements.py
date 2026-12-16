@@ -1663,7 +1663,7 @@ class TestChildReconciliationFollowsParent(_Base):
 						"stock_reconciliation_status",
 						"Send For Approval",
 					),
-					{"update_modified": False},
+					{},  # modified moves too: the child's "Last Edited" follows the parent
 				)
 			],
 		)
@@ -1767,3 +1767,37 @@ class TestChildReconciliationFollowsParent(_Base):
 		self.assertEqual(len(sql), 1)
 		self.assertIn("stock_reconciliation_status", sql[0])
 		self.assertIn("nullif(s.workflow_state, '')", sql[0])
+
+
+class TestChildSubmittedWithItsParent(_Base):
+	"""The child's own state follows the parent: it cannot be submitted ahead of it, and stays
+	editable while the parent waits for approval."""
+
+	_child = TestChildReconciliationFollowsParent._child
+	_child_module = TestChildReconciliationFollowsParent._child_module
+	_parent = staticmethod(TestChildReconciliationFollowsParent._parent)
+
+	def test_submit_while_the_parent_is_draft_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(self._parent("Draft")).before_submit()
+		self.assertIn("(Draft)", str(raised.exception))
+
+	def test_submit_while_the_parent_waits_for_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(self._parent("Send For Approval")).before_submit()
+		self.assertIn("(Send For Approval)", str(raised.exception))
+
+	def test_submit_with_the_parent_goes_through(self):
+		# submit_child_reconciliations: the parent is already docstatus 1 in the same transaction
+		self._child(self._parent("Submitted", 1)).before_submit()
+
+	def test_a_child_without_a_reconciliation_is_not_held(self):
+		child = self._child(self._parent("Draft"))
+		child.stock_reconcillation = None
+		child.before_submit()
+
+	def test_editing_while_waiting_for_approval_keeps_the_state(self):
+		child = self._child(self._parent("Send For Approval"), new=False, changed=False)
+		child.validate_stock_reconciliation_link()  # the link did not change: not re-checked
+		child.set_stock_reconciliation_status()
+		self.assertEqual(child.stock_reconciliation_status, "Send For Approval")

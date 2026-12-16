@@ -692,7 +692,8 @@ def reconciliation_status(workflow_state, docstatus):
 
 
 def set_child_reconciliation_status(name, status):
-	"""Write ``status`` on every Child Stock Reconcilation of Stock Reconciliation ``name``."""
+	"""Write ``status`` on every Child Stock Reconcilation of Stock Reconciliation ``name``. Their
+	modified / modified_by move too, so "Last Edited" shows when the parent's state moved them."""
 	if not name or not _has_field(CHILD_RECONCILIATION, CHILD_STATUS_FIELD):
 		return
 	frappe.db.set_value(
@@ -700,7 +701,6 @@ def set_child_reconciliation_status(name, status):
 		{"stock_reconcillation": name},
 		CHILD_STATUS_FIELD,
 		status,
-		update_modified=False,
 	)
 
 

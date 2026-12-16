@@ -24,6 +24,25 @@ class ChildStockReconcilation(Document):
 		self.validate_item_codes()
 		self.set_pure_weight()
 
+	def before_submit(self):
+		"""A child is submitted together with its Stock Reconciliation (submit_child_reconciliations,
+		when the parent is already docstatus 1 in the same transaction), never ahead of it: its state
+		follows the parent's (Draft, Send For Approval, Submitted)."""
+		if not self.get("stock_reconcillation"):
+			return
+		reco = self._stock_reconciliation()
+		if reco and reco.docstatus != 1:
+			frappe.throw(
+				_(
+					"Child Stock Reconcilation is submitted together with its Stock Reconciliation "
+					"{0} ({1}). Submit or approve the Stock Reconciliation instead."
+				).format(
+					frappe.bold(self.stock_reconcillation),
+					reconciliation_status(reco.get("workflow_state"), reco.docstatus),
+				),
+				title=_("Submitted With Its Stock Reconciliation"),
+			)
+
 	def _stock_reconciliation(self):
 		fields = ["docstatus"]
 		for field in ("workflow_state", "custom_department"):
