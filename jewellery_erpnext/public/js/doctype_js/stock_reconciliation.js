@@ -23,6 +23,7 @@ frappe.ui.form.on("Stock Reconciliation", {
 		// still overrides get_items in its setup cannot replace this dialog.
 		frm.events.get_items = (frm) => sr_get_items_dialog(frm);
 		sr_set_department_from_employee(frm);
+		sr_colour_differences();
 	},
 
 	refresh(frm) {
@@ -53,6 +54,33 @@ frappe.ui.form.on("Stock Comparison", {
 	currenty_qty: sr_schedule_recalculate,
 	custom_stock_comparison_remove: sr_schedule_recalculate,
 });
+
+// Positive amounts green, negative red (zero stays neutral). Display only: a formatter on the
+// docfield, used by the read-only header totals and the Stock Comparison grid.
+const SR_SIGN_COLOURS = [
+	// [doctype, fieldname, which sign the stored value means]
+	["Stock Reconciliation", "custom_positive_difference_qty", "positive"],
+	["Stock Reconciliation", "custom_negative_difference_qty", "negative"], // stored as a magnitude
+	["Stock Comparison", "diff_qty", "signed"],
+	["Stock Comparison", "pure_weight", "signed"],
+];
+
+function sr_colour_differences() {
+	SR_SIGN_COLOURS.forEach(([doctype, fieldname, sign]) => {
+		const df = frappe.meta.docfield_map?.[doctype]?.[fieldname];
+		if (!df || df._sr_sign_colour) return;
+		df._sr_sign_colour = true;
+		df.formatter = (value, docfield, options, doc) => {
+			const html = frappe.form.formatters.Float(value, docfield, options, doc);
+			const v = flt(value);
+			let cls = "";
+			if (sign === "positive" && v > 0) cls = "text-success";
+			else if (sign === "negative" && v > 0) cls = "text-danger";
+			else if (sign === "signed") cls = v > 0 ? "text-success" : v < 0 ? "text-danger" : "";
+			return cls ? `<div class="${cls}">${html}</div>` : html;
+		};
+	});
+}
 
 function sr_schedule_recalculate(frm) {
 	// Several fields change together (item_code fetches item_group and stock_uom): recalculate once.

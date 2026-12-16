@@ -672,6 +672,97 @@ def set_department_from_employee(self, method=None):
 		self.custom_department = department
 
 
+CHILD_RECONCILIATION = "Child Stock Reconcilation"
+CHILD_STATUS_FIELD = "stock_reconciliation_status"
+# The Stock Reconciliation workflow state a Child Stock Reconcilation may be linked in.
+DRAFT_STATE = "Draft"
+DOCSTATUS_LABELS = {0: "Draft", 1: "Submitted", 2: "Cancelled"}
+
+
+def reconciliation_status(workflow_state, docstatus):
+	"""What a Child Stock Reconcilation shows as its Stock Reconciliation's status: the workflow
+	state, else Draft / Submitted / Cancelled from the docstatus.
+
+	A cancelled document is always "Cancelled": a cancel made in code (doc.cancel(), a script, a
+	list-view bulk cancel) skips Frappe's _validate() and so set_workflow_state_on_action, leaving
+	workflow_state at "Submitted" with docstatus 2."""
+	if cint(docstatus) == 2:
+		return DOCSTATUS_LABELS[2]
+	return cstr(workflow_state) or DOCSTATUS_LABELS.get(cint(docstatus), "Draft")
+
+
+def set_child_reconciliation_status(name, status):
+	"""Write ``status`` on every Child Stock Reconcilation of Stock Reconciliation ``name``. Their
+	modified / modified_by move too, so "Last Edited" shows when the parent's state moved them."""
+	if not name or not _has_field(CHILD_RECONCILIATION, CHILD_STATUS_FIELD):
+		return
+	frappe.db.set_value(
+		CHILD_RECONCILIATION,
+		{"stock_reconcillation": name},
+		CHILD_STATUS_FIELD,
+		status,
+	)
+
+
+def sync_child_reconciliation_status(self, method=None):
+	"""on_update / on_update_after_submit: the children show this reconciliation's status
+	(Draft, Send For Approval, Submitted, ...)."""
+	set_child_reconciliation_status(
+		self.name, reconciliation_status(self.get("workflow_state"), self.docstatus)
+	)
+
+
+def cancel_child_reconciliations(self, method=None):
+	"""on_cancel: cancel the submitted Child Stock Reconcilations of this Stock Reconciliation and
+	show them its Cancelled status (drafts keep docstatus 0). Runs before Frappe's back-link check,
+	so the submitted children do not block the cancel. A child that fails stops the cancel."""
+	for name in frappe.get_all(
+		CHILD_RECONCILIATION,
+		filters={"stock_reconcillation": self.name, "docstatus": 1},
+		pluck="name",
+		order_by="name asc",
+	):
+		child = frappe.get_doc(CHILD_RECONCILIATION, name)
+		child.flags.ignore_permissions = True
+		try:
+			child.cancel()
+		except frappe.ValidationError as e:
+			frappe.throw(
+				_("Child Stock Reconcilation {0} could not be cancelled: {1}").format(
+					frappe.bold(name), cstr(e)
+				),
+				title=_("Child Stock Reconcilation Not Cancelled"),
+			)
+	sync_child_reconciliation_status(self)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def draft_stock_reconciliation_query(
+	doctype, txt, searchfield, start, page_len, filters
+):
+	"""Link options for Child Stock Reconcilation.stock_reconcillation: the Stock Reconciliations
+	in Draft, of the child's department when it has one (``filters.department``)."""
+	filters = frappe._dict(filters or {})
+	conditions = {"docstatus": 0}
+	if _has_field("Stock Reconciliation", "workflow_state"):
+		conditions["workflow_state"] = DRAFT_STATE
+	if filters.get("department") and _has_field(
+		"Stock Reconciliation", "custom_department"
+	):
+		conditions["custom_department"] = filters.department
+	return frappe.get_list(
+		"Stock Reconciliation",
+		filters=conditions,
+		or_filters={"name": ["like", f"%{txt}%"]} if txt else None,
+		fields=["name", "posting_date"],
+		order_by="modified desc",
+		start=start,
+		page_length=page_len,
+		as_list=True,
+	)
+
+
 def submit_child_reconciliations(self, method=None):
 	"""on_submit: submit every draft Child Stock Reconcilation of this Stock Reconciliation. A
 	child that fails stops the submit (same transaction), so nothing is left half-submitted."""
@@ -773,6 +864,9 @@ def restore_workflow_state(doctype, name):
 	if not previous or previous == current:
 		return None
 	frappe.db.set_value(doctype, name, field, previous, update_modified=False)
+	if doctype == "Stock Reconciliation":
+		# its children must not keep showing the false "Submitted"
+		set_child_reconciliation_status(name, previous)
 	return field, previous
 
 

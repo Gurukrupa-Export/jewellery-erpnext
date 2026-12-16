@@ -1273,6 +1273,8 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 			)
 		)
 		reco.add_comment = lambda comment_type, text: self.comments.append(text)
+		# the restored state is also shown on its Child Stock Reconcilations
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
 		with patch.object(
 			frappe, "session", frappe._dict(user="approver@gkexport.com")
 		):
@@ -1503,3 +1505,299 @@ class TestChildItemCodeMandatory(_Base):
 			fields["warehouse"]["mandatory_depends_on"],
 			"eval:!(parent && parent.previous_child_stock_reconciliation)",
 		)
+
+
+class TestChildReconciliationFollowsParent(_Base):
+	"""Child Stock Reconcilation: linked only to a Draft reconciliation of its department; shows
+	(and, on cancel, takes) its Stock Reconciliation's status."""
+
+	def _child_module(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation import (
+			child_stock_reconcilation as ch,
+		)
+
+		return ch
+
+	def _child(
+		self, parent, department="Casting - GEPL", docstatus=0, new=True, changed=True
+	):
+		ch = self._child_module()
+		child = ch.ChildStockReconcilation.__new__(ch.ChildStockReconcilation)
+		child.__dict__.update(
+			doctype="Child Stock Reconcilation",
+			stock_reconcillation="MAT-RECO-1",
+			department=department,
+			docstatus=docstatus,
+			items=[],
+		)
+		child.is_new = lambda: new
+		child.has_value_changed = lambda field: changed
+		self.stack.enter_context(patch.object(ch, "_has_field", return_value=True))
+		self.stack.enter_context(
+			patch.object(
+				frappe, "db", SimpleNamespace(get_value=lambda *a, **k: parent)
+			)
+		)
+		return child
+
+	@staticmethod
+	def _parent(workflow_state="Draft", docstatus=0, department="Casting - GEPL"):
+		return frappe._dict(
+			workflow_state=workflow_state,
+			docstatus=docstatus,
+			custom_department=department,
+		)
+
+	# -- 1a: Draft, same department -------------------------------------------------------------
+
+	def test_a_draft_of_the_same_department_is_accepted(self):
+		child = self._child(self._parent())
+		child.validate_stock_reconciliation_link()
+		child.set_stock_reconciliation_status()
+		self.assertEqual(child.stock_reconciliation_status, "Draft")
+
+	def test_a_reconciliation_waiting_for_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(
+				self._parent("Send For Approval")
+			).validate_stock_reconciliation_link()
+		self.assertIn("Send For Approval", str(raised.exception))
+
+	def test_a_submitted_reconciliation_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._child(
+				self._parent("Submitted", 1)
+			).validate_stock_reconciliation_link()
+
+	def test_another_departments_reconciliation_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(
+				self._parent(department="Waxing - GEPL")
+			).validate_stock_reconciliation_link()
+		self.assertIn("Waxing - GEPL", str(raised.exception))
+
+	def test_an_unchanged_link_and_a_child_being_submitted_are_not_rechecked(self):
+		parent = self._parent("Submitted", 1)
+		self._child(
+			parent, new=False, changed=False
+		).validate_stock_reconciliation_link()
+		self._child(parent, docstatus=1).validate_stock_reconciliation_link()
+
+	def test_the_dropdown_offers_only_draft_reconciliations_of_the_department(self):
+		calls = []
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_list",
+				side_effect=lambda dt, **kw: calls.append((dt, kw)) or [],
+			)
+		)
+		# the search-input decorator checks the DocType exists
+		self.stack.enter_context(
+			patch.object(frappe, "db", SimpleNamespace(exists=lambda *a, **k: True))
+		)
+		sr.draft_stock_reconciliation_query(
+			"Stock Reconciliation",
+			"RECO",
+			"name",
+			0,
+			20,
+			{"department": "Casting - GEPL"},
+		)
+		doctype, kwargs = calls[0]
+		self.assertEqual(doctype, "Stock Reconciliation")
+		self.assertEqual(
+			kwargs["filters"],
+			{
+				"docstatus": 0,
+				"workflow_state": "Draft",
+				"custom_department": "Casting - GEPL",
+			},
+		)
+		self.assertEqual(kwargs["or_filters"], {"name": ["like", "%RECO%"]})
+
+	# -- 1b: the status follows the parent --------------------------------------------------------
+
+	def test_status_is_the_workflow_state_else_the_docstatus(self):
+		self.assertEqual(
+			sr.reconciliation_status("Send For Approval", 0), "Send For Approval"
+		)
+		self.assertEqual(sr.reconciliation_status(None, 0), "Draft")
+		self.assertEqual(sr.reconciliation_status("", 1), "Submitted")
+		self.assertEqual(sr.reconciliation_status(None, 2), "Cancelled")
+
+	def test_a_cancel_made_in_code_shows_cancelled(self):
+		# doc.cancel() skips _validate(), so workflow_state stays "Submitted" with docstatus 2
+		self.assertEqual(sr.reconciliation_status("Submitted", 2), "Cancelled")
+		self._capture_set_value()
+		self.stack.enter_context(patch.object(frappe, "get_all", return_value=[]))
+		sr.cancel_child_reconciliations(
+			_Doc(name="MAT-RECO-1", workflow_state="Submitted", docstatus=2)
+		)
+		self.assertEqual(self.writes[0][0][3], "Cancelled")
+
+	def _capture_set_value(self):
+		self.writes = []
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(set_value=lambda *a, **k: self.writes.append((a, k))),
+			)
+		)
+
+	def test_every_save_pushes_the_status_to_the_children(self):
+		self._capture_set_value()
+		sr.sync_child_reconciliation_status(
+			_Doc(name="MAT-RECO-1", workflow_state="Send For Approval", docstatus=0)
+		)
+		self.assertEqual(
+			self.writes,
+			[
+				(
+					(
+						"Child Stock Reconcilation",
+						{"stock_reconcillation": "MAT-RECO-1"},
+						"stock_reconciliation_status",
+						"Send For Approval",
+					),
+					{},  # modified moves too: the child's "Last Edited" follows the parent
+				)
+			],
+		)
+
+	def test_cancel_cancels_the_submitted_children_and_shows_cancelled(self):
+		self._capture_set_value()
+		cancelled, queried = [], []
+
+		class _ChildDoc(SimpleNamespace):
+			def cancel(inner):
+				cancelled.append(inner.name)
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			queried.append(filters)
+			return ["CHILD-1"]
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_doc",
+				side_effect=lambda dt, name: _ChildDoc(name=name, flags=frappe._dict()),
+			)
+		)
+		sr.cancel_child_reconciliations(
+			_Doc(name="MAT-RECO-1", workflow_state="Cancelled", docstatus=2)
+		)
+		self.assertEqual(
+			queried, [{"stock_reconcillation": "MAT-RECO-1", "docstatus": 1}]
+		)
+		self.assertEqual(cancelled, ["CHILD-1"])
+		self.assertEqual(self.writes[0][0][3], "Cancelled")
+
+	def test_restoring_the_parents_state_restores_the_childrens(self):
+		self.writes = []
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		wf = SimpleNamespace(
+			states=[
+				SimpleNamespace(state="Draft", doc_status="0"),
+				SimpleNamespace(state="Send For Approval", doc_status="0"),
+				SimpleNamespace(state="Submitted", doc_status="1"),
+			],
+			transitions=[
+				SimpleNamespace(state="Send For Approval", next_state="Submitted")
+			],
+		)
+		self.stack.enter_context(
+			patch.object(sr, "_workflow", return_value=(wf, "workflow_state"))
+		)
+		self.stack.enter_context(patch.object(frappe, "get_all", return_value=[]))
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					get_value=lambda *a, **k: "Submitted",
+					set_value=lambda *a, **k: self.writes.append(a),
+				),
+			)
+		)
+		sr.restore_workflow_state("Stock Reconciliation", "MAT-RECO-1")
+		self.assertEqual(
+			[w[0] for w in self.writes],
+			["Stock Reconciliation", "Child Stock Reconcilation"],
+		)
+		self.assertEqual(self.writes[1][3], "Send For Approval")
+
+	def test_hooks_are_wired(self):
+		events = hooks.doc_events["Stock Reconciliation"]
+		self.assertIn(f"{SR_PATH}.cancel_child_reconciliations", events["on_cancel"])
+		self.assertIn(
+			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
+			events["on_cancel"],
+		)
+		self.assertEqual(
+			events["on_update"], f"{SR_PATH}.sync_child_reconciliation_status"
+		)
+		self.assertEqual(
+			events["on_update_after_submit"],
+			f"{SR_PATH}.sync_child_reconciliation_status",
+		)
+
+	def test_backfill_patch_is_one_update(self):
+		from jewellery_erpnext.patches import (
+			set_child_stock_reconcilation_status as backfill,
+		)
+
+		sql = []
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					has_column=lambda *a: True, sql=lambda q, *a, **k: sql.append(q)
+				),
+			)
+		)
+		backfill.execute()
+		self.assertEqual(len(sql), 1)
+		self.assertIn("stock_reconciliation_status", sql[0])
+		self.assertIn("nullif(s.workflow_state, '')", sql[0])
+
+
+class TestChildSubmittedWithItsParent(_Base):
+	"""The child's own state follows the parent: it cannot be submitted ahead of it, and stays
+	editable while the parent waits for approval."""
+
+	_child = TestChildReconciliationFollowsParent._child
+	_child_module = TestChildReconciliationFollowsParent._child_module
+	_parent = staticmethod(TestChildReconciliationFollowsParent._parent)
+
+	def test_submit_while_the_parent_is_draft_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(self._parent("Draft")).before_submit()
+		self.assertIn("(Draft)", str(raised.exception))
+
+	def test_submit_while_the_parent_waits_for_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(self._parent("Send For Approval")).before_submit()
+		self.assertIn("(Send For Approval)", str(raised.exception))
+
+	def test_submit_with_the_parent_goes_through(self):
+		# submit_child_reconciliations: the parent is already docstatus 1 in the same transaction
+		self._child(self._parent("Submitted", 1)).before_submit()
+
+	def test_a_child_without_a_reconciliation_is_not_held(self):
+		child = self._child(self._parent("Draft"))
+		child.stock_reconcillation = None
+		child.before_submit()
+
+	def test_editing_while_waiting_for_approval_keeps_the_state(self):
+		child = self._child(self._parent("Send For Approval"), new=False, changed=False)
+		child.validate_stock_reconciliation_link()  # the link did not change: not re-checked
+		child.set_stock_reconciliation_status()
+		self.assertEqual(child.stock_reconciliation_status, "Send For Approval")
