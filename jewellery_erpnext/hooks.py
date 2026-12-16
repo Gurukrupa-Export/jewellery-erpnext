@@ -629,6 +629,8 @@ doc_events = {
 		"autoname": "jewellery_erpnext.jewellery_erpnext.customization.batch.batch.autoname",
 	},
 	"Stock Reconciliation": {
+		# Rows can't change while it is in Send For Approval (also its children's, on their side).
+		"before_validate": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_items_locked_in_approval",
 		"validate": [
 			# Empty Department -> the current user's Employee department.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_department_from_employee",

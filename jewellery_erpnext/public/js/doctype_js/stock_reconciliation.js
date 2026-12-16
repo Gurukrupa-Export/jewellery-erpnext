@@ -233,12 +233,16 @@ async function sr_set_department_from_employee(frm) {
 function sr_toggle_employee_button(frm) {
 	// "Employee Raw Material" box: fieldname custom_main_screen (gke_customization).
 	frm.remove_custom_button(SR_EMPLOYEE_BUTTON);
-	if (frm.doc.docstatus === 0 && cint(frm.doc.custom_main_screen)) {
+	if (frm.doc.docstatus === 0 && cint(frm.doc.custom_main_screen) && !sr_items_locked(frm)) {
 		frm.add_custom_button(SR_EMPLOYEE_BUTTON, () => sr_get_employee_items_dialog(frm));
 	}
 }
 
 function sr_get_items_dialog(frm) {
+	if (sr_items_locked(frm)) {
+		sr_items_locked_message(frm);
+		return;
+	}
 	const dialog = new frappe.ui.Dialog({
 		title: __("Get Items"),
 		fields: [
@@ -414,4 +418,49 @@ function sr_add_fetched_items(frm, rows) {
 		message: __("{0} item(s) added, {1} already in the table", [added, skipped]),
 		indicator: added ? "green" : "orange",
 	});
+}
+
+// While the Stock Reconciliation waits for approval its rows are fixed (the server refuses a change:
+// stock_reonciliation.validate_items_locked_in_approval). Header fields stay editable.
+const SR_APPROVAL_STATE = "Send For Approval";
+// Buttons that add or replace rows. "Get Work Orders" comes from the DB Client Script
+// "Stock Reconciliation Get work Order", whose refresh runs after this one.
+const SR_ROW_BUTTONS = [__("Fetch Items from Warehouse"), SR_EMPLOYEE_BUTTON, "Get Work Orders"];
+
+frappe.ui.form.on("Stock Reconciliation", {
+	refresh: sr_lock_items_for_approval,
+});
+
+function sr_items_locked(frm) {
+	return frm.doc.docstatus === 0 && frm.doc.workflow_state === SR_APPROVAL_STATE;
+}
+
+function sr_items_locked_message(frm) {
+	frappe.msgprint({
+		title: __("Items Locked for Approval"),
+		message: __("Items can't be changed while Stock Reconciliation {0} is in {1}.", [
+			frm.doc.name,
+			__(SR_APPROVAL_STATE),
+		]),
+		indicator: "orange",
+	});
+}
+
+function sr_lock_items_for_approval(frm) {
+	const locked = sr_items_locked(frm);
+	// ERPNext's refresh already resets items' read_only (it keeps an Adjustment Entry read-only),
+	// so only the lock is set here.
+	if (locked) frm.set_df_property("items", "read_only", 1);
+	if (frm.fields_dict.scan_barcode) {
+		const base = frappe.meta.get_docfield(frm.doctype, "scan_barcode");
+		frm.set_df_property("scan_barcode", "read_only", locked ? 1 : cint(base?.read_only));
+	}
+	if (!locked) return;
+	const remove_row_buttons = () => {
+		if (!sr_items_locked(frm)) return;
+		SR_ROW_BUTTONS.forEach((label) => frm.remove_custom_button(label));
+	};
+	remove_row_buttons();
+	// Again once every refresh handler (DB Client Scripts included) has added its buttons.
+	frappe.after_ajax(() => setTimeout(remove_row_buttons, 0));
 }

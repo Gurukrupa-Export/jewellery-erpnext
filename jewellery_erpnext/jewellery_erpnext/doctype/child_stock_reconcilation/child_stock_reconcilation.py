@@ -8,7 +8,9 @@ from frappe.model.document import Document
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
 	CHILD_STATUS_FIELD,
 	DRAFT_STATE,
+	LOCKED_CHILD_ITEM_FIELDS,
 	_has_field,
+	check_items_locked_in_approval,
 	purity_items,
 	reconciliation_status,
 )
@@ -18,6 +20,16 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import 
 
 
 class ChildStockReconcilation(Document):
+	def before_validate(self):
+		"""Its rows can't change while its Stock Reconciliation is in Send For Approval (the state
+		this child showed before the save). Header fields stay editable."""
+		check_items_locked_in_approval(
+			self,
+			CHILD_STATUS_FIELD,
+			LOCKED_CHILD_ITEM_FIELDS,
+			self.get("stock_reconcillation"),
+		)
+
 	def validate(self):
 		self.validate_stock_reconciliation_link()
 		self.set_stock_reconciliation_status()
