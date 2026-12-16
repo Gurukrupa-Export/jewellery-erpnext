@@ -2093,3 +2093,69 @@ class TestStockComparisonLockedInApproval(_Base):
 		self.assertEqual(
 			list(sr.LOCKED_RECONCILIATION_TABLES), ["items", "custom_stock_comparison"]
 		)
+
+
+class TestNoGroupWarehouseRows(_Base):
+	"""A group warehouse on a row (e.g. the Default Warehouse from the employee fetch, copied onto
+	a row added later) is refused on save, not left to fail on Approve."""
+
+	GROUPS = {"Casting Employee - KGJPL"}
+
+	def setUp(self):
+		super().setUp()
+		self.queries = []
+		real_get_all = frappe.get_all
+
+		def get_all(doctype, *args, **kwargs):
+			if doctype != "Warehouse":
+				return real_get_all(doctype, *args, **kwargs)
+			self.queries.append(kwargs["filters"])
+			names = kwargs["filters"]["name"][1]
+			return [name for name in names if name in self.GROUPS]
+
+		self.stack.enter_context(patch.object(frappe, "get_all", side_effect=get_all))
+
+	@staticmethod
+	def _doc(*warehouses, work_order=False):
+		doc = _Doc(
+			items=[
+				_row(idx=i, item_code=f"M-{i}", warehouse=wh)
+				for i, wh in enumerate(warehouses, start=1)
+			]
+		)
+		doc.is_work_order_reconciliation = lambda: work_order
+		return doc
+
+	def test_a_group_warehouse_row_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_no_group_warehouse_rows(
+				self._doc("Casting RM - KGJPL", "Casting Employee - KGJPL")
+			)
+		message = str(raised.exception)
+		self.assertIn("Row #2", message)
+		self.assertIn("Casting Employee - KGJPL", message)
+		self.assertNotIn("Row #1", message)
+
+	def test_leaf_warehouses_go_through(self):
+		sr.validate_no_group_warehouse_rows(
+			self._doc("Casting RM - KGJPL", "Waxing RM - KGJPL")
+		)
+		self.assertEqual(len(self.queries), 1)  # one read for all rows
+
+	def test_rows_without_a_warehouse_are_not_queried(self):
+		sr.validate_no_group_warehouse_rows(self._doc(None, ""))
+		self.assertEqual(self.queries, [])
+
+	def test_a_work_order_reconciliation_is_not_checked(self):
+		sr.validate_no_group_warehouse_rows(
+			self._doc("Casting Employee - KGJPL", work_order=True)
+		)
+		self.assertEqual(self.queries, [])
+
+	def test_the_hook_runs_on_validate(self):
+		validate = hooks.doc_events["Stock Reconciliation"]["validate"]
+		self.assertIn(f"{SR_PATH}.validate_no_group_warehouse_rows", validate)
+		self.assertLess(
+			validate.index(f"{SR_PATH}.validate_department"),
+			validate.index(f"{SR_PATH}.validate_no_group_warehouse_rows"),
+		)

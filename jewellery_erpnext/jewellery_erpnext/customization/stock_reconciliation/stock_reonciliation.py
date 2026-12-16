@@ -84,6 +84,49 @@ def purity_items(item_codes):
 	return out
 
 
+def validate_no_group_warehouse_rows(self, method=None):
+	"""validate: no row may use a group warehouse. ERPNext only refuses one when the stock ledger
+	is written (on submit / Approve), and its form copies the Default Warehouse -- a group one
+	after "Fetch Items from Employee Warehouse" -- onto every row added afterwards. Refused on
+	save instead, while the rows can still be fixed (in Send For Approval they are locked).
+	A work-order reconciliation is submitted as a record, without a ledger: not checked."""
+	is_work_order = getattr(self, "is_work_order_reconciliation", None)
+	if is_work_order and is_work_order():
+		return
+	rows = [row for row in self.get("items") or [] if row.get("warehouse")]
+	if not rows:
+		return
+	groups = set(
+		frappe.get_all(
+			"Warehouse",
+			filters={
+				"name": ["in", list({row.warehouse for row in rows})],
+				"is_group": 1,
+			},
+			pluck="name",
+		)
+	)
+	bad = [row for row in rows if row.warehouse in groups]
+	if not bad:
+		return
+	listed = "".join(
+		"<li>{0}</li>".format(
+			_("Row #{0}: {1}").format(row.idx, frappe.bold(row.warehouse))
+		)
+		for row in bad[:MAX_LISTED_ROWS]
+	)
+	if len(bad) > MAX_LISTED_ROWS:
+		listed += _("<li>... and {0} more</li>").format(len(bad) - MAX_LISTED_ROWS)
+	frappe.throw(
+		_(
+			"A group warehouse can't be used on a row. Choose a warehouse under it (the Default "
+			"Warehouse may be a group one: it is copied onto rows added after it is set)."
+		)
+		+ f"<ul>{listed}</ul>",
+		title=_("Group Warehouse on Rows"),
+	)
+
+
 def validate_department(self, method=None):
 	if not self.set_warehouse:
 		return
