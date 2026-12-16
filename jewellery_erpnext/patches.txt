@@ -143,6 +143,7 @@ jewellery_erpnext.patches.repair_mwo_mop_link_labels
 jewellery_erpnext.patches.create_pmo_close_open_workflow #2026-10-21 PMO Submit/Hold/Open/Close workflow
 jewellery_erpnext.patches.add_mr_hold_closed_workflow_states
 jewellery_erpnext.patches.restore_missing_perf_indexes
+jewellery_erpnext.patches.add_sre_warehouse_item_index #2026-12-15 Stock Reservation Entry (warehouse, item_code, docstatus) for ERPNext reserved-qty reads
 jewellery_erpnext.patches.create_pmo_close_open_workflow #2026-10-19 PMO Close/Open workflow, System Manager only
 jewellery_erpnext.patches.move_manufacturing_plan_layout_to_core
 jewellery_erpnext.patches.backfill_chain_finding_mwo

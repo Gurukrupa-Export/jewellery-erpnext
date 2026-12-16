@@ -1,9 +1,58 @@
+import hashlib
+import inspect
+
 import frappe
+from erpnext.stock.doctype.serial_and_batch_bundle import (
+	serial_and_batch_bundle as _sbb,
+)
 from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
 	get_auto_batch_nos,
 	get_qty_based_available_batches,
 )
 from frappe.utils import flt, nowtime
+
+# ERPNext ``get_auto_batch_nos`` runs ``filter_zero_near_batches`` unless
+# ``do_not_check_future_batches`` is set. That filter re-runs ``get_auto_batch_nos``
+# (same kwargs plus the batch list, ``posting_datetime`` dropped) and zeroes a batch
+# only when the nested result has it at ``qty <= 0``. With ``consider_negative_batches``
+# falsy the nested call keeps only ``flt(qty, precision) > 0`` batches, so that test
+# can never match and the filter changes nothing -- but its batch-list read costs
+# ~1.8 s per call on prod data (HS-03, 15 Dec 2026). ``capped_auto_batch_nos`` therefore skips it, but only while
+# the ERPNext source is one of the versions this was verified on (serial_and_batch_bundle.py,
+# get_auto_batch_nos + filter_zero_near_batches). Any other source: the full ERPNext path runs.
+_VERIFIED_FUTURE_FILTER_SOURCES = frozenset(
+	{
+		# v16.51.1 and v16.52.0 (kggk_uat copy)
+		"0e6b2ed56e5f882b61d64d211c2f590828edb2f1c45a2ff7cbe28cd01bed9784",
+		# v16.60.0 (kggk-prod)
+		"96f4f90c9ed07413ce605a182cd1149f44860c8dcb4b9a79c56d706c14b189cd",
+	}
+)
+
+
+def _normalised_source_hash(*functions):
+	"""SHA-256 of the functions' source, ignoring indentation, blank and comment lines."""
+	lines = []
+	for fn in functions:
+		for line in inspect.getsource(fn).splitlines():
+			line = line.strip()
+			if line and not line.startswith("#"):
+				lines.append(line)
+	return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def _future_batch_filter_source_hash():
+	try:
+		return _normalised_source_hash(
+			_sbb.get_auto_batch_nos, _sbb.filter_zero_near_batches
+		)
+	except Exception:
+		return None
+
+
+_SKIP_FUTURE_FILTER_WHEN_POSITIVE_ONLY = (
+	_future_batch_filter_source_hash() in _VERIFIED_FUTURE_FILTER_SOURCES
+)
 
 
 class BatchValuationLedger:
@@ -222,6 +271,11 @@ def capped_auto_batch_nos(kwargs):
 	base_kwargs.pop(
 		"qty", None
 	)  # fetch ALL batches; don't let phantom stock truncate real ones
+	if _SKIP_FUTURE_FILTER_WHEN_POSITIVE_ONLY and not base_kwargs.get(
+		"consider_negative_batches"
+	):
+		# No-op filter for positive-only results; see _VERIFIED_FUTURE_FILTER_SOURCES.
+		base_kwargs.do_not_check_future_batches = 1
 	batches = get_auto_batch_nos(base_kwargs) or []
 
 	item_code = kwargs.get("item_code")
