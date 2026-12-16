@@ -3824,3 +3824,80 @@ class TestReceiveOneUnitQty(IntegrationTestCase):
 		)
 		self.assertIsNotNone(out)
 		mock_new_doc.assert_called_once()
+
+
+class TestCustomerFindingIsNotReceivedAsUnused(unittest.TestCase):
+	"""Receive Unused/Loose Material refuses a finding batch that belongs to a customer."""
+
+	MOD = "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation"
+
+	def _check(self, rows, items, batches, sb_entries=None):
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
+			_refuse_customer_finding_batches,
+		)
+
+		def get_all(doctype, filters=None, fields=None, as_list=False, **kw):
+			if doctype == "Stock Reservation Entry":
+				return [(r["stock_reservation_entry"], items[r["stock_reservation_entry"]][0]) for r in rows]
+			if doctype == "Item":
+				return [(code, variant_of) for code, variant_of in items.values()]
+			raise AssertionError(doctype)
+
+		# One fake for frappe.db.get_value: both modules share the same frappe.db.
+		def get_value(doctype, name, fields=None, as_dict=False, **kw):
+			if doctype == "Serial and Batch Entry":
+				return (sb_entries or {}).get(name)
+			if doctype == "Batch":
+				return frappe._dict(batches.get(name, {}))
+			raise AssertionError(doctype)
+
+		with patch(f"{self.MOD}.frappe.get_all", side_effect=get_all), patch.object(
+			frappe.db, "get_value", side_effect=get_value
+		):
+			_refuse_customer_finding_batches({"receive_items": rows})
+
+	def test_a_customer_finding_batch_is_refused(self):
+		rows = [{"stock_reservation_entry": "SRE-1", "qty": 0.82, "batch_no": "B-CUST"}]
+		with self.assertRaises(frappe.ValidationError) as caught:
+			self._check(
+				rows,
+				{"SRE-1": ("F-G-22KT-91.75-Y-CHA-1.00 INCH", "F")},
+				{"B-CUST": {"custom_inventory_type": "Customer Goods", "custom_customer": "GJCU0009"}},
+			)
+		self.assertIn("GJCU0009", str(caught.exception))
+
+	def test_a_company_finding_batch_is_received(self):
+		rows = [{"stock_reservation_entry": "SRE-1", "qty": 0.5, "batch_no": "B-CO"}]
+		self._check(
+			rows,
+			{"SRE-1": ("F-G-22KT-91.75-Y-CHA-1.00 INCH", "F")},
+			{"B-CO": {"custom_inventory_type": "Regular Stock"}},
+		)
+
+	def test_customer_metal_is_not_blocked(self):
+		rows = [{"stock_reservation_entry": "SRE-1", "qty": 0.5, "batch_no": "B-CUST"}]
+		self._check(
+			rows,
+			{"SRE-1": ("M-G-22KT-91.75-Y", "M")},
+			{"B-CUST": {"custom_inventory_type": "Customer Goods", "custom_customer": "GJCU0009"}},
+		)
+
+	def test_the_reserved_batch_decides_not_the_client_batch(self):
+		rows = [
+			{
+				"stock_reservation_entry": "SRE-1",
+				"stock_reservation_entry_detail": "SBE-1",
+				"qty": 0.5,
+				"batch_no": "B-CO",
+			}
+		]
+		with self.assertRaises(frappe.ValidationError):
+			self._check(
+				rows,
+				{"SRE-1": ("F-G-22KT-91.75-Y-CHA-1.00 INCH", "F")},
+				{
+					"B-CO": {"custom_inventory_type": "Regular Stock"},
+					"B-CUST": {"custom_inventory_type": "Customer Goods", "custom_customer": "GJCU0009"},
+				},
+				sb_entries={"SBE-1": "B-CUST"},
+			)
