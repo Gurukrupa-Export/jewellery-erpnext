@@ -5596,6 +5596,7 @@ def create_scrap_wo_stock_entry(se_data, request_id=None):
 	# a retry over SREs the receive no longer depends on — the repack does its own
 	# resolution against the SE's ACTUAL rows and blocks there if a target is missing.
 	if not _existing_receive_se(se_data.get("manufacturing_operation"), request_id):
+		_refuse_customer_finding_batches(se_data)
 		_preflight_unused_loose_targets(se_data)
 
 	# Take both naming counters this action mints, the receive's and the Repack's, before
@@ -5669,6 +5670,89 @@ def _preflight_unused_loose_targets(se_data):
 		probe = _probe_unused_loose_item(item_code)
 		if probe.status not in (UNUSED_OK, UNUSED_OUT_OF_SCOPE):
 			frappe.throw(probe.message, title=probe.title)
+
+
+def _refuse_customer_finding_batches(se_data):
+	"""A customer's finding cannot be received back as unused/loose material.
+
+	Findings the customer supplies (the subcontracting rows of a Hybrid order) stay the
+	customer's: they are not taken back into unused/loose stock under any ownership. Every
+	requested finding row is checked against the batch the receive would actually take -
+	the reserved Serial and Batch Entry when there is one, as ``create_mr_wo_stock_entry``
+	reads it - and the whole receive is refused, before any stock moves, if one is
+	customer-owned. Metal and every other family are unaffected.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership import (
+		resolve_batch_ownership,
+	)
+
+	rows = [
+		row
+		for row in (se_data.get("receive_items") or [])
+		if row.get("stock_reservation_entry") and flt(row.get("qty")) > 0
+	]
+	if not rows:
+		return
+
+	sre_items = dict(
+		frappe.get_all(
+			"Stock Reservation Entry",
+			filters={"name": ["in", list({row["stock_reservation_entry"] for row in rows})]},
+			fields=["name", "item_code"],
+			as_list=True,
+		)
+	)
+	findings = {
+		name
+		for name, variant_of in frappe.get_all(
+			"Item",
+			filters={"name": ["in", list(set(sre_items.values()))]},
+			fields=["name", "variant_of"],
+			as_list=True,
+		)
+		if UNUSED_SOURCE_FAMILY.get(variant_of) == "finding"
+	}
+	if not findings:
+		return
+
+	blocked = []
+	for row in rows:
+		item_code = sre_items.get(row["stock_reservation_entry"])
+		if item_code not in findings:
+			continue
+		batch_no = row.get("batch_no")
+		if row.get("stock_reservation_entry_detail"):
+			batch_no = (
+				frappe.db.get_value(
+					"Serial and Batch Entry", row["stock_reservation_entry_detail"], "batch_no"
+				)
+				or batch_no
+			)
+		inventory_type, customer = resolve_batch_ownership(
+			frappe._dict(
+				item_code=item_code,
+				batch_no=batch_no,
+				inventory_type=row.get("inventory_type"),
+				customer=row.get("customer"),
+			)
+		)
+		if inventory_type in ("Customer Goods", "Customer Stock"):
+			blocked.append((item_code, batch_no, customer))
+
+	if blocked:
+		frappe.throw(
+			_(
+				"Customer findings cannot be received as unused/loose material:<br>{0}"
+			).format(
+				"<br>".join(
+					_("{0} batch {1} belongs to customer {2}").format(
+						frappe.bold(item_code), frappe.bold(batch_no or "-"), frappe.bold(customer)
+					)
+					for item_code, batch_no, customer in blocked
+				)
+			),
+			title=_("Customer Finding"),
+		)
 
 
 #: Source item template -> the FAMILY whose unused/loose material template its returns
