@@ -35,37 +35,55 @@ frappe.ui.form.on("Delivery Note", {
 	// }
 });
 
-// Outright books Regular Stock, Outwork books Customer Goods (the customer travels only
-// with Customer Goods). Any other Sales Type is left alone. The server sets the same values
-// on save, so this only makes the form show them straight away.
-const SALES_TYPE_INVENTORY_TYPE = {
-	Outright: "Regular Stock",
-	Outwork: "Customer Goods",
-};
+// The lane every row is booked in, fixed by the Sales Type (the server sets the same values on
+// save, so this only makes the form show them straight away):
+//   Outright: Regular Stock, no customer.
+//   Outwork:  Customer Goods, the note's customer.
+//   Hybrid:   the "Subcontracting Charges" row is Customer Goods with the note's customer;
+//             every other row is Regular Stock with no customer.
+// Any other Sales Type is left alone.
+const LOCKED_SALES_TYPES = ["Outright", "Outwork", "Hybrid"];
+const HYBRID_CHARGE_ITEM = "Subcontracting Charges";
 
-// Locked only where the server fills the lane (Outright / Outwork). Any other Sales Type keeps
-// the fields editable, because there the lane is what the user entered on the row.
+function row_lane(frm, row) {
+	switch (frm.doc.sales_type) {
+		case "Outright":
+			return ["Regular Stock", ""];
+		case "Outwork":
+			return ["Customer Goods", frm.doc.customer];
+		case "Hybrid":
+			return row.item_code === HYBRID_CHARGE_ITEM
+				? ["Customer Goods", frm.doc.customer]
+				: ["Regular Stock", ""];
+		default:
+			return null;
+	}
+}
+
+// Locked only where the server fills the lane. Any other Sales Type keeps the fields editable.
 function lock_row_inventory_dimension(frm) {
 	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
 	if (!grid) return;
-	const locked = SALES_TYPE_INVENTORY_TYPE[frm.doc.sales_type] ? 1 : 0;
+	const locked = LOCKED_SALES_TYPES.includes(frm.doc.sales_type) ? 1 : 0;
 	["inventory_type", "customer"].forEach((fieldname) => {
 		grid.update_docfield_property(fieldname, "read_only", locked);
 	});
 }
 
 function set_row_inventory_dimension(frm) {
-	const inventory_type = SALES_TYPE_INVENTORY_TYPE[frm.doc.sales_type];
-	if (!inventory_type) return;
-	const customer = inventory_type === "Customer Goods" ? frm.doc.customer : "";
 	(frm.doc.items || []).forEach((row) => {
-		frappe.model.set_value(row.doctype, row.name, "inventory_type", inventory_type);
-		frappe.model.set_value(row.doctype, row.name, "customer", customer);
+		const lane = row_lane(frm, row);
+		if (!lane) return;
+		frappe.model.set_value(row.doctype, row.name, "inventory_type", lane[0]);
+		frappe.model.set_value(row.doctype, row.name, "customer", lane[1]);
 	});
 }
 
 frappe.ui.form.on("Delivery Note Item", {
 	items_add(frm) {
+		set_row_inventory_dimension(frm);
+	},
+	item_code(frm) {
 		set_row_inventory_dimension(frm);
 	},
 	custom_edit_bom: function (frm, cdt, cdn) {
