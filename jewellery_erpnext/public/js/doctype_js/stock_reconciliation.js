@@ -255,6 +255,8 @@ function sr_get_items_dialog(frm) {
 				get_query: () => ({ filters: sr_warehouse_filters(frm) }),
 				onchange() {
 					dialog.set_value("item_codes", []);
+					// Default Warehouse follows this field: set, replaced or cleared as it changes.
+					sr_set_default_warehouse(frm, dialog.get_value("warehouse"));
 				},
 			},
 			{
@@ -303,6 +305,18 @@ function sr_get_items_dialog(frm) {
 		},
 	});
 	dialog.show();
+}
+
+// The Get Items dialog's warehouse is the Default Warehouse (set_warehouse), which a Child Stock
+// Reconcilation fetches from its Stock Reconciliation: set when chosen, replaced when changed,
+// cleared when emptied. Set directly, not with frm.set_value: ERPNext's set_warehouse handler
+// (autofill_warehouse) would rewrite the warehouse of every row already in the table.
+function sr_set_default_warehouse(frm, warehouse) {
+	warehouse = warehouse || null;
+	if ((frm.doc.set_warehouse || null) === warehouse) return;
+	frm.doc.set_warehouse = warehouse;
+	frm.refresh_field("set_warehouse");
+	frm.dirty();
 }
 
 function sr_get_employee_items_dialog(frm) {
