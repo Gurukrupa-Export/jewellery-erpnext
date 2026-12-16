@@ -1273,6 +1273,8 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 			)
 		)
 		reco.add_comment = lambda comment_type, text: self.comments.append(text)
+		# the restored state is also shown on its Child Stock Reconcilations
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
 		with patch.object(
 			frappe, "session", frappe._dict(user="approver@gkexport.com")
 		):
@@ -1501,5 +1503,659 @@ class TestChildItemCodeMandatory(_Base):
 		)
 		self.assertEqual(
 			fields["warehouse"]["mandatory_depends_on"],
-			"eval:!(parent && parent.previous_child_stock_reconciliation)",
+			# Employee Raw Material (main_slip) children count by parent warehouse: no row warehouse
+			"eval:!(parent && (parent.previous_child_stock_reconciliation || parent.main_slip))",
+		)
+
+
+class TestChildReconciliationFollowsParent(_Base):
+	"""Child Stock Reconcilation: linked only to a Draft reconciliation of its department; shows
+	(and, on cancel, takes) its Stock Reconciliation's status."""
+
+	def _child_module(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation import (
+			child_stock_reconcilation as ch,
+		)
+
+		return ch
+
+	def _child(
+		self, parent, department="Casting - GEPL", docstatus=0, new=True, changed=True
+	):
+		ch = self._child_module()
+		child = ch.ChildStockReconcilation.__new__(ch.ChildStockReconcilation)
+		child.__dict__.update(
+			doctype="Child Stock Reconcilation",
+			stock_reconcillation="MAT-RECO-1",
+			department=department,
+			docstatus=docstatus,
+			items=[],
+		)
+		child.is_new = lambda: new
+		child.has_value_changed = lambda field: changed
+		self.stack.enter_context(patch.object(ch, "_has_field", return_value=True))
+		self.stack.enter_context(
+			patch.object(
+				frappe, "db", SimpleNamespace(get_value=lambda *a, **k: parent)
+			)
+		)
+		return child
+
+	@staticmethod
+	def _parent(workflow_state="Draft", docstatus=0, department="Casting - GEPL"):
+		return frappe._dict(
+			workflow_state=workflow_state,
+			docstatus=docstatus,
+			custom_department=department,
+		)
+
+	# -- 1a: Draft, same department -------------------------------------------------------------
+
+	def test_a_draft_of_the_same_department_is_accepted(self):
+		child = self._child(self._parent())
+		child.validate_stock_reconciliation_link()
+		child.set_stock_reconciliation_status()
+		self.assertEqual(child.stock_reconciliation_status, "Draft")
+
+	def test_a_reconciliation_waiting_for_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(
+				self._parent("Send For Approval")
+			).validate_stock_reconciliation_link()
+		self.assertIn("Send For Approval", str(raised.exception))
+
+	def test_a_submitted_reconciliation_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._child(
+				self._parent("Submitted", 1)
+			).validate_stock_reconciliation_link()
+
+	def test_another_departments_reconciliation_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(
+				self._parent(department="Waxing - GEPL")
+			).validate_stock_reconciliation_link()
+		self.assertIn("Waxing - GEPL", str(raised.exception))
+
+	def test_an_unchanged_link_and_a_child_being_submitted_are_not_rechecked(self):
+		parent = self._parent("Submitted", 1)
+		self._child(
+			parent, new=False, changed=False
+		).validate_stock_reconciliation_link()
+		self._child(parent, docstatus=1).validate_stock_reconciliation_link()
+
+	def test_the_dropdown_offers_only_draft_reconciliations_of_the_department(self):
+		calls = []
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_list",
+				side_effect=lambda dt, **kw: calls.append((dt, kw)) or [],
+			)
+		)
+		# the search-input decorator checks the DocType exists
+		self.stack.enter_context(
+			patch.object(frappe, "db", SimpleNamespace(exists=lambda *a, **k: True))
+		)
+		sr.draft_stock_reconciliation_query(
+			"Stock Reconciliation",
+			"RECO",
+			"name",
+			0,
+			20,
+			{"department": "Casting - GEPL"},
+		)
+		doctype, kwargs = calls[0]
+		self.assertEqual(doctype, "Stock Reconciliation")
+		self.assertEqual(
+			kwargs["filters"],
+			{
+				"docstatus": 0,
+				"workflow_state": "Draft",
+				"custom_department": "Casting - GEPL",
+			},
+		)
+		self.assertEqual(kwargs["or_filters"], {"name": ["like", "%RECO%"]})
+
+	# -- 1b: the status follows the parent --------------------------------------------------------
+
+	def test_status_is_the_workflow_state_else_the_docstatus(self):
+		self.assertEqual(
+			sr.reconciliation_status("Send For Approval", 0), "Send For Approval"
+		)
+		self.assertEqual(sr.reconciliation_status(None, 0), "Draft")
+		self.assertEqual(sr.reconciliation_status("", 1), "Submitted")
+		self.assertEqual(sr.reconciliation_status(None, 2), "Cancelled")
+
+	def test_a_cancel_made_in_code_shows_cancelled(self):
+		# doc.cancel() skips _validate(), so workflow_state stays "Submitted" with docstatus 2
+		self.assertEqual(sr.reconciliation_status("Submitted", 2), "Cancelled")
+		self._capture_set_value()
+		self.stack.enter_context(patch.object(frappe, "get_all", return_value=[]))
+		sr.cancel_child_reconciliations(
+			_Doc(name="MAT-RECO-1", workflow_state="Submitted", docstatus=2)
+		)
+		self.assertEqual(self.writes[0][0][3], "Cancelled")
+
+	def _capture_set_value(self):
+		self.writes = []
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(set_value=lambda *a, **k: self.writes.append((a, k))),
+			)
+		)
+
+	def test_every_save_pushes_the_status_to_the_children(self):
+		self._capture_set_value()
+		sr.sync_child_reconciliation_status(
+			_Doc(name="MAT-RECO-1", workflow_state="Send For Approval", docstatus=0)
+		)
+		self.assertEqual(
+			self.writes,
+			[
+				(
+					(
+						"Child Stock Reconcilation",
+						{"stock_reconcillation": "MAT-RECO-1"},
+						"stock_reconciliation_status",
+						"Send For Approval",
+					),
+					{},  # modified moves too: the child's "Last Edited" follows the parent
+				)
+			],
+		)
+
+	def test_cancel_cancels_the_submitted_children_and_shows_cancelled(self):
+		self._capture_set_value()
+		cancelled, queried = [], []
+
+		class _ChildDoc(SimpleNamespace):
+			def cancel(inner):
+				cancelled.append(inner.name)
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			queried.append(filters)
+			return ["CHILD-1"]
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_doc",
+				side_effect=lambda dt, name: _ChildDoc(name=name, flags=frappe._dict()),
+			)
+		)
+		sr.cancel_child_reconciliations(
+			_Doc(name="MAT-RECO-1", workflow_state="Cancelled", docstatus=2)
+		)
+		self.assertEqual(
+			queried, [{"stock_reconcillation": "MAT-RECO-1", "docstatus": 1}]
+		)
+		self.assertEqual(cancelled, ["CHILD-1"])
+		self.assertEqual(self.writes[0][0][3], "Cancelled")
+
+	def test_restoring_the_parents_state_restores_the_childrens(self):
+		self.writes = []
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		wf = SimpleNamespace(
+			states=[
+				SimpleNamespace(state="Draft", doc_status="0"),
+				SimpleNamespace(state="Send For Approval", doc_status="0"),
+				SimpleNamespace(state="Submitted", doc_status="1"),
+			],
+			transitions=[
+				SimpleNamespace(state="Send For Approval", next_state="Submitted")
+			],
+		)
+		self.stack.enter_context(
+			patch.object(sr, "_workflow", return_value=(wf, "workflow_state"))
+		)
+		self.stack.enter_context(patch.object(frappe, "get_all", return_value=[]))
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					get_value=lambda *a, **k: "Submitted",
+					set_value=lambda *a, **k: self.writes.append(a),
+				),
+			)
+		)
+		sr.restore_workflow_state("Stock Reconciliation", "MAT-RECO-1")
+		self.assertEqual(
+			[w[0] for w in self.writes],
+			["Stock Reconciliation", "Child Stock Reconcilation"],
+		)
+		self.assertEqual(self.writes[1][3], "Send For Approval")
+
+	def test_hooks_are_wired(self):
+		events = hooks.doc_events["Stock Reconciliation"]
+		self.assertIn(f"{SR_PATH}.cancel_child_reconciliations", events["on_cancel"])
+		self.assertIn(
+			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
+			events["on_cancel"],
+		)
+		self.assertEqual(
+			events["on_update"], f"{SR_PATH}.sync_child_reconciliation_status"
+		)
+		self.assertEqual(
+			events["on_update_after_submit"],
+			f"{SR_PATH}.sync_child_reconciliation_status",
+		)
+
+	def test_backfill_patch_is_one_update(self):
+		from jewellery_erpnext.patches import (
+			set_child_stock_reconcilation_status as backfill,
+		)
+
+		sql = []
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					has_column=lambda *a: True, sql=lambda q, *a, **k: sql.append(q)
+				),
+			)
+		)
+		backfill.execute()
+		self.assertEqual(len(sql), 1)
+		self.assertIn("stock_reconciliation_status", sql[0])
+		self.assertIn("nullif(s.workflow_state, '')", sql[0])
+
+
+class TestChildSubmittedWithItsParent(_Base):
+	"""The child's own state follows the parent: it cannot be submitted ahead of it, and stays
+	editable while the parent waits for approval."""
+
+	_child = TestChildReconciliationFollowsParent._child
+	_child_module = TestChildReconciliationFollowsParent._child_module
+	_parent = staticmethod(TestChildReconciliationFollowsParent._parent)
+
+	def test_submit_while_the_parent_is_draft_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(self._parent("Draft")).before_submit()
+		self.assertIn("(Draft)", str(raised.exception))
+
+	def test_submit_while_the_parent_waits_for_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(self._parent("Send For Approval")).before_submit()
+		self.assertIn("(Send For Approval)", str(raised.exception))
+
+	def test_submit_with_the_parent_goes_through(self):
+		# submit_child_reconciliations: the parent is already docstatus 1 in the same transaction
+		self._child(self._parent("Submitted", 1)).before_submit()
+
+	def test_a_child_without_a_reconciliation_is_not_held(self):
+		child = self._child(self._parent("Draft"))
+		child.stock_reconcillation = None
+		child.before_submit()
+
+	def test_editing_while_waiting_for_approval_keeps_the_state(self):
+		child = self._child(self._parent("Send For Approval"), new=False, changed=False)
+		child.validate_stock_reconciliation_link()  # the link did not change: not re-checked
+		child.set_stock_reconciliation_status()
+		self.assertEqual(child.stock_reconciliation_status, "Send For Approval")
+
+
+def _locked_rows(**overrides):
+	"""Two Stock Reconciliation rows; ``overrides`` change the second one."""
+	rows = [
+		_row(
+			name="r1",
+			item_code="M-G-22KT-91.75-Y",
+			warehouse="W1",
+			qty=10.0,
+			valuation_rate=5.0,
+		),
+		_row(name="r2", item_code="D-1", warehouse="W1", qty=2.0, valuation_rate=7.0),
+	]
+	rows[1].update(overrides)
+	return rows
+
+
+class TestItemsChanged(_Base):
+	"""items_changed: only rows added / removed and the user-entered fields count."""
+
+	def _changed(self, new_rows):
+		return sr.items_changed(
+			_Doc(items=new_rows), _Doc(items=_locked_rows()), sr.LOCKED_ITEM_FIELDS
+		)
+
+	def test_the_same_rows_are_unchanged(self):
+		self.assertFalse(self._changed(_locked_rows()))
+
+	def test_a_qty_change_counts(self):
+		self.assertTrue(self._changed(_locked_rows(qty=3.0)))
+
+	def test_an_item_change_counts(self):
+		self.assertTrue(self._changed(_locked_rows(item_code="D-2")))
+
+	def test_an_added_row_counts(self):
+		self.assertTrue(
+			self._changed(_locked_rows() + [_row(name="r3", item_code="D-3", qty=1.0)])
+		)
+
+	def test_a_new_row_replacing_one_counts(self):
+		rows = _locked_rows()
+		rows[1] = _row(**dict(rows[1], name="new-row-1"))
+		self.assertTrue(self._changed(rows))
+
+	def test_a_removed_row_counts(self):
+		self.assertTrue(self._changed(_locked_rows()[:1]))
+
+	def test_a_server_computed_field_does_not_count(self):
+		self.assertFalse(
+			self._changed(_locked_rows(custom_pure_weight=1.835, current_qty=9.0))
+		)
+
+	def test_the_same_number_written_differently_is_unchanged(self):
+		self.assertFalse(self._changed(_locked_rows(qty="2", valuation_rate=7)))
+
+
+class TestStockReconciliationItemsLockedInApproval(_Base):
+	"""Stock Reconciliation: rows are fixed while it is in Send For Approval."""
+
+	@staticmethod
+	def _doc(rows, before_state="Send For Approval", docstatus=0, before=True):
+		saved = _Doc(
+			name="MAT-RECO-1", workflow_state=before_state, items=_locked_rows()
+		)
+		doc = _Doc(
+			name="MAT-RECO-1",
+			workflow_state=before_state,
+			docstatus=docstatus,
+			items=rows,
+		)
+		doc.get_doc_before_save = lambda: saved if before else None
+		return doc
+
+	def test_a_row_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(self._doc(_locked_rows(qty=3.0)))
+		self.assertIn("Send For Approval", str(raised.exception))
+		self.assertIn("MAT-RECO-1", str(raised.exception))
+
+	def test_a_header_only_save_in_approval_goes_through(self):
+		doc = self._doc(_locked_rows())
+		doc.remarks = "checked"
+		sr.validate_items_locked_in_approval(doc)
+
+	def test_the_send_for_approval_transition_goes_through(self):
+		# Draft -> Send For Approval: the saved state is still Draft
+		doc = self._doc(_locked_rows(qty=3.0), before_state="Draft")
+		doc.workflow_state = "Send For Approval"
+		sr.validate_items_locked_in_approval(doc)
+
+	def test_approve_goes_through(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_locked_rows(qty=3.0), docstatus=1)
+		)
+
+	def test_a_draft_stays_editable(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_locked_rows(qty=3.0), before_state="Draft")
+		)
+
+	def test_a_new_document_goes_through(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_locked_rows(qty=3.0), before=False)
+		)
+
+	def test_the_hook_runs_before_validate(self):
+		events = hooks.doc_events["Stock Reconciliation"]
+		before_validate = events["before_validate"]
+		if isinstance(before_validate, str):
+			before_validate = [before_validate]
+		self.assertIn(f"{SR_PATH}.validate_items_locked_in_approval", before_validate)
+		# the existing entries are still there
+		self.assertIn(f"{SR_PATH}.set_reconciliation_summaries", events["validate"])
+		self.assertEqual(events["on_submit"], f"{SR_PATH}.submit_child_reconciliations")
+		self.assertIn(f"{SR_PATH}.cancel_child_reconciliations", events["on_cancel"])
+
+
+class TestChildItemsLockedInApproval(_Base):
+	"""Child Stock Reconcilation: rows are fixed while its Stock Reconciliation is in Send For
+	Approval (the status the child showed before the save)."""
+
+	def _child(self, rows, before_status="Send For Approval", docstatus=0, before=True):
+		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation import (
+			child_stock_reconcilation as ch,
+		)
+
+		def child_rows(new):
+			return [
+				_row(
+					name=r.name,
+					item_code=r.item_code,
+					warehouse=r.warehouse,
+					qty=r.qty,
+					manufacturing_work_order=r.get("manufacturing_work_order"),
+					gross_weight=r.get("gross_weight"),
+				)
+				for r in new
+			]
+
+		saved = _Doc(
+			stock_reconciliation_status=before_status, items=child_rows(_locked_rows())
+		)
+		child = ch.ChildStockReconcilation.__new__(ch.ChildStockReconcilation)
+		child.__dict__.update(
+			doctype="Child Stock Reconcilation",
+			name="MAT-RECO-2",
+			stock_reconcillation="MAT-RECO-1",
+			stock_reconciliation_status=before_status,
+			docstatus=docstatus,
+			items=child_rows(rows),
+		)
+		child.get_doc_before_save = lambda: saved if before else None
+		return child
+
+	def test_a_row_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(_locked_rows(qty=3.0)).before_validate()
+		self.assertIn("MAT-RECO-1", str(raised.exception))
+
+	def test_a_work_order_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._child(
+				_locked_rows(manufacturing_work_order="MWO-1")
+			).before_validate()
+
+	def test_an_added_row_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._child(
+				_locked_rows() + [_row(name="r3", item_code="D-3", qty=1.0)]
+			).before_validate()
+
+	def test_a_header_only_save_in_approval_goes_through(self):
+		child = self._child(_locked_rows())
+		child.remarks = "box 4"
+		child.before_validate()
+
+	def test_a_draft_stays_editable(self):
+		self._child(_locked_rows(qty=3.0), before_status="Draft").before_validate()
+
+	def test_the_submit_with_its_parent_goes_through(self):
+		self._child(_locked_rows(qty=3.0), docstatus=1).before_validate()
+
+	def test_a_new_child_goes_through(self):
+		self._child(_locked_rows(qty=3.0), before=False).before_validate()
+
+
+def _comparison_rows(**overrides):
+	"""Two Stock Comparison rows; ``overrides`` change the second one."""
+	rows = [
+		_row(
+			name="c1",
+			item_code="M-G-22KT-91.75-Y",
+			qty=10.0,
+			currenty_qty=9.5,
+			diff_qty=0.5,
+		),
+		_row(
+			name="c2",
+			item_code="D-1",
+			qty=2.0,
+			currenty_qty=2.0,
+			diff_qty=0.0,
+			qty_to_adjust=0,
+		),
+	]
+	rows[1].update(overrides)
+	return rows
+
+
+class TestStockComparisonLockedInApproval(_Base):
+	"""Stock Reconciliation: the Stock Comparison rows are fixed in Send For Approval, as Items."""
+
+	def _changed(self, new_rows):
+		return sr.items_changed(
+			_Doc(custom_stock_comparison=new_rows),
+			_Doc(custom_stock_comparison=_comparison_rows()),
+			sr.LOCKED_COMPARISON_FIELDS,
+			"custom_stock_comparison",
+		)
+
+	@staticmethod
+	def _doc(comparison, items=None, before_state="Send For Approval", docstatus=0):
+		saved = _Doc(
+			workflow_state=before_state,
+			items=_locked_rows(),
+			custom_stock_comparison=_comparison_rows(),
+		)
+		doc = _Doc(
+			name="MAT-RECO-1",
+			workflow_state=before_state,
+			docstatus=docstatus,
+			items=items if items is not None else _locked_rows(),
+			custom_stock_comparison=comparison,
+		)
+		doc.get_doc_before_save = lambda: saved
+		return doc
+
+	def test_the_same_comparison_is_unchanged(self):
+		self.assertFalse(self._changed(_comparison_rows()))
+
+	def test_a_qty_to_adjust_change_counts(self):
+		self.assertTrue(self._changed(_comparison_rows(qty_to_adjust=0.25)))
+
+	def test_a_counted_qty_change_counts(self):
+		self.assertTrue(self._changed(_comparison_rows(currenty_qty=1.5)))
+
+	def test_an_added_comparison_row_counts(self):
+		self.assertTrue(
+			self._changed(_comparison_rows() + [_row(name="c3", item_code="D-3")])
+		)
+
+	def test_recomputed_difference_and_pure_weight_do_not_count(self):
+		self.assertFalse(
+			self._changed(_comparison_rows(diff_qty=-3.0, pure_weight=1.2))
+		)
+
+	def test_a_comparison_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(
+				self._doc(_comparison_rows(qty_to_adjust=1))
+			)
+		self.assertIn("Stock Comparison", str(raised.exception))
+		self.assertIn("MAT-RECO-1", str(raised.exception))
+
+	def test_an_items_change_in_approval_still_names_items(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(
+				self._doc(_comparison_rows(), items=_locked_rows(qty=3.0))
+			)
+		self.assertIn("Items can't be changed", str(raised.exception))
+
+	def test_both_tables_stay_editable_in_draft(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(
+				_comparison_rows(qty_to_adjust=1),
+				items=_locked_rows(qty=3.0),
+				before_state="Draft",
+			)
+		)
+
+	def test_approve_goes_through(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_comparison_rows(qty_to_adjust=1), docstatus=1)
+		)
+
+	def test_the_child_locks_only_its_items(self):
+		self.assertEqual(list(sr.LOCKED_CHILD_TABLES), ["items"])
+		self.assertEqual(
+			list(sr.LOCKED_RECONCILIATION_TABLES), ["items", "custom_stock_comparison"]
+		)
+
+
+class TestNoGroupWarehouseRows(_Base):
+	"""A group warehouse on a row (e.g. the Default Warehouse from the employee fetch, copied onto
+	a row added later) is refused on save, not left to fail on Approve."""
+
+	GROUPS = {"Casting Employee - KGJPL"}
+
+	def setUp(self):
+		super().setUp()
+		self.queries = []
+		real_get_all = frappe.get_all
+
+		def get_all(doctype, *args, **kwargs):
+			if doctype != "Warehouse":
+				return real_get_all(doctype, *args, **kwargs)
+			self.queries.append(kwargs["filters"])
+			names = kwargs["filters"]["name"][1]
+			return [name for name in names if name in self.GROUPS]
+
+		self.stack.enter_context(patch.object(frappe, "get_all", side_effect=get_all))
+
+	@staticmethod
+	def _doc(*warehouses, work_order=False):
+		doc = _Doc(
+			items=[
+				_row(idx=i, item_code=f"M-{i}", warehouse=wh)
+				for i, wh in enumerate(warehouses, start=1)
+			]
+		)
+		doc.is_work_order_reconciliation = lambda: work_order
+		return doc
+
+	def test_a_group_warehouse_row_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_no_group_warehouse_rows(
+				self._doc("Casting RM - KGJPL", "Casting Employee - KGJPL")
+			)
+		message = str(raised.exception)
+		self.assertIn("Row #2", message)
+		self.assertIn("Casting Employee - KGJPL", message)
+		self.assertNotIn("Row #1", message)
+
+	def test_leaf_warehouses_go_through(self):
+		sr.validate_no_group_warehouse_rows(
+			self._doc("Casting RM - KGJPL", "Waxing RM - KGJPL")
+		)
+		self.assertEqual(len(self.queries), 1)  # one read for all rows
+
+	def test_rows_without_a_warehouse_are_not_queried(self):
+		sr.validate_no_group_warehouse_rows(self._doc(None, ""))
+		self.assertEqual(self.queries, [])
+
+	def test_a_work_order_reconciliation_is_not_checked(self):
+		sr.validate_no_group_warehouse_rows(
+			self._doc("Casting Employee - KGJPL", work_order=True)
+		)
+		self.assertEqual(self.queries, [])
+
+	def test_the_hook_runs_on_validate(self):
+		validate = hooks.doc_events["Stock Reconciliation"]["validate"]
+		self.assertIn(f"{SR_PATH}.validate_no_group_warehouse_rows", validate)
+		self.assertLess(
+			validate.index(f"{SR_PATH}.validate_department"),
+			validate.index(f"{SR_PATH}.validate_no_group_warehouse_rows"),
 		)
