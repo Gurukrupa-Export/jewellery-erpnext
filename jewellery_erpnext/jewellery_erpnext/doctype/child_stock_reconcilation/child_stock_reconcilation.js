@@ -54,6 +54,24 @@ frappe.ui.form.on("Child Stock Reconcilation", {
 	},
 });
 
+// While its Stock Reconciliation waits for approval the rows are fixed (the server refuses a change:
+// ChildStockReconcilation.before_validate). The scan fields add rows (DB Client Script
+// "Child Stock Reconcilation"), so they are locked too. Header fields stay editable.
+const CHILD_SR_APPROVAL_STATE = "Send For Approval";
+const CHILD_SR_ROW_FIELDS = ["items", "scan_barcode", "scan_barcode_manufacturing_work_order"];
+
+frappe.ui.form.on("Child Stock Reconcilation", {
+	refresh(frm) {
+		const locked =
+			frm.doc.docstatus === 0 && frm.doc.stock_reconciliation_status === CHILD_SR_APPROVAL_STATE;
+		CHILD_SR_ROW_FIELDS.forEach((fieldname) => {
+			if (!frm.fields_dict[fieldname]) return;
+			const base = frappe.meta.get_docfield(frm.doctype, fieldname);
+			frm.set_df_property(fieldname, "read_only", locked ? 1 : cint(base?.read_only));
+		});
+	},
+});
+
 // Pure weight = qty x purity % / 100 (metal and finding items, else 0). The server recomputes it on
 // save (ChildStockReconcilation.set_pure_weight); this keeps the grid current while typing.
 frappe.ui.form.on("Child Stock Reconcilation Item", {

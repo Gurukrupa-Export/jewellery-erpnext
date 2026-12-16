@@ -691,6 +691,76 @@ def reconciliation_status(workflow_state, docstatus):
 	return cstr(workflow_state) or DOCSTATUS_LABELS.get(cint(docstatus), "Draft")
 
 
+# While the Stock Reconciliation waits for approval its rows, and its children's rows, are fixed.
+APPROVAL_STATE = "Send For Approval"
+# Row fields a user enters, compared by the approval lock. Server-computed ones (pure weight,
+# current_*, amounts, the gross weight the "Before Save" Server Script refills) are left out.
+LOCKED_ITEM_FIELDS = (
+	"item_code",
+	"warehouse",
+	"qty",
+	"valuation_rate",
+	"batch_no",
+	"serial_no",
+	"custom_manufacturing_work_order",
+)
+LOCKED_CHILD_ITEM_FIELDS = (
+	"item_code",
+	"manufacturing_work_order",
+	"warehouse",
+	"qty",
+	"gross_weight",
+	"valuation_rate",
+	"batch_no",
+	"serial_no",
+)
+_NUMERIC_ITEM_FIELDS = {"qty", "valuation_rate", "gross_weight"}
+
+
+def items_changed(doc, before, fields):
+	"""True when ``doc``'s ``items`` differ from ``before``'s: a row added or removed, or one of
+	``fields`` changed on a row. A field the doctype lacks reads None on both sides."""
+	old = {row.name: row for row in before.get("items") or []}
+	new = doc.get("items") or []
+	if len(new) != len(old) or any(row.get("name") not in old for row in new):
+		return True
+	for row in new:
+		previous = old[row.name]
+		for field in fields:
+			if field in _NUMERIC_ITEM_FIELDS:
+				if flt(row.get(field)) != flt(previous.get(field)):
+					return True
+			elif cstr(row.get(field)) != cstr(previous.get(field)):
+				return True
+	return False
+
+
+def check_items_locked_in_approval(doc, state_field, fields, reconciliation):
+	"""Refuse a save that changes the rows of a draft whose (saved) state is Send For Approval.
+	Keyed on the state before this save, so the Draft -> Send For Approval transition and the
+	Approve submit (docstatus 1) go through; the state restores use db_set and are not seen."""
+	if cint(doc.docstatus) != 0:
+		return
+	before = doc.get_doc_before_save()
+	if not before or before.get(state_field) != APPROVAL_STATE:
+		return
+	if items_changed(doc, before, fields):
+		frappe.throw(
+			_(
+				"Items can't be changed while Stock Reconciliation {0} is in {1}. Approve it first."
+			).format(frappe.bold(reconciliation), _(APPROVAL_STATE)),
+			title=_("Items Locked for Approval"),
+		)
+
+
+def validate_items_locked_in_approval(self, method=None):
+	"""before_validate: the rows of a Stock Reconciliation in Send For Approval can't change
+	(before ERPNext's validate drops unchanged rows, so the rows compared are the ones sent)."""
+	check_items_locked_in_approval(
+		self, "workflow_state", LOCKED_ITEM_FIELDS, self.name
+	)
+
+
 def set_child_reconciliation_status(name, status):
 	"""Write ``status`` on every Child Stock Reconcilation of Stock Reconciliation ``name``. Their
 	modified / modified_by move too, so "Last Edited" shows when the parent's state moved them."""

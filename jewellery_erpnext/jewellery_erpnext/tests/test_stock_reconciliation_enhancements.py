@@ -1801,3 +1801,188 @@ class TestChildSubmittedWithItsParent(_Base):
 		child.validate_stock_reconciliation_link()  # the link did not change: not re-checked
 		child.set_stock_reconciliation_status()
 		self.assertEqual(child.stock_reconciliation_status, "Send For Approval")
+
+
+def _locked_rows(**overrides):
+	"""Two Stock Reconciliation rows; ``overrides`` change the second one."""
+	rows = [
+		_row(
+			name="r1",
+			item_code="M-G-22KT-91.75-Y",
+			warehouse="W1",
+			qty=10.0,
+			valuation_rate=5.0,
+		),
+		_row(name="r2", item_code="D-1", warehouse="W1", qty=2.0, valuation_rate=7.0),
+	]
+	rows[1].update(overrides)
+	return rows
+
+
+class TestItemsChanged(_Base):
+	"""items_changed: only rows added / removed and the user-entered fields count."""
+
+	def _changed(self, new_rows):
+		return sr.items_changed(
+			_Doc(items=new_rows), _Doc(items=_locked_rows()), sr.LOCKED_ITEM_FIELDS
+		)
+
+	def test_the_same_rows_are_unchanged(self):
+		self.assertFalse(self._changed(_locked_rows()))
+
+	def test_a_qty_change_counts(self):
+		self.assertTrue(self._changed(_locked_rows(qty=3.0)))
+
+	def test_an_item_change_counts(self):
+		self.assertTrue(self._changed(_locked_rows(item_code="D-2")))
+
+	def test_an_added_row_counts(self):
+		self.assertTrue(
+			self._changed(_locked_rows() + [_row(name="r3", item_code="D-3", qty=1.0)])
+		)
+
+	def test_a_new_row_replacing_one_counts(self):
+		rows = _locked_rows()
+		rows[1] = _row(**dict(rows[1], name="new-row-1"))
+		self.assertTrue(self._changed(rows))
+
+	def test_a_removed_row_counts(self):
+		self.assertTrue(self._changed(_locked_rows()[:1]))
+
+	def test_a_server_computed_field_does_not_count(self):
+		self.assertFalse(
+			self._changed(_locked_rows(custom_pure_weight=1.835, current_qty=9.0))
+		)
+
+	def test_the_same_number_written_differently_is_unchanged(self):
+		self.assertFalse(self._changed(_locked_rows(qty="2", valuation_rate=7)))
+
+
+class TestStockReconciliationItemsLockedInApproval(_Base):
+	"""Stock Reconciliation: rows are fixed while it is in Send For Approval."""
+
+	@staticmethod
+	def _doc(rows, before_state="Send For Approval", docstatus=0, before=True):
+		saved = _Doc(
+			name="MAT-RECO-1", workflow_state=before_state, items=_locked_rows()
+		)
+		doc = _Doc(
+			name="MAT-RECO-1",
+			workflow_state=before_state,
+			docstatus=docstatus,
+			items=rows,
+		)
+		doc.get_doc_before_save = lambda: saved if before else None
+		return doc
+
+	def test_a_row_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(self._doc(_locked_rows(qty=3.0)))
+		self.assertIn("Send For Approval", str(raised.exception))
+		self.assertIn("MAT-RECO-1", str(raised.exception))
+
+	def test_a_header_only_save_in_approval_goes_through(self):
+		doc = self._doc(_locked_rows())
+		doc.remarks = "checked"
+		sr.validate_items_locked_in_approval(doc)
+
+	def test_the_send_for_approval_transition_goes_through(self):
+		# Draft -> Send For Approval: the saved state is still Draft
+		doc = self._doc(_locked_rows(qty=3.0), before_state="Draft")
+		doc.workflow_state = "Send For Approval"
+		sr.validate_items_locked_in_approval(doc)
+
+	def test_approve_goes_through(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_locked_rows(qty=3.0), docstatus=1)
+		)
+
+	def test_a_draft_stays_editable(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_locked_rows(qty=3.0), before_state="Draft")
+		)
+
+	def test_a_new_document_goes_through(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_locked_rows(qty=3.0), before=False)
+		)
+
+	def test_the_hook_runs_before_validate(self):
+		events = hooks.doc_events["Stock Reconciliation"]
+		before_validate = events["before_validate"]
+		if isinstance(before_validate, str):
+			before_validate = [before_validate]
+		self.assertIn(f"{SR_PATH}.validate_items_locked_in_approval", before_validate)
+		# the existing entries are still there
+		self.assertIn(f"{SR_PATH}.set_reconciliation_summaries", events["validate"])
+		self.assertEqual(events["on_submit"], f"{SR_PATH}.submit_child_reconciliations")
+		self.assertIn(f"{SR_PATH}.cancel_child_reconciliations", events["on_cancel"])
+
+
+class TestChildItemsLockedInApproval(_Base):
+	"""Child Stock Reconcilation: rows are fixed while its Stock Reconciliation is in Send For
+	Approval (the status the child showed before the save)."""
+
+	def _child(self, rows, before_status="Send For Approval", docstatus=0, before=True):
+		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation import (
+			child_stock_reconcilation as ch,
+		)
+
+		def child_rows(new):
+			return [
+				_row(
+					name=r.name,
+					item_code=r.item_code,
+					warehouse=r.warehouse,
+					qty=r.qty,
+					manufacturing_work_order=r.get("manufacturing_work_order"),
+					gross_weight=r.get("gross_weight"),
+				)
+				for r in new
+			]
+
+		saved = _Doc(
+			stock_reconciliation_status=before_status, items=child_rows(_locked_rows())
+		)
+		child = ch.ChildStockReconcilation.__new__(ch.ChildStockReconcilation)
+		child.__dict__.update(
+			doctype="Child Stock Reconcilation",
+			name="MAT-RECO-2",
+			stock_reconcillation="MAT-RECO-1",
+			stock_reconciliation_status=before_status,
+			docstatus=docstatus,
+			items=child_rows(rows),
+		)
+		child.get_doc_before_save = lambda: saved if before else None
+		return child
+
+	def test_a_row_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._child(_locked_rows(qty=3.0)).before_validate()
+		self.assertIn("MAT-RECO-1", str(raised.exception))
+
+	def test_a_work_order_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._child(
+				_locked_rows(manufacturing_work_order="MWO-1")
+			).before_validate()
+
+	def test_an_added_row_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._child(
+				_locked_rows() + [_row(name="r3", item_code="D-3", qty=1.0)]
+			).before_validate()
+
+	def test_a_header_only_save_in_approval_goes_through(self):
+		child = self._child(_locked_rows())
+		child.remarks = "box 4"
+		child.before_validate()
+
+	def test_a_draft_stays_editable(self):
+		self._child(_locked_rows(qty=3.0), before_status="Draft").before_validate()
+
+	def test_the_submit_with_its_parent_goes_through(self):
+		self._child(_locked_rows(qty=3.0), docstatus=1).before_validate()
+
+	def test_a_new_child_goes_through(self):
+		self._child(_locked_rows(qty=3.0), before=False).before_validate()
