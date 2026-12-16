@@ -42,7 +42,7 @@ from jewellery_erpnext.utils import is_mwo_refined, set_values_in_bulk
 
 class DepartmentIR(Document):
 	def _validate_links(self):
-		if self.current_department == "Computer Aided Designing - GEPL":
+		if self.current_department in ["Computer Aided Designing - GEPL","Computer Aided Manufacturing - GEPL"]:
 			return
 		super()._validate_links()
 	def check_if_latest(self):
