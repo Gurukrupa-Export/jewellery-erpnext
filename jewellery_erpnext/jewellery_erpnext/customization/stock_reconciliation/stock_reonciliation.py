@@ -84,6 +84,49 @@ def purity_items(item_codes):
 	return out
 
 
+def validate_no_group_warehouse_rows(self, method=None):
+	"""validate: no row may use a group warehouse. ERPNext only refuses one when the stock ledger
+	is written (on submit / Approve), and its form copies the Default Warehouse -- a group one
+	after "Fetch Items from Employee Warehouse" -- onto every row added afterwards. Refused on
+	save instead, while the rows can still be fixed (in Send For Approval they are locked).
+	A work-order reconciliation is submitted as a record, without a ledger: not checked."""
+	is_work_order = getattr(self, "is_work_order_reconciliation", None)
+	if is_work_order and is_work_order():
+		return
+	rows = [row for row in self.get("items") or [] if row.get("warehouse")]
+	if not rows:
+		return
+	groups = set(
+		frappe.get_all(
+			"Warehouse",
+			filters={
+				"name": ["in", list({row.warehouse for row in rows})],
+				"is_group": 1,
+			},
+			pluck="name",
+		)
+	)
+	bad = [row for row in rows if row.warehouse in groups]
+	if not bad:
+		return
+	listed = "".join(
+		"<li>{0}</li>".format(
+			_("Row #{0}: {1}").format(row.idx, frappe.bold(row.warehouse))
+		)
+		for row in bad[:MAX_LISTED_ROWS]
+	)
+	if len(bad) > MAX_LISTED_ROWS:
+		listed += _("<li>... and {0} more</li>").format(len(bad) - MAX_LISTED_ROWS)
+	frappe.throw(
+		_(
+			"A group warehouse can't be used on a row. Choose a warehouse under it (the Default "
+			"Warehouse may be a group one: it is copied onto rows added after it is set)."
+		)
+		+ f"<ul>{listed}</ul>",
+		title=_("Group Warehouse on Rows"),
+	)
+
+
 def validate_department(self, method=None):
 	if not self.set_warehouse:
 		return
@@ -714,14 +757,44 @@ LOCKED_CHILD_ITEM_FIELDS = (
 	"batch_no",
 	"serial_no",
 )
-_NUMERIC_ITEM_FIELDS = {"qty", "valuation_rate", "gross_weight"}
+# Stock Comparison: what the child reconciliations counted and the qty to adjust. diff_qty and
+# pure_weight are left out: set_reconciliation_summaries recomputes them on validate.
+LOCKED_COMPARISON_FIELDS = (
+	"item_code",
+	"warehouse",
+	"qty",
+	"currenty_qty",
+	"qty_to_adjust",
+	"valuation_rate",
+	"batch_no",
+	"serial_no",
+	"custom_manufacturing_work_order",
+	"custom_gross_weight",
+	"gross_weight_in_stock_reconciliation",
+)
+_NUMERIC_ITEM_FIELDS = {
+	"qty",
+	"valuation_rate",
+	"gross_weight",
+	"currenty_qty",
+	"qty_to_adjust",
+	"custom_gross_weight",
+	"gross_weight_in_stock_reconciliation",
+}
+# Tables locked on the Stock Reconciliation, with the label the error names.
+LOCKED_RECONCILIATION_TABLES = {
+	"items": LOCKED_ITEM_FIELDS,
+	"custom_stock_comparison": LOCKED_COMPARISON_FIELDS,
+}
+LOCKED_CHILD_TABLES = {"items": LOCKED_CHILD_ITEM_FIELDS}
+LOCKED_TABLE_LABELS = {"items": "Items", "custom_stock_comparison": "Stock Comparison"}
 
 
-def items_changed(doc, before, fields):
-	"""True when ``doc``'s ``items`` differ from ``before``'s: a row added or removed, or one of
-	``fields`` changed on a row. A field the doctype lacks reads None on both sides."""
-	old = {row.name: row for row in before.get("items") or []}
-	new = doc.get("items") or []
+def items_changed(doc, before, fields, table="items"):
+	"""True when ``doc``'s ``table`` rows differ from ``before``'s: a row added or removed, or one
+	of ``fields`` changed on a row. A field (or table) the doctype lacks reads empty on both sides."""
+	old = {row.name: row for row in before.get(table) or []}
+	new = doc.get(table) or []
 	if len(new) != len(old) or any(row.get("name") not in old for row in new):
 		return True
 	for row in new:
@@ -735,29 +808,36 @@ def items_changed(doc, before, fields):
 	return False
 
 
-def check_items_locked_in_approval(doc, state_field, fields, reconciliation):
-	"""Refuse a save that changes the rows of a draft whose (saved) state is Send For Approval.
-	Keyed on the state before this save, so the Draft -> Send For Approval transition and the
-	Approve submit (docstatus 1) go through; the state restores use db_set and are not seen."""
+def check_items_locked_in_approval(doc, state_field, tables, reconciliation):
+	"""Refuse a save that changes the rows of ``tables`` ({table: fields}) on a draft whose (saved)
+	state is Send For Approval. Keyed on the state before this save, so the Draft -> Send For
+	Approval transition and the Approve submit (docstatus 1) go through; the state restores use
+	db_set and are not seen."""
 	if cint(doc.docstatus) != 0:
 		return
 	before = doc.get_doc_before_save()
 	if not before or before.get(state_field) != APPROVAL_STATE:
 		return
-	if items_changed(doc, before, fields):
-		frappe.throw(
-			_(
-				"Items can't be changed while Stock Reconciliation {0} is in {1}. Approve it first."
-			).format(frappe.bold(reconciliation), _(APPROVAL_STATE)),
-			title=_("Items Locked for Approval"),
-		)
+	for table, fields in tables.items():
+		if items_changed(doc, before, fields, table):
+			frappe.throw(
+				_(
+					"{0} can't be changed while Stock Reconciliation {1} is in {2}. Approve it first."
+				).format(
+					_(LOCKED_TABLE_LABELS.get(table, table)),
+					frappe.bold(reconciliation),
+					_(APPROVAL_STATE),
+				),
+				title=_("Locked for Approval"),
+			)
 
 
 def validate_items_locked_in_approval(self, method=None):
-	"""before_validate: the rows of a Stock Reconciliation in Send For Approval can't change
-	(before ERPNext's validate drops unchanged rows, so the rows compared are the ones sent)."""
+	"""before_validate: the Items and Stock Comparison rows of a Stock Reconciliation in Send For
+	Approval can't change (before ERPNext's validate drops unchanged rows, so the rows compared
+	are the ones sent)."""
 	check_items_locked_in_approval(
-		self, "workflow_state", LOCKED_ITEM_FIELDS, self.name
+		self, "workflow_state", LOCKED_RECONCILIATION_TABLES, self.name
 	)
 
 
