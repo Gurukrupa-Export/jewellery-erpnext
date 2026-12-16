@@ -2,8 +2,9 @@
 
 * ``custom_item_group_summary`` (below ``items``): total qty per Item Group and UOM, with its gram
   value (carat x 0.2), plus ``custom_grand_total_gram``.
-* ``custom_total_pure_weight`` and ``Stock Reconciliation Item.custom_pure_weight`` (below
-  ``qty``): qty x purity % / 100 for metal and finding items.
+* ``Stock Reconciliation Item.custom_pure_weight`` (below ``qty``): qty x purity % / 100 for
+  metal and finding items. (The header ``custom_total_pure_weight`` it used to add is removed by
+  ``stock_reconciliation_employee_raw_material``; the summary rows carry the pure weight now.)
 * ``custom_positive_difference_qty`` / ``custom_negative_difference_qty`` (below
   ``custom_stock_comparison``): totals of the signed Stock Comparison difference.
 
@@ -50,12 +51,6 @@ def execute():
 					"fieldname": "custom_grand_total_gram",
 					"label": "Grand Total (Gram)",
 					"insert_after": "custom_item_group_summary",
-				},
-				{
-					**READ_ONLY_TOTAL,
-					"fieldname": "custom_total_pure_weight",
-					"label": "Total Pure Weight",
-					"insert_after": "custom_grand_total_gram",
 				},
 				{
 					**READ_ONLY_TOTAL,

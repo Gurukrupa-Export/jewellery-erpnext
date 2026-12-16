@@ -1,13 +1,15 @@
 # Copyright (c) 2026, Nirali and contributors
 # See license.txt
 
-"""Stock Reconciliation enhancements: Item Group summary, positive / negative difference, pure
-weight, the pending-transit submit block and multi-item Get Items.
+"""Stock Reconciliation enhancements: Item Group summary (with pure weight), positive / negative
+difference, pure weight, the pending-transit submit block, multi-item Get Items, the employee
+warehouse fetch, the department default and the child reconciliation auto-submit.
 
 Pure-logic: every read the code makes is answered by keyed stubs; nothing touches the database
 and nothing is written.
 """
 
+import json
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -58,7 +60,6 @@ class _Doc(SimpleNamespace):
 SR_FIELDS = (
 	"custom_item_group_summary",
 	"custom_grand_total_gram",
-	"custom_total_pure_weight",
 	"custom_positive_difference_qty",
 	"custom_negative_difference_qty",
 )
@@ -122,6 +123,150 @@ class TestItemGroupSummary(_Base):
 		self.assertEqual((tools["total_qty"], tools["total_qty_in_gram"]), (3, 0))
 		self.assertEqual(grand_total, 10)
 
+	def test_pure_weight_for_metal_and_finding_only(self):
+		purities = {"M1": 91.75, "M2": 91.75, "F1": 75, "A1": 100}
+		rows = [
+			_row(item_code="M1", item_group="Metal - V", stock_uom="Gram", qty=10),
+			_row(item_code="M2", item_group="Metal - V", stock_uom="Gram", qty=2),
+			_row(item_code="F1", item_group="Finding - V", stock_uom="Gram", qty=4),
+			# Alloy items are metal-family variants with a purity, but the group stays empty.
+			_row(item_code="A1", item_group="Alloy", stock_uom="Gram", qty=3),
+			_row(item_code="D1", item_group="Diamond - V", stock_uom="Carat", qty=5),
+		]
+		summary, _grand_total = sr.build_item_group_summary(rows, purities)
+		self.assertEqual(
+			{r["item_group"]: r["pure_weight"] for r in summary},
+			{
+				"Metal - V": "11.010",  # (10 + 2) g x 91.75 %
+				"Finding - V": "3.000",  # 4 g x 75 %
+				"Alloy": "",
+				"Diamond - V": "",
+			},
+		)
+
+	def test_unused_loose_material_gets_a_pure_weight(self):
+		# MAT-RECO-2026-00010 (gkexport-dummy-v16), third summary row.
+		item = "Metal Unused/Loose Material-G-22KT-91.75-Y"
+		rows = [
+			_row(
+				item_code=item,
+				item_group="Metal Unused/Loose Material - V",
+				stock_uom="Gram",
+				qty=3.016,
+			)
+		]
+		summary, _grand_total = sr.build_item_group_summary(rows, {item: 91.75})
+		self.assertEqual(summary[0]["pure_weight"], "2.767")  # 3.016 g x 91.75 %
+
+	def test_group_pure_weight_is_rounded_once_not_per_row(self):
+		# MAT-RECO-2026-00020 (gkexport-dummy-v16): 646 Finding rows, many tiny. Rounding each
+		# row (0.003 g x 91.75% = 0.00275 -> 0.003) and summing drifted the group total.
+		item = "F-G-22KT-91.75-Y-CHAIN"
+		rows = [
+			_row(item_code=item, item_group="Finding - V", stock_uom="Gram", qty=0.003)
+			for _ in range(645)
+		]
+		rows.append(
+			_row(
+				item_code=item, item_group="Finding - V", stock_uom="Gram", qty=3395.604
+			)
+		)
+		summary, _grand_total = sr.build_item_group_summary(rows, {item: 91.75})
+		self.assertEqual(summary[0]["total_qty"], 3397.539)
+		self.assertEqual(summary[0]["pure_weight"], "3117.242")  # 3397.539 x 91.75%
+
+	def test_tiny_rows_round_once(self):
+		item = "F-G-22KT-91.75-Y-CHAIN"
+		rows = [
+			_row(item_code=item, item_group="Finding - V", stock_uom="Gram", qty=0.003)
+			for _ in range(3)
+		]
+		summary, _grand_total = sr.build_item_group_summary(rows, {item: 91.75})
+		self.assertEqual(
+			summary[0]["pure_weight"], "0.008"
+		)  # 0.009 g x 91.75%, not 3 x 0.003
+
+	def test_pure_weight_without_purities(self):
+		rows = [_row(item_code="M1", item_group="Metal - V", stock_uom="Gram", qty=10)]
+		summary, _grand_total = sr.build_item_group_summary(rows)
+		self.assertEqual(summary[0]["pure_weight"], "")
+
+
+class TestPurityItems(_Base):
+	"""Every item with a metal purity gets a pure weight, except Alloy."""
+
+	ITEMS = {
+		"M-G-22KT-91.75-Y": ("Metal - V", 91.75),
+		"F-G-22KT-91.75-Y-CHAIN": ("Finding - V", 91.75),
+		# template "Metal Unused/Loose Material", not M/ML/F/FL
+		"Metal Unused/Loose Material-G-22KT-91.75-Y": (
+			"Metal Unused/Loose Material - V",
+			91.75,
+		),
+		"Finding Unused/Loose Material-G-22KT-91.75-Y": (
+			"Finding Unused/Loose Material - V",
+			91.75,
+		),
+		"M-Genia-221": ("Alloy", 92.5),  # an Alloy with a purity stays out
+		"D-NT-RO-4": ("Diamond - V", None),  # no Metal Purity
+	}
+
+	def _run(self, codes):
+		self.looked_up = []
+
+		def fake_purity_of(item_code):
+			self.looked_up.append(item_code)
+			return self.ITEMS[item_code][1]
+
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"bulk_map",
+				side_effect=lambda dt, names, fields: {
+					n: {"item_group": self.ITEMS[n][0]} for n in names
+				},
+			)
+		)
+		self.attribute_lookups = []
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			self.assertEqual(doctype, "Item Variant Attribute")
+			self.assertEqual(filters["attribute"], "Metal Purity")
+			self.attribute_lookups.append(filters["parent"][1])
+			return [n for n in filters["parent"][1] if self.ITEMS[n][1] is not None]
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
+		self.stack.enter_context(patch.object(sr, "prefetch_purity_percentages"))
+		self.stack.enter_context(
+			patch.object(sr, "purity_of", side_effect=fake_purity_of)
+		)
+		return sr.purity_items(codes)
+
+	def test_all_purity_items_but_alloy(self):
+		self.assertEqual(
+			self._run(list(self.ITEMS)),
+			{
+				"M-G-22KT-91.75-Y": 91.75,
+				"F-G-22KT-91.75-Y-CHAIN": 91.75,
+				"Metal Unused/Loose Material-G-22KT-91.75-Y": 91.75,
+				"Finding Unused/Loose Material-G-22KT-91.75-Y": 91.75,
+			},
+		)
+		self.assertNotIn("M-Genia-221", self.looked_up)  # Alloy is not even looked up
+		# one attribute query for all candidates; an item without a Metal Purity (the
+		# diamond) never reaches purity_of, whose fallback costs one query per item
+		self.assertEqual(len(self.attribute_lookups), 1)
+		self.assertNotIn("D-NT-RO-4", self.looked_up)
+
+	def test_items_without_purity_skip_the_purity_lookup(self):
+		self.assertEqual(self._run(["D-NT-RO-4"]), {})
+		self.assertEqual(self.looked_up, [])
+
+	def test_no_items(self):
+		self.assertEqual(self._run(["", None]), {})
+
 
 class TestDifferenceSummary(_Base):
 	def test_client_example(self):
@@ -165,7 +310,7 @@ class TestSetReconciliationSummaries(_Base):
 		self.stack.enter_context(
 			patch.object(
 				sr,
-				"_metal_items",
+				"purity_items",
 				side_effect=lambda codes: {c: PURITY[c] for c in codes if c in PURITY},
 			)
 		)
@@ -189,10 +334,14 @@ class TestSetReconciliationSummaries(_Base):
 		metal, diamond = doc.items
 		self.assertEqual(metal.custom_pure_weight, 9.175)  # 10 g x 91.75 %
 		self.assertEqual(diamond.custom_pure_weight, 0)
-		self.assertEqual(doc.custom_total_pure_weight, 9.175)
+		# the header total is gone: the summary rows carry the pure weight
+		self.assertFalse(hasattr(doc, "custom_total_pure_weight"))
 		self.assertEqual(diamond.item_group, "Diamond - V")  # filled from Item
 		self.assertEqual(doc.custom_grand_total_gram, 15)  # 10 g + 25 ct x 0.2
-		self.assertEqual(len(doc.custom_item_group_summary), 2)
+		self.assertEqual(
+			{r.item_group: r.pure_weight for r in doc.custom_item_group_summary},
+			{"Metal - V": "9.175", "Diamond - V": ""},
+		)
 		metal_cmp, diamond_cmp = doc.custom_stock_comparison
 		# Stock Reconciliation qty - Child Stock Reconciliation qty: 10 - 12, 25 - 20
 		self.assertEqual((metal_cmp.diff_qty, diamond_cmp.diff_qty), (-2, 5))
@@ -237,11 +386,33 @@ LEGS = [
 
 
 class TestPendingTransit(_Base):
-	def _validate(self, departments_by_warehouse, custom_department=None, legs=LEGS):
+	def _validate(
+		self,
+		departments_by_warehouse,
+		custom_department=None,
+		legs=LEGS,
+		stock=None,
+		items=None,
+	):
 		doc = _Doc(
 			custom_department=custom_department,
 			set_warehouse=None,
-			items=[_row(warehouse=w) for w in departments_by_warehouse],
+			items=items
+			if items is not None
+			else [_row(warehouse=w) for w in departments_by_warehouse],
+		)
+		self.stock_departments = []
+
+		def fake_transit_stock(departments):
+			self.stock_departments.append(set(departments))
+			return [
+				frappe._dict(r) for r in (stock or []) if r["department"] in departments
+			]
+
+		self.stack.enter_context(
+			patch.object(
+				sr, "get_department_transit_stock", side_effect=fake_transit_stock
+			)
 		)
 		self.stack.enter_context(
 			patch.object(
@@ -268,7 +439,8 @@ class TestPendingTransit(_Base):
 		)
 		# what is still in transit, so the message is actionable even without a linked receipt
 		self.assertIn(
-			"MAT-STE-1: M-G-22KT-91.75-Y - 12.5 still in Waxing Transit - KGJPL",
+			"MAT-STE-1: M-G-22KT-91.75-Y - 12.5 in Waxing Transit - KGJPL "
+			"(sent by Central - KGJPL, to be received by Waxing - KGJPL)",
 			message,
 		)
 
@@ -286,15 +458,126 @@ class TestPendingTransit(_Base):
 	def test_passes_once_received(self):
 		self._validate({"Central RM - KGJPL": "Central - KGJPL"}, legs=[])
 
-	def test_hook_is_wired_on_submit(self):
+	def test_same_entry_item_and_warehouse_is_one_summed_line(self):
+		# MAT-STE-71434 posted one ledger line per batch row (0.009, 0.019, ...).
+		legs = [frappe._dict(LEGS[0], qty=q) for q in (0.009, 0.019, 0.972)]
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate({"Central RM - KGJPL": "Central - KGJPL"}, legs=legs)
+		message = str(raised.exception)
+		self.assertEqual(message.count("MAT-STE-1:"), 1)
+		self.assertIn("M-G-22KT-91.75-Y - 1.0 in Waxing Transit - KGJPL", message)
+
+	def test_both_directions_in_one_message(self):
+		legs = [
+			LEGS[0],  # Central sent to Waxing, not yet received
+			frappe._dict(
+				name="MAT-STE-2",
+				item_code="F-G-22KT-91.75-Y-CHAIN",
+				qty=3,
+				s_warehouse="Casting RM - KGJPL",
+				t_warehouse="Central Transit - KGJPL",
+				source_department="Casting - KGJPL",
+				transit_department="Central - KGJPL",
+			),  # Casting sent to Central, Central has not received it
+		]
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate({"Central RM - KGJPL": "Central - KGJPL"}, legs=legs)
+		message = str(raised.exception)
 		self.assertIn(
-			f"{SR_PATH}.validate_no_pending_transit",
-			hooks.doc_events["Stock Reconciliation"]["before_submit"],
+			"(sent by Central - KGJPL, to be received by Waxing - KGJPL)", message
 		)
 		self.assertIn(
-			f"{SR_PATH}.set_reconciliation_summaries",
-			hooks.doc_events["Stock Reconciliation"]["validate"],
+			"(sent by Casting - KGJPL, to be received by Central - KGJPL)", message
 		)
+
+	# -- rule 2: anything in the department's own transit warehouse -------------------------------
+
+	WAXING_TRANSIT = {
+		"item_code": "M-G-22KT-91.75-Y",
+		"warehouse": "Waxing Transit - KGJPL",
+		"department": "Waxing - KGJPL",
+		"actual_qty": 74.04,
+	}
+
+	def test_own_transit_stock_refuses_even_if_the_item_is_not_listed(self):
+		# Model Making -> Waxing Transit: the Waxing reconciliation lists other items only.
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate(
+				{"Waxing RM - KGJPL": "Waxing - KGJPL"},
+				legs=[],
+				stock=[self.WAXING_TRANSIT],
+				items=[_row(item_code="F-OTHER", warehouse="Waxing RM - KGJPL")],
+			)
+		self.assertIn(
+			"M-G-22KT-91.75-Y - 74.04 in Waxing Transit - KGJPL "
+			"(to be received by Waxing - KGJPL)",
+			str(raised.exception),
+		)
+
+	def test_work_order_reconciliation_without_item_codes_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._validate(
+				{},
+				custom_department="Waxing - KGJPL",
+				legs=[],
+				stock=[self.WAXING_TRANSIT],
+				items=[_row(custom_manufacturing_work_order="MWO-1", warehouse=None)],
+			)
+
+	def test_department_from_a_row_warehouse_counts(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._validate(
+				{"Waxing RM - KGJPL": "Waxing - KGJPL"},
+				legs=[],
+				stock=[self.WAXING_TRANSIT],
+			)
+		self.assertIn("Waxing - KGJPL", self.stock_departments[0])
+
+	def test_other_departments_transit_stock_does_not_refuse(self):
+		self._validate(
+			{"Casting RM - KGJPL": "Casting - KGJPL"},
+			legs=[],
+			stock=[self.WAXING_TRANSIT],
+		)
+
+	def test_stock_explained_by_a_listed_entry_is_not_listed_twice(self):
+		# LEGS: MAT-STE-1 put 12.5 of M-G-22KT-91.75-Y into Waxing Transit (sent by Central).
+		stock = [dict(self.WAXING_TRANSIT, actual_qty=12.5)]
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate({"Waxing RM - KGJPL": "Waxing - KGJPL"}, stock=stock)
+		message = str(raised.exception)
+		self.assertIn("MAT-STE-1:", message)
+		self.assertEqual(message.count("M-G-22KT-91.75-Y"), 1)
+
+	def test_remainder_beyond_the_listed_entry_is_listed_once(self):
+		stock = [dict(self.WAXING_TRANSIT, actual_qty=20.0)]
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate({"Waxing RM - KGJPL": "Waxing - KGJPL"}, stock=stock)
+		message = str(raised.exception)
+		self.assertIn("MAT-STE-1: M-G-22KT-91.75-Y - 12.5", message)
+		self.assertIn(
+			"M-G-22KT-91.75-Y - 7.5 in Waxing Transit - KGJPL (to be received by Waxing - KGJPL)",
+			message,
+		)
+
+	def test_nothing_in_transit_saves(self):
+		self._validate({"Waxing RM - KGJPL": "Waxing - KGJPL"}, legs=[], stock=[])
+
+	def test_hook_is_wired_on_save(self):
+		events = hooks.doc_events["Stock Reconciliation"]
+		validate = events["validate"]
+		self.assertIn(f"{SR_PATH}.validate_no_pending_transit", validate)
+		# the Department is filled first, so the check knows which department to look at
+		self.assertLess(
+			validate.index(f"{SR_PATH}.set_department_from_employee"),
+			validate.index(f"{SR_PATH}.validate_no_pending_transit"),
+		)
+		self.assertNotIn(
+			f"{SR_PATH}.validate_no_pending_transit", events["before_submit"]
+		)
+		# the narrower own-transit check (items on the reconciliation only) is gone
+		self.assertNotIn(f"{SR_PATH}.validate_transit_warehouse_empty", validate)
+		self.assertIn(f"{SR_PATH}.set_reconciliation_summaries", validate)
 
 
 class TestGetItemsForReconciliation(_Base):
@@ -344,3 +627,879 @@ class TestGetItemsForReconciliation(_Base):
 	def test_nothing_selected(self):
 		with self.assertRaises(frappe.ValidationError):
 			self._calls(item_codes="[]")
+
+
+class TestEmployeeParentWarehouses(_Base):
+	"""Employee Raw Material: the department's parent (group) warehouses and their children."""
+
+	def _get_list(self, result):
+		self.list_calls = []
+
+		def fake_get_list(doctype, filters=None, **kwargs):
+			self.list_calls.append((doctype, filters, kwargs))
+			return result
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_list", side_effect=fake_get_list)
+		)
+
+	def test_parents_are_the_departments_group_warehouses(self):
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		self._get_list(
+			[
+				frappe._dict(
+					name="Model Filling Raw Material - KGJPL",
+					warehouse_name="Model Filling",
+				)
+			]
+		)
+		options = sr.get_employee_parent_warehouses(
+			"Model Making - KGJPL",
+			company="KG GK Jewellers Private Limited",
+			txt="Fill",
+		)
+		self.assertEqual(
+			options,
+			[
+				{
+					"value": "Model Filling Raw Material - KGJPL",
+					"description": "Model Filling",
+				}
+			],
+		)
+		doctype, filters, _kwargs = self.list_calls[0]
+		self.assertEqual(doctype, "Warehouse")
+		self.assertEqual(
+			filters,
+			{
+				"disabled": 0,
+				"is_group": 1,
+				"custom_parent_department_warehouse": "Model Making - KGJPL",
+				"company": "KG GK Jewellers Private Limited",
+				"name": ["like", "%Fill%"],
+			},
+		)
+
+	def test_no_department_or_field_no_lookup(self):
+		self._get_list([])
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		self.assertEqual(sr.get_employee_parent_warehouses(None), [])
+		with patch.object(sr, "_has_field", return_value=False):
+			self.assertEqual(
+				sr.get_employee_parent_warehouses("Model Making - KGJPL"), []
+			)
+		self.assertEqual(self.list_calls, [])
+
+	def test_children_are_the_non_group_warehouses_under_the_parents(self):
+		self._get_list(["EMP-1 WH", "EMP-2 WH"])
+		self.assertEqual(
+			sr.child_warehouses('["PARENT-A", "PARENT-B"]'), ["EMP-1 WH", "EMP-2 WH"]
+		)
+		doctype, filters, kwargs = self.list_calls[0]
+		self.assertEqual(doctype, "Warehouse")
+		self.assertEqual(
+			filters,
+			{
+				"disabled": 0,
+				"is_group": 0,
+				"parent_warehouse": ["in", ["PARENT-A", "PARENT-B"]],
+			},
+		)
+		self.assertEqual(kwargs["pluck"], "name")
+
+	def test_no_parents_no_children_lookup(self):
+		self._get_list(["EMP-1 WH"])
+		self.assertEqual(sr.child_warehouses([]), [])
+		self.assertEqual(self.list_calls, [])
+
+
+class TestEmployeeGetItems(_Base):
+	ARGS = {
+		"posting_date": "2026-12-11",
+		"posting_time": "10:00:00",
+		"company": "KG GK Jewellers Private Limited",
+	}
+	PARENTS = ["Model Filling Raw Material - KGJPL"]
+	CHILDREN = ["EMP-1 WH", "EMP-2 WH"]
+	# EMP-1 holds M1 only; EMP-2 holds M1 and F1.
+	BINS = [("M1", "EMP-1 WH"), ("M1", "EMP-2 WH"), ("F1", "EMP-2 WH")]
+
+	def setUp(self):
+		super().setUp()
+		self.calls = []
+		self.children = list(self.CHILDREN)
+
+		def fake_get_items(**args):
+			self.calls.append((args["warehouse"], args.get("item_code")))
+			self.ignore_empty_stock = args["ignore_empty_stock"]
+			return [
+				{
+					"item_code": args.get("item_code") or "ALL",
+					"warehouse": args["warehouse"],
+				}
+			]
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			self.assertEqual(doctype, "Bin")
+			self.bin_filters = filters
+			if kwargs.get("pluck") == "item_code":
+				return ["F1", "M1"]
+			codes, warehouses = filters["item_code"][1], filters["warehouse"][1]
+			return [
+				frappe._dict(item_code=i, warehouse=w)
+				for i, w in self.BINS
+				if i in codes and w in warehouses
+			]
+
+		self.stack.enter_context(
+			patch.object(sr, "erpnext_get_items", side_effect=fake_get_items)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr, "child_warehouses", side_effect=lambda parents: self.children
+			)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
+
+	def _fetch(self, **kwargs):
+		return sr.get_items_from_employee_warehouses(
+			parent_warehouses=kwargs.pop("parent_warehouses", self.PARENTS),
+			**self.ARGS,
+			**kwargs,
+		)
+
+	def test_select_all_is_item_wise_over_the_children(self):
+		# No whole-warehouse get_items: it runs the ~200 s Batch-Wise Balance History report.
+		bins = self.stack.enter_context(
+			patch.object(sr, "_employee_warehouse_bins", return_value=self.BINS)
+		)
+		rows = self._fetch(select_all=1)
+		bins.assert_called_once_with(self.CHILDREN, 1)
+		self.assertEqual(
+			self.calls, [("EMP-1 WH", "M1"), ("EMP-2 WH", "M1"), ("EMP-2 WH", "F1")]
+		)
+		self.assertEqual(
+			[r["warehouse"] for r in rows], ["EMP-1 WH", "EMP-2 WH", "EMP-2 WH"]
+		)
+
+	def test_select_all_passes_ignore_empty_stock_to_the_bin_lookup(self):
+		bins = self.stack.enter_context(
+			patch.object(sr, "_employee_warehouse_bins", return_value=[])
+		)
+		self._fetch(select_all=1, ignore_empty_stock="0")
+		bins.assert_called_once_with(self.CHILDREN, 0)
+
+	def test_selected_items_only_where_a_child_holds_them(self):
+		self._fetch(item_codes='["M1", "F1", "M1"]', ignore_empty_stock=0)
+		self.assertEqual(
+			self.calls, [("EMP-1 WH", "M1"), ("EMP-2 WH", "M1"), ("EMP-2 WH", "F1")]
+		)
+		self.assertEqual(self.ignore_empty_stock, 0)
+
+	def test_no_parent_selected(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._fetch(parent_warehouses="[]", select_all=1)
+
+	def test_parent_without_children(self):
+		self.children = []
+		with self.assertRaises(frappe.ValidationError):
+			self._fetch(select_all=1)
+		self.assertEqual(self.calls, [])
+
+	def test_nothing_selected(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._fetch(item_codes="[]")
+
+	def test_no_warehouses_no_bin_query(self):
+		self.assertEqual(sr._employee_warehouse_bins([], 1), [])
+
+	def _item_list(self, **kwargs):
+		self.stack.enter_context(
+			patch.object(frappe, "has_permission", return_value=True)
+		)
+		self.stack.enter_context(patch.object(sr, "bulk_map", return_value={}))
+		return sr.get_warehouse_items(txt="1", **kwargs)
+
+	def test_item_list_over_the_children_of_the_parents(self):
+		options = self._item_list(parent_warehouses=self.PARENTS)
+		self.assertEqual(self.bin_filters["warehouse"], ["in", self.CHILDREN])
+		self.assertEqual(self.bin_filters["item_code"], ["like", "%1%"])
+		self.assertEqual([o["value"] for o in options], ["F1", "M1"])
+
+	def test_item_list_parents_without_children(self):
+		self.children = []
+		self.assertEqual(self._item_list(parent_warehouses=self.PARENTS), [])
+
+	def test_master_item_list_is_the_one_warehouse(self):
+		self._item_list(warehouse="Model Making RM - KGJPL")
+		self.assertEqual(
+			self.bin_filters["warehouse"], ["in", ["Model Making RM - KGJPL"]]
+		)
+
+	def test_master_fetch_stays_on_its_warehouse(self):
+		sr.get_items_for_reconciliation(
+			warehouse="Model Making RM - KGJPL", **self.ARGS, select_all=1
+		)
+		sr.get_items_for_reconciliation(
+			warehouse="Model Making RM - KGJPL", **self.ARGS, item_codes=["M1"]
+		)
+		self.assertEqual(
+			self.calls,
+			[("Model Making RM - KGJPL", None), ("Model Making RM - KGJPL", "M1")],
+		)
+
+
+class TestDepartmentFromEmployee(_Base):
+	def _run(self, doc, department="Model Making - KGJPL"):
+		self.lookups = []
+
+		def fake_get_value(doctype, filters=None, fieldname=None, *args, **kwargs):
+			self.lookups.append((doctype, filters, fieldname))
+			return department
+
+		# The whole frappe.db, not one attribute: the hook only makes this one read.
+		with patch.object(frappe, "db", SimpleNamespace(get_value=fake_get_value)):
+			sr.set_department_from_employee(doc)
+
+	def test_fills_an_empty_department_from_the_users_employee(self):
+		doc = _Doc(meta=_Meta(("custom_department",)), custom_department=None)
+		self._run(doc)
+		self.assertEqual(doc.custom_department, "Model Making - KGJPL")
+		doctype, filters, fieldname = self.lookups[0]
+		self.assertEqual((doctype, fieldname), ("Employee", "department"))
+		self.assertEqual(filters, {"user_id": frappe.session.user, "status": "Active"})
+
+	def test_keeps_a_department_already_set(self):
+		doc = _Doc(
+			meta=_Meta(("custom_department",)), custom_department="Waxing - KGJPL"
+		)
+		self._run(doc)
+		self.assertEqual(doc.custom_department, "Waxing - KGJPL")
+		self.assertEqual(self.lookups, [])
+
+	def test_user_without_employee_department(self):
+		doc = _Doc(meta=_Meta(("custom_department",)), custom_department=None)
+		self._run(doc, department=None)
+		self.assertIsNone(doc.custom_department)
+
+	def test_site_without_the_field(self):
+		doc = _Doc(meta=_Meta(()))
+		self._run(doc)
+		self.assertFalse(hasattr(doc, "custom_department"))
+		self.assertEqual(self.lookups, [])
+
+
+class _Child(SimpleNamespace):
+	def submit(self):
+		if self.fail:
+			frappe.throw("Item M1 has no warehouse")
+		self.submitted.append(self.name)
+
+
+class TestSubmitChildReconciliations(_Base):
+	def _run(self, drafts, failing=()):
+		self.submitted, self.filters = [], None
+		children = {}
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			self.assertEqual(doctype, "Child Stock Reconcilation")
+			self.filters = filters
+			return list(drafts)
+
+		def fake_get_doc(doctype, name):
+			children[name] = _Child(
+				name=name,
+				fail=name in failing,
+				submitted=self.submitted,
+				flags=frappe._dict(),
+			)
+			return children[name]
+
+		with ExitStack() as stack:
+			stack.enter_context(
+				patch.object(frappe, "get_all", side_effect=fake_get_all)
+			)
+			stack.enter_context(
+				patch.object(frappe, "get_doc", side_effect=fake_get_doc)
+			)
+			sr.submit_child_reconciliations(_Doc(name="MAT-RECO-2026-00008"))
+		return children
+
+	def test_submits_every_draft_child(self):
+		children = self._run(["CHILD-1", "CHILD-2"])
+		self.assertEqual(self.submitted, ["CHILD-1", "CHILD-2"])
+		self.assertEqual(
+			self.filters,
+			{"stock_reconcillation": "MAT-RECO-2026-00008", "docstatus": 0},
+		)
+		self.assertTrue(all(c.flags.ignore_permissions for c in children.values()))
+
+	def test_no_draft_children(self):
+		self._run([])
+		self.assertEqual(self.submitted, [])
+
+	def test_a_failing_child_stops_the_submit_and_names_itself(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._run(["CHILD-1", "CHILD-2"], failing={"CHILD-1"})
+		self.assertIn("CHILD-1", str(raised.exception))
+		self.assertIn("Item M1 has no warehouse", str(raised.exception))
+		self.assertEqual(self.submitted, [])
+
+	def test_hooks_are_wired(self):
+		events = hooks.doc_events["Stock Reconciliation"]
+		self.assertEqual(events["on_submit"], f"{SR_PATH}.submit_child_reconciliations")
+		self.assertIn(f"{SR_PATH}.set_department_from_employee", events["validate"])
+
+
+class TestWorkOrderRowsWithoutItemCode(_Base):
+	"""A Manufacturing Work Order row may stay without Item Code while the document is a draft."""
+
+	def _reco(self, rows, docstatus=0):
+		reco = sr.CustomStockReconciliation.__new__(sr.CustomStockReconciliation)
+		reco.__dict__.update(
+			doctype="Stock Reconciliation",
+			items=[_row(idx=i, **row) for i, row in enumerate(rows, start=1)],
+			docstatus=docstatus,
+		)
+		self.erpnext_calls = []
+		for method in ("validate", "on_submit"):
+			self.stack.enter_context(
+				patch.object(
+					sr.StockReconciliation,
+					method,
+					lambda _self, method=method: self.erpnext_calls.append(method),
+				)
+			)
+		return reco
+
+	def test_draft_with_work_order_rows_saves(self):
+		reco = self._reco(
+			[
+				{"custom_manufacturing_work_order": "MWO-1"},
+				{"custom_manufacturing_work_order": "MWO-2"},
+			]
+		)
+		reco.validate()
+		self.assertEqual(
+			self.erpnext_calls, []
+		)  # draft work-order flow skips ERPNext's checks
+
+	def test_normal_row_without_item_code_is_refused(self):
+		reco = self._reco([{"item_code": "M1", "warehouse": "W"}, {"warehouse": "W"}])
+		with self.assertRaises(frappe.ValidationError) as raised:
+			reco.validate()
+		self.assertIn("Row #2", str(raised.exception))
+		self.assertEqual(self.erpnext_calls, [])
+
+	def test_mixed_document_still_needs_item_code_on_normal_rows(self):
+		reco = self._reco(
+			[{"custom_manufacturing_work_order": "MWO-1"}, {"warehouse": "W"}]
+		)
+		with self.assertRaises(frappe.ValidationError):
+			reco.validate()
+
+	def test_normal_rows_run_erpnext_validate(self):
+		self._reco([{"item_code": "M1", "warehouse": "W"}]).validate()
+		self.assertEqual(self.erpnext_calls, ["validate"])
+
+	def test_work_order_reconciliation_submits_as_a_record(self):
+		# MAT-RECO-2026-00023: only work-order rows, no Item Code -- nothing to post.
+		reco = self._reco([{"custom_manufacturing_work_order": "MWO-1"}], docstatus=1)
+		reco.on_submit()
+		self.assertEqual(self.erpnext_calls, [])  # no stock ledger / GL
+
+	def test_mixed_submit_without_item_code_is_refused(self):
+		reco = self._reco(
+			[
+				{"custom_manufacturing_work_order": "MWO-1"},
+				{"custom_manufacturing_work_order": "MWO-2", "item_code": "M1"},
+			],
+			docstatus=1,
+		)
+		with self.assertRaises(frappe.ValidationError):
+			reco.on_submit()
+		self.assertEqual(self.erpnext_calls, [])
+
+	def test_patch_relaxes_item_code_only_for_work_order_rows(self):
+		from jewellery_erpnext.patches import (
+			stock_reconciliation_item_code_optional_for_work_orders as item_code_patch,
+		)
+
+		setters = []
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_meta",
+				return_value=_Meta(("custom_manufacturing_work_order",)),
+			)
+		)
+		self.stack.enter_context(patch.object(frappe, "clear_cache"))
+		self.stack.enter_context(
+			patch.object(
+				item_code_patch,
+				"make_property_setter",
+				side_effect=lambda *args, **kwargs: setters.append(args[:5]),
+			)
+		)
+		item_code_patch.execute()
+		self.assertEqual(
+			setters,
+			[
+				("Stock Reconciliation Item", "item_code", "reqd", "0", "Check"),
+				(
+					"Stock Reconciliation Item",
+					"item_code",
+					"mandatory_depends_on",
+					"eval:!doc.custom_manufacturing_work_order",
+					"Code",
+				),
+			],
+		)
+
+	def test_patch_skips_a_site_without_the_work_order_field(self):
+		from jewellery_erpnext.patches import (
+			stock_reconciliation_item_code_optional_for_work_orders as item_code_patch,
+		)
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_meta", return_value=_Meta(()))
+		)
+		setter = self.stack.enter_context(
+			patch.object(item_code_patch, "make_property_setter")
+		)
+		item_code_patch.execute()
+		setter.assert_not_called()
+
+
+class TestApprovalFailureKeepsPreviousState(_Base):
+	"""Approve (workflow -> submit): a failure leaves the parent and its children as they were."""
+
+	WORK_ORDER_ROWS = [
+		{"custom_manufacturing_work_order": "MWO-1", "warehouse": "W"},
+		{"custom_manufacturing_work_order": "MWO-2", "warehouse": "W"},
+	]
+	# stock rows plus work-order rows without Item Code: posts stock, so every row needs one
+	MIXED_ROWS = WORK_ORDER_ROWS + [{"item_code": "M1", "warehouse": "W"}]
+	VERSIONS = [
+		json.dumps({"changed": [["workflow_state", "Send For Approval", "Submitted"]]}),
+		json.dumps({"changed": [["workflow_state", "Draft", "Send For Approval"]]}),
+	]
+
+	def _reco(self, rows, docstatus=0):
+		reco = sr.CustomStockReconciliation.__new__(sr.CustomStockReconciliation)
+		reco.__dict__.update(
+			doctype="Stock Reconciliation",
+			name="MAT-RECO-2026-00016",
+			items=[_row(idx=i, **row) for i, row in enumerate(rows, start=1)],
+			docstatus=docstatus,
+			flags=frappe._dict(),
+			workflow_state="Submitted",
+		)
+		self.erpnext_calls = []
+		for method in ("validate", "submit", "_submit", "on_submit", "on_cancel"):
+			self.stack.enter_context(
+				patch.object(
+					sr.StockReconciliation,
+					method,
+					lambda _self, method=method: self.erpnext_calls.append(method),
+				)
+			)
+		return reco
+
+	def test_approve_mixed_without_item_codes_fails_before_anything_is_queued(self):
+		reco = self._reco(self.MIXED_ROWS)
+		with self.assertRaises(frappe.ValidationError) as raised:
+			reco.submit()
+		self.assertIn("Row #1 (MWO-1)", str(raised.exception))
+		self.assertIn("Row #2 (MWO-2)", str(raised.exception))
+		self.assertEqual(
+			self.erpnext_calls, []
+		)  # ERPNext's submit (save + queue) never ran
+
+	def test_approve_with_item_codes_goes_on(self):
+		self._reco([{"item_code": "M1", "warehouse": "W"}]).submit()
+		self.assertEqual(self.erpnext_calls, ["submit"])
+
+	def test_submit_validate_gives_a_clear_error_not_a_type_error(self):
+		reco = self._reco(self.MIXED_ROWS, docstatus=1)
+		with self.assertRaises(frappe.ValidationError):
+			reco.validate()
+		self.assertEqual(
+			self.erpnext_calls, []
+		)  # ERPNext's validate_items_exist never ran
+
+	def test_many_missing_rows_are_capped(self):
+		rows = [{"custom_manufacturing_work_order": f"MWO-{i}"} for i in range(1, 117)]
+		rows.append({"item_code": "M1", "warehouse": "W"})
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._reco(rows).submit()
+		self.assertIn("... and 106 more", str(raised.exception))
+
+	# -- work-order reconciliation: approved and submitted as a record --------------------------
+
+	def test_is_work_order_reconciliation(self):
+		self.assertTrue(self._reco(self.WORK_ORDER_ROWS).is_work_order_reconciliation())
+		self.assertFalse(self._reco(self.MIXED_ROWS).is_work_order_reconciliation())
+		self.assertFalse(
+			self._reco(
+				[{"custom_manufacturing_work_order": "MWO-1", "item_code": "M1"}]
+			).is_work_order_reconciliation()
+		)
+		self.assertFalse(
+			self._reco([{"warehouse": "W"}]).is_work_order_reconciliation()
+		)
+		self.assertFalse(self._reco([]).is_work_order_reconciliation())
+
+	def test_approve_work_order_reconciliation_without_item_codes(self):
+		# 37 work-order rows, no Item Code (MAT-RECO-2026-00023): approval goes on.
+		rows = [
+			{
+				"custom_manufacturing_work_order": f"MWO-{i}",
+				"warehouse": "Pre Polish WO",
+			}
+			for i in range(1, 38)
+		]
+		self._reco(rows).submit()
+		self.assertEqual(self.erpnext_calls, ["submit"])
+
+	def test_work_order_reconciliation_skips_stock_validate_posting_and_cancel(self):
+		reco = self._reco(self.WORK_ORDER_ROWS, docstatus=1)
+		reco.validate()
+		reco.on_submit()
+		reco.on_cancel()
+		self.assertEqual(self.erpnext_calls, [])
+
+	def test_normal_reconciliation_posts_and_cancels_through_erpnext(self):
+		reco = self._reco([{"item_code": "M1", "warehouse": "W"}], docstatus=1)
+		reco.on_submit()
+		reco.on_cancel()
+		self.assertEqual(self.erpnext_calls, ["on_submit", "on_cancel"])
+
+	# -- the ERPNext background submit is marked; nothing else is -------------------------------
+
+	def test_queued_submit_is_marked_other_actions_are_not(self):
+		reco = self._reco([{"item_code": "M1"}])
+		calls = []
+		with patch.object(
+			sr.StockReconciliation,
+			"queue_action",
+			lambda _self, action, **kwargs: calls.append((action, kwargs)),
+		):
+			reco.queue_action("submit", timeout=4600)
+			reco.queue_action("cancel")
+		self.assertEqual(
+			calls,
+			[("submit", {"timeout": 4600, "restore_on_failure": 1}), ("cancel", {})],
+		)
+
+	def _failing(self, reco, error=None):
+		def failing_submit(_self):
+			raise error or frappe.ValidationError("Items None do not exist")
+
+		self.stack.enter_context(
+			patch.object(sr.StockReconciliation, "_submit", failing_submit)
+		)
+
+	def test_unmarked_submit_still_raises(self):
+		# This request (100 rows or fewer) and Frappe's Submission Queue call _submit() unmarked.
+		reco = self._reco([{"item_code": "M1"}])
+		self._failing(reco)
+		with self.assertRaises(frappe.ValidationError):
+			reco._submit()
+
+	# -- the marked background submit fails -----------------------------------------------------
+
+	def _background_failure(
+		self, workflow=True, versions=None, set_value_error=None, current="Submitted"
+	):
+		reco = self._reco(self.WORK_ORDER_ROWS)
+		self._failing(reco)
+		self.db_calls, self.comments, self.popups, self.notifications, self.logged = (
+			[],
+			[],
+			[],
+			[],
+			[],
+		)
+
+		def set_value(*args, **kwargs):
+			if set_value_error:
+				raise set_value_error
+			self.db_calls.append(("set_value", args, kwargs))
+
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					rollback=lambda *a, **k: self.db_calls.append("rollback"),
+					commit=lambda *a, **k: self.db_calls.append("commit"),
+					get_value=lambda *a, **k: current,
+					set_value=set_value,
+				),
+			)
+		)
+		self._workflow(workflow)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				return_value=self.VERSIONS if versions is None else versions,
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"publish_realtime",
+				side_effect=lambda event, data, user=None: self.popups.append(
+					(event, user, data)
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"enqueue_create_notification",
+				side_effect=lambda users, doc: self.notifications.append((users, doc)),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"log_error",
+				side_effect=lambda *a, **k: self.logged.append(k.get("title")),
+			)
+		)
+		reco.add_comment = lambda comment_type, text: self.comments.append(text)
+		with patch.object(
+			frappe, "session", frappe._dict(user="approver@gkexport.com")
+		):
+			reco._submit(
+				restore_on_failure=1
+			)  # execute_action -> _submit(**kwargs): no raise
+		return reco
+
+	def _workflow(self, workflow=True):
+		wf = SimpleNamespace(
+			states=[
+				SimpleNamespace(state="Draft", doc_status="0"),
+				SimpleNamespace(state="Send For Approval", doc_status="0"),
+				SimpleNamespace(state="Submitted", doc_status="1"),
+				SimpleNamespace(state="Cancelled", doc_status="2"),
+			],
+			transitions=[
+				SimpleNamespace(state="Draft", next_state="Submitted"),
+				SimpleNamespace(state="Draft", next_state="Send For Approval"),
+				SimpleNamespace(state="Send For Approval", next_state="Submitted"),
+				SimpleNamespace(state="Submitted", next_state="Cancelled"),
+			],
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"get_workflow_name",
+				return_value="Stock Reconciliation" if workflow else None,
+			)
+		)
+		self.stack.enter_context(
+			patch.object(sr, "get_workflow_state_field", return_value="workflow_state")
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_cached_doc", return_value=wf)
+		)
+		return wf
+
+	def _restored(self):
+		return [
+			c for c in self.db_calls if isinstance(c, tuple) and c[0] == "set_value"
+		]
+
+	def test_background_failure_restores_comments_and_notifies(self):
+		reco = self._background_failure()
+		self.assertEqual(self.db_calls[0], "rollback")
+		restored = self._restored()
+		self.assertEqual(
+			restored[0][1],
+			(
+				"Stock Reconciliation",
+				"MAT-RECO-2026-00016",
+				"workflow_state",
+				"Send For Approval",
+			),
+		)
+		self.assertEqual(restored[0][2], {"update_modified": False})
+		self.assertEqual(reco.workflow_state, "Send For Approval")
+		self.assertNotIn(
+			"commit", self.db_calls
+		)  # the job runner commits, not this code
+		self.assertTrue(self.comments[0].startswith("Action Failed"))
+		# the approver hears about it at once and in the bell
+		self.assertEqual(self.popups[0][:2], ("msgprint", "approver@gkexport.com"))
+		self.assertIn(
+			"MAT-RECO-2026-00016 was not submitted", self.popups[0][2]["message"]
+		)
+		users, notification = self.notifications[0]
+		self.assertEqual(users, "approver@gkexport.com")
+		self.assertEqual(notification["document_name"], "MAT-RECO-2026-00016")
+
+	def test_no_matching_version_falls_back_to_the_approval_state(self):
+		self._background_failure(
+			versions=[json.dumps({"changed": [["posting_time", "a", "b"]]})]
+		)
+		self.assertEqual(self._restored()[0][1][3], "Send For Approval")
+
+	def test_restore_failing_still_comments_and_notifies(self):
+		self._background_failure(set_value_error=RuntimeError("gone away"))
+		self.assertEqual(self._restored(), [])
+		self.assertEqual(len(self.comments), 1)
+		self.assertEqual(len(self.notifications), 1)
+		self.assertTrue(
+			any("workflow state not restored" in (t or "") for t in self.logged)
+		)
+
+	def test_without_workflow_only_comments_and_notifies(self):
+		self._background_failure(workflow=False)
+		self.assertEqual(self.db_calls, ["rollback"])
+		self.assertEqual(len(self.comments), 1)
+		self.assertEqual(len(self.notifications), 1)
+
+	def test_state_not_submitted_is_left_alone(self):
+		self._background_failure(current="Send For Approval")
+		self.assertEqual(self._restored(), [])
+
+	# -- fallback state ---------------------------------------------------------------------------
+
+	def test_fallback_prefers_the_approval_state_over_the_first_state(self):
+		wf = self._workflow()
+		self.assertEqual(
+			sr.fallback_workflow_state(wf, "Submitted"), "Send For Approval"
+		)
+		wf.transitions = [SimpleNamespace(state="Draft", next_state="Submitted")]
+		self.assertEqual(sr.fallback_workflow_state(wf, "Submitted"), "Draft")
+		wf.transitions = []
+		self.assertEqual(sr.fallback_workflow_state(wf, "Submitted"), "Draft")
+
+	# -- hourly self-heal (worker killed: no code ran) ------------------------------------------
+
+	def _heal(self, stuck, workflow=True):
+		self._workflow(workflow)
+		self.queries, self.inserted, self.notifications, self.restores = [], [], [], []
+
+		def fake_get_all(doctype, filters=None, **kwargs):
+			self.queries.append((doctype, filters))
+			return [frappe._dict(r) for r in stuck]
+
+		class _Comment(dict):
+			def insert(inner, ignore_permissions=False):
+				self.inserted.append(dict(inner))
+
+		self.stack.enter_context(
+			patch.object(frappe, "get_all", side_effect=fake_get_all)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_doc", side_effect=lambda d: _Comment(d))
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"restore_workflow_state",
+				side_effect=lambda dt, name: self.restores.append(name)
+				or ("workflow_state", "Send For Approval"),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"notify_submit_failure",
+				side_effect=lambda dt, name, user, msg: self.notifications.append(
+					(name, user)
+				),
+			)
+		)
+		sr.heal_stuck_submissions()
+
+	def test_heal_picks_only_old_draft_documents_labelled_submitted(self):
+		self._heal(
+			[{"name": "MAT-RECO-2026-00016", "modified_by": "mansi_d@gkexport.com"}]
+		)
+		doctype, filters = self.queries[0]
+		self.assertEqual(doctype, "Stock Reconciliation")
+		self.assertEqual(filters["docstatus"], 0)
+		self.assertEqual(filters["workflow_state"], ["in", ["Submitted"]])
+		self.assertEqual(filters["modified"][0], "<")
+		self.assertEqual(self.restores, ["MAT-RECO-2026-00016"])
+		self.assertIn("Send For Approval", self.inserted[0]["content"])
+		self.assertEqual(
+			self.notifications, [("MAT-RECO-2026-00016", "mansi_d@gkexport.com")]
+		)
+
+	def test_heal_without_workflow_does_nothing(self):
+		self._heal([{"name": "X", "modified_by": "u"}], workflow=False)
+		self.assertEqual(self.queries, [])
+		self.assertEqual(self.restores, [])
+
+	def test_heal_is_scheduled_hourly(self):
+		self.assertIn(
+			f"{SR_PATH}.heal_stuck_submissions", hooks.scheduler_events["hourly"]
+		)
+
+
+class TestChildItemCodeMandatory(_Base):
+	"""Child Stock Reconcilation: Item Code on every row without a work order (as on the parent)."""
+
+	def _child(self, rows, previous=0):
+		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation.child_stock_reconcilation import (
+			ChildStockReconcilation,
+		)
+
+		child = ChildStockReconcilation.__new__(ChildStockReconcilation)
+		child.__dict__.update(
+			doctype="Child Stock Reconcilation",
+			previous_child_stock_reconciliation=previous,
+			items=[_row(idx=i, **row) for i, row in enumerate(rows, start=1)],
+		)
+		return child
+
+	def test_normal_row_without_item_code_is_refused(self):
+		# MAT-CRECO-2026-00014 (gkexport-dummy-v16): row 2 had no Item Code and no work order.
+		child = self._child(
+			[
+				{"item_code": "M-G-22KT-91.75-Y", "qty": 3.148},
+				{"item_code": "", "qty": 0.02},
+			]
+		)
+		with self.assertRaises(frappe.ValidationError) as raised:
+			child.validate_item_codes()
+		self.assertIn("Row #2", str(raised.exception))
+
+	def test_work_order_row_without_item_code_is_allowed(self):
+		self._child(
+			[{"manufacturing_work_order": "MWO-1", "qty": 1}]
+		).validate_item_codes()
+
+	def test_previous_child_reconciliation_is_exempt(self):
+		self._child([{"item_code": None, "qty": 1}], previous=1).validate_item_codes()
+
+	def test_form_rule_reads_the_parent_flag_and_the_row_work_order(self):
+		import os
+
+		path = os.path.join(
+			os.path.dirname(sr.__file__),
+			"..",
+			"..",
+			"doctype",
+			"child_stock_reconcilation_item",
+			"child_stock_reconcilation_item.json",
+		)
+		with open(path) as f:
+			fields = {d["fieldname"]: d for d in json.load(f)["fields"]}
+		self.assertEqual(
+			fields["item_code"]["mandatory_depends_on"],
+			"eval:!(parent && parent.previous_child_stock_reconciliation) && !doc.manufacturing_work_order",
+		)
+		self.assertEqual(
+			fields["warehouse"]["mandatory_depends_on"],
+			"eval:!(parent && parent.previous_child_stock_reconciliation)",
+		)
