@@ -8,7 +8,7 @@ from frappe.model.document import Document
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
 	CHILD_STATUS_FIELD,
 	DRAFT_STATE,
-	LOCKED_CHILD_TABLES,
+	LOCKED_CHILD_ITEM_FIELDS,
 	_has_field,
 	check_items_locked_in_approval,
 	pure_weight,
@@ -24,7 +24,7 @@ class ChildStockReconcilation(Document):
 		check_items_locked_in_approval(
 			self,
 			CHILD_STATUS_FIELD,
-			LOCKED_CHILD_TABLES,
+			LOCKED_CHILD_ITEM_FIELDS,
 			self.get("stock_reconcillation"),
 		)
 
