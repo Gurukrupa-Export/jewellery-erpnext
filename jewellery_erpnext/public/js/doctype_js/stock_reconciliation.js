@@ -26,8 +26,21 @@ frappe.ui.form.on("Stock Reconciliation", {
 		sr_colour_differences();
 	},
 
+	setup() {
+		sr_colour_differences();
+	},
+
 	refresh(frm) {
 		sr_toggle_employee_button(frm);
+		// onload runs once per document per session, but a reload (Reload, save, submit, reopening
+		// from the list) re-syncs the meta and replaces the docfields, dropping the formatters.
+		if (sr_colour_differences()) {
+			frm.refresh_fields([
+				"custom_positive_difference_qty",
+				"custom_negative_difference_qty",
+				"custom_stock_comparison",
+			]);
+		}
 	},
 
 	custom_main_screen(frm) {
@@ -65,21 +78,36 @@ const SR_SIGN_COLOURS = [
 	["Stock Comparison", "pure_weight", "signed"],
 ];
 
+function sr_sign_formatter(sign) {
+	return (value, docfield, options, doc) => {
+		const html = frappe.form.formatters.Float(value, docfield, options, doc);
+		const v = flt(value);
+		let cls = "";
+		if (sign === "positive" && v > 0) cls = "text-success";
+		else if (sign === "negative" && v > 0) cls = "text-danger";
+		else if (sign === "signed") cls = v > 0 ? "text-success" : v < 0 ? "text-danger" : "";
+		return cls ? `<div class="${cls}">${html}</div>` : html;
+	};
+}
+
+// One function per sign, so "already attached?" is an identity check that survives frappe
+// replacing the docfield objects when it re-syncs the meta.
+const SR_SIGN_FORMATTERS = {
+	positive: sr_sign_formatter("positive"),
+	negative: sr_sign_formatter("negative"),
+	signed: sr_sign_formatter("signed"),
+};
+
+// (Re)attach the colour formatters wherever they are missing; true when any was attached.
 function sr_colour_differences() {
+	let attached = false;
 	SR_SIGN_COLOURS.forEach(([doctype, fieldname, sign]) => {
 		const df = frappe.meta.docfield_map?.[doctype]?.[fieldname];
-		if (!df || df._sr_sign_colour) return;
-		df._sr_sign_colour = true;
-		df.formatter = (value, docfield, options, doc) => {
-			const html = frappe.form.formatters.Float(value, docfield, options, doc);
-			const v = flt(value);
-			let cls = "";
-			if (sign === "positive" && v > 0) cls = "text-success";
-			else if (sign === "negative" && v > 0) cls = "text-danger";
-			else if (sign === "signed") cls = v > 0 ? "text-success" : v < 0 ? "text-danger" : "";
-			return cls ? `<div class="${cls}">${html}</div>` : html;
-		};
+		if (!df || df.formatter === SR_SIGN_FORMATTERS[sign]) return;
+		df.formatter = SR_SIGN_FORMATTERS[sign];
+		attached = true;
 	});
+	return attached;
 }
 
 function sr_schedule_recalculate(frm) {
