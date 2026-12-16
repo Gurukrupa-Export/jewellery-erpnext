@@ -23,10 +23,24 @@ frappe.ui.form.on("Stock Reconciliation", {
 		// still overrides get_items in its setup cannot replace this dialog.
 		frm.events.get_items = (frm) => sr_get_items_dialog(frm);
 		sr_set_department_from_employee(frm);
+		sr_colour_differences();
+	},
+
+	setup() {
+		sr_colour_differences();
 	},
 
 	refresh(frm) {
 		sr_toggle_employee_button(frm);
+		// onload runs once per document per session, but a reload (Reload, save, submit, reopening
+		// from the list) re-syncs the meta and replaces the docfields, dropping the formatters.
+		if (sr_colour_differences()) {
+			frm.refresh_fields([
+				"custom_positive_difference_qty",
+				"custom_negative_difference_qty",
+				"custom_stock_comparison",
+			]);
+		}
 	},
 
 	custom_main_screen(frm) {
@@ -53,6 +67,48 @@ frappe.ui.form.on("Stock Comparison", {
 	currenty_qty: sr_schedule_recalculate,
 	custom_stock_comparison_remove: sr_schedule_recalculate,
 });
+
+// Positive amounts green, negative red (zero stays neutral). Display only: a formatter on the
+// docfield, used by the read-only header totals and the Stock Comparison grid.
+const SR_SIGN_COLOURS = [
+	// [doctype, fieldname, which sign the stored value means]
+	["Stock Reconciliation", "custom_positive_difference_qty", "positive"],
+	["Stock Reconciliation", "custom_negative_difference_qty", "negative"], // stored as a magnitude
+	["Stock Comparison", "diff_qty", "signed"],
+	["Stock Comparison", "pure_weight", "signed"],
+];
+
+function sr_sign_formatter(sign) {
+	return (value, docfield, options, doc) => {
+		const html = frappe.form.formatters.Float(value, docfield, options, doc);
+		const v = flt(value);
+		let cls = "";
+		if (sign === "positive" && v > 0) cls = "text-success";
+		else if (sign === "negative" && v > 0) cls = "text-danger";
+		else if (sign === "signed") cls = v > 0 ? "text-success" : v < 0 ? "text-danger" : "";
+		return cls ? `<div class="${cls}">${html}</div>` : html;
+	};
+}
+
+// One function per sign, so "already attached?" is an identity check that survives frappe
+// replacing the docfield objects when it re-syncs the meta.
+const SR_SIGN_FORMATTERS = {
+	positive: sr_sign_formatter("positive"),
+	negative: sr_sign_formatter("negative"),
+	signed: sr_sign_formatter("signed"),
+};
+
+// (Re)attach the colour formatters wherever they are missing; true when any was attached.
+function sr_colour_differences() {
+	let attached = false;
+	SR_SIGN_COLOURS.forEach(([doctype, fieldname, sign]) => {
+		const df = frappe.meta.docfield_map?.[doctype]?.[fieldname];
+		if (!df || df.formatter === SR_SIGN_FORMATTERS[sign]) return;
+		df.formatter = SR_SIGN_FORMATTERS[sign];
+		attached = true;
+	});
+	return attached;
+}
 
 function sr_schedule_recalculate(frm) {
 	// Several fields change together (item_code fetches item_group and stock_uom): recalculate once.
@@ -177,12 +233,16 @@ async function sr_set_department_from_employee(frm) {
 function sr_toggle_employee_button(frm) {
 	// "Employee Raw Material" box: fieldname custom_main_screen (gke_customization).
 	frm.remove_custom_button(SR_EMPLOYEE_BUTTON);
-	if (frm.doc.docstatus === 0 && cint(frm.doc.custom_main_screen)) {
+	if (frm.doc.docstatus === 0 && cint(frm.doc.custom_main_screen) && !sr_items_locked(frm)) {
 		frm.add_custom_button(SR_EMPLOYEE_BUTTON, () => sr_get_employee_items_dialog(frm));
 	}
 }
 
 function sr_get_items_dialog(frm) {
+	if (sr_items_locked(frm)) {
+		sr_items_locked_message(frm);
+		return;
+	}
 	const dialog = new frappe.ui.Dialog({
 		title: __("Get Items"),
 		fields: [
@@ -195,6 +255,8 @@ function sr_get_items_dialog(frm) {
 				get_query: () => ({ filters: sr_warehouse_filters(frm) }),
 				onchange() {
 					dialog.set_value("item_codes", []);
+					// Default Warehouse follows this field: set, replaced or cleared as it changes.
+					sr_set_default_warehouse(frm, dialog.get_value("warehouse"));
 				},
 			},
 			{
@@ -243,6 +305,18 @@ function sr_get_items_dialog(frm) {
 		},
 	});
 	dialog.show();
+}
+
+// The Get Items dialog's warehouse is the Default Warehouse (set_warehouse), which a Child Stock
+// Reconcilation fetches from its Stock Reconciliation: set when chosen, replaced when changed,
+// cleared when emptied. Set directly, not with frm.set_value: ERPNext's set_warehouse handler
+// (autofill_warehouse) would rewrite the warehouse of every row already in the table.
+function sr_set_default_warehouse(frm, warehouse) {
+	warehouse = warehouse || null;
+	if ((frm.doc.set_warehouse || null) === warehouse) return;
+	frm.doc.set_warehouse = warehouse;
+	frm.refresh_field("set_warehouse");
+	frm.dirty();
 }
 
 function sr_get_employee_items_dialog(frm) {
@@ -358,4 +432,49 @@ function sr_add_fetched_items(frm, rows) {
 		message: __("{0} item(s) added, {1} already in the table", [added, skipped]),
 		indicator: added ? "green" : "orange",
 	});
+}
+
+// While the Stock Reconciliation waits for approval its rows are fixed (the server refuses a change:
+// stock_reonciliation.validate_items_locked_in_approval). Header fields stay editable.
+const SR_APPROVAL_STATE = "Send For Approval";
+// Buttons that add or replace rows. "Get Work Orders" comes from the DB Client Script
+// "Stock Reconciliation Get work Order", whose refresh runs after this one.
+const SR_ROW_BUTTONS = [__("Fetch Items from Warehouse"), SR_EMPLOYEE_BUTTON, "Get Work Orders"];
+
+frappe.ui.form.on("Stock Reconciliation", {
+	refresh: sr_lock_items_for_approval,
+});
+
+function sr_items_locked(frm) {
+	return frm.doc.docstatus === 0 && frm.doc.workflow_state === SR_APPROVAL_STATE;
+}
+
+function sr_items_locked_message(frm) {
+	frappe.msgprint({
+		title: __("Items Locked for Approval"),
+		message: __("Items can't be changed while Stock Reconciliation {0} is in {1}.", [
+			frm.doc.name,
+			__(SR_APPROVAL_STATE),
+		]),
+		indicator: "orange",
+	});
+}
+
+function sr_lock_items_for_approval(frm) {
+	const locked = sr_items_locked(frm);
+	// ERPNext's refresh already resets items' read_only (it keeps an Adjustment Entry read-only),
+	// so only the lock is set here.
+	if (locked) frm.set_df_property("items", "read_only", 1);
+	if (frm.fields_dict.scan_barcode) {
+		const base = frappe.meta.get_docfield(frm.doctype, "scan_barcode");
+		frm.set_df_property("scan_barcode", "read_only", locked ? 1 : cint(base?.read_only));
+	}
+	if (!locked) return;
+	const remove_row_buttons = () => {
+		if (!sr_items_locked(frm)) return;
+		SR_ROW_BUTTONS.forEach((label) => frm.remove_custom_button(label));
+	};
+	remove_row_buttons();
+	// Again once every refresh handler (DB Client Scripts included) has added its buttons.
+	frappe.after_ajax(() => setTimeout(remove_row_buttons, 0));
 }

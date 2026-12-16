@@ -699,6 +699,167 @@ def set_department_from_employee(self, method=None):
 		self.custom_department = department
 
 
+CHILD_RECONCILIATION = "Child Stock Reconcilation"
+CHILD_STATUS_FIELD = "stock_reconciliation_status"
+# The Stock Reconciliation workflow state a Child Stock Reconcilation may be linked in.
+DRAFT_STATE = "Draft"
+DOCSTATUS_LABELS = {0: "Draft", 1: "Submitted", 2: "Cancelled"}
+
+
+def reconciliation_status(workflow_state, docstatus):
+	"""What a Child Stock Reconcilation shows as its Stock Reconciliation's status: the workflow
+	state, else Draft / Submitted / Cancelled from the docstatus.
+
+	A cancelled document is always "Cancelled": a cancel made in code (doc.cancel(), a script, a
+	list-view bulk cancel) skips Frappe's _validate() and so set_workflow_state_on_action, leaving
+	workflow_state at "Submitted" with docstatus 2."""
+	if cint(docstatus) == 2:
+		return DOCSTATUS_LABELS[2]
+	return cstr(workflow_state) or DOCSTATUS_LABELS.get(cint(docstatus), "Draft")
+
+
+# While the Stock Reconciliation waits for approval its rows, and its children's rows, are fixed.
+APPROVAL_STATE = "Send For Approval"
+# Row fields a user enters, compared by the approval lock. Server-computed ones (pure weight,
+# current_*, amounts, the gross weight the "Before Save" Server Script refills) are left out.
+LOCKED_ITEM_FIELDS = (
+	"item_code",
+	"warehouse",
+	"qty",
+	"valuation_rate",
+	"batch_no",
+	"serial_no",
+	"custom_manufacturing_work_order",
+)
+LOCKED_CHILD_ITEM_FIELDS = (
+	"item_code",
+	"manufacturing_work_order",
+	"warehouse",
+	"qty",
+	"gross_weight",
+	"valuation_rate",
+	"batch_no",
+	"serial_no",
+)
+_NUMERIC_ITEM_FIELDS = {"qty", "valuation_rate", "gross_weight"}
+
+
+def items_changed(doc, before, fields):
+	"""True when ``doc``'s ``items`` differ from ``before``'s: a row added or removed, or one of
+	``fields`` changed on a row. A field the doctype lacks reads None on both sides."""
+	old = {row.name: row for row in before.get("items") or []}
+	new = doc.get("items") or []
+	if len(new) != len(old) or any(row.get("name") not in old for row in new):
+		return True
+	for row in new:
+		previous = old[row.name]
+		for field in fields:
+			if field in _NUMERIC_ITEM_FIELDS:
+				if flt(row.get(field)) != flt(previous.get(field)):
+					return True
+			elif cstr(row.get(field)) != cstr(previous.get(field)):
+				return True
+	return False
+
+
+def check_items_locked_in_approval(doc, state_field, fields, reconciliation):
+	"""Refuse a save that changes the rows of a draft whose (saved) state is Send For Approval.
+	Keyed on the state before this save, so the Draft -> Send For Approval transition and the
+	Approve submit (docstatus 1) go through; the state restores use db_set and are not seen."""
+	if cint(doc.docstatus) != 0:
+		return
+	before = doc.get_doc_before_save()
+	if not before or before.get(state_field) != APPROVAL_STATE:
+		return
+	if items_changed(doc, before, fields):
+		frappe.throw(
+			_(
+				"Items can't be changed while Stock Reconciliation {0} is in {1}. Approve it first."
+			).format(frappe.bold(reconciliation), _(APPROVAL_STATE)),
+			title=_("Items Locked for Approval"),
+		)
+
+
+def validate_items_locked_in_approval(self, method=None):
+	"""before_validate: the rows of a Stock Reconciliation in Send For Approval can't change
+	(before ERPNext's validate drops unchanged rows, so the rows compared are the ones sent)."""
+	check_items_locked_in_approval(
+		self, "workflow_state", LOCKED_ITEM_FIELDS, self.name
+	)
+
+
+def set_child_reconciliation_status(name, status):
+	"""Write ``status`` on every Child Stock Reconcilation of Stock Reconciliation ``name``. Their
+	modified / modified_by move too, so "Last Edited" shows when the parent's state moved them."""
+	if not name or not _has_field(CHILD_RECONCILIATION, CHILD_STATUS_FIELD):
+		return
+	frappe.db.set_value(
+		CHILD_RECONCILIATION,
+		{"stock_reconcillation": name},
+		CHILD_STATUS_FIELD,
+		status,
+	)
+
+
+def sync_child_reconciliation_status(self, method=None):
+	"""on_update / on_update_after_submit: the children show this reconciliation's status
+	(Draft, Send For Approval, Submitted, ...)."""
+	set_child_reconciliation_status(
+		self.name, reconciliation_status(self.get("workflow_state"), self.docstatus)
+	)
+
+
+def cancel_child_reconciliations(self, method=None):
+	"""on_cancel: cancel the submitted Child Stock Reconcilations of this Stock Reconciliation and
+	show them its Cancelled status (drafts keep docstatus 0). Runs before Frappe's back-link check,
+	so the submitted children do not block the cancel. A child that fails stops the cancel."""
+	for name in frappe.get_all(
+		CHILD_RECONCILIATION,
+		filters={"stock_reconcillation": self.name, "docstatus": 1},
+		pluck="name",
+		order_by="name asc",
+	):
+		child = frappe.get_doc(CHILD_RECONCILIATION, name)
+		child.flags.ignore_permissions = True
+		try:
+			child.cancel()
+		except frappe.ValidationError as e:
+			frappe.throw(
+				_("Child Stock Reconcilation {0} could not be cancelled: {1}").format(
+					frappe.bold(name), cstr(e)
+				),
+				title=_("Child Stock Reconcilation Not Cancelled"),
+			)
+	sync_child_reconciliation_status(self)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def draft_stock_reconciliation_query(
+	doctype, txt, searchfield, start, page_len, filters
+):
+	"""Link options for Child Stock Reconcilation.stock_reconcillation: the Stock Reconciliations
+	in Draft, of the child's department when it has one (``filters.department``)."""
+	filters = frappe._dict(filters or {})
+	conditions = {"docstatus": 0}
+	if _has_field("Stock Reconciliation", "workflow_state"):
+		conditions["workflow_state"] = DRAFT_STATE
+	if filters.get("department") and _has_field(
+		"Stock Reconciliation", "custom_department"
+	):
+		conditions["custom_department"] = filters.department
+	return frappe.get_list(
+		"Stock Reconciliation",
+		filters=conditions,
+		or_filters={"name": ["like", f"%{txt}%"]} if txt else None,
+		fields=["name", "posting_date"],
+		order_by="modified desc",
+		start=start,
+		page_length=page_len,
+		as_list=True,
+	)
+
+
 def submit_child_reconciliations(self, method=None):
 	"""on_submit: submit every draft Child Stock Reconcilation of this Stock Reconciliation. A
 	child that fails stops the submit (same transaction), so nothing is left half-submitted."""
@@ -800,6 +961,9 @@ def restore_workflow_state(doctype, name):
 	if not previous or previous == current:
 		return None
 	frappe.db.set_value(doctype, name, field, previous, update_modified=False)
+	if doctype == "Stock Reconciliation":
+		# its children must not keep showing the false "Submitted"
+		set_child_reconciliation_status(name, previous)
 	return field, previous
 
 
