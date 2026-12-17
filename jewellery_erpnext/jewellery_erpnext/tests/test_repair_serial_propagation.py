@@ -223,6 +223,8 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 			custom_tracking_bom=None,
 			serial_no=serial_no,
 			serial_id_bom=serial_id_bom,
+			# Not a repair raised from a customer's Purchase Order.
+			sales_order_item=None,
 			db_set=lambda field, value: written.__setitem__(field, value),
 		)
 		mock_db = MagicMock()
@@ -373,8 +375,18 @@ class TestUnpackIdempotency(IntegrationTestCase):
 	"""A second click must never post a second Stock Entry: that would consume the serial
 	twice, mint a second set of Customer Goods batches and double every MOP weight."""
 
+	def setUp(self):
+		super().setUp()
+		# None of these work orders is a Refinery Work Order. The tests patch frappe.db
+		# wholesale, so the real refinery check would read the mocked value and refuse
+		# every one of them before the unpack checks under test are reached.
+		refinery_guard = patch(f"{MWO_MOD}.refuse_refinery_mwo")
+		refinery_guard.start()
+		self.addCleanup(refinery_guard.stop)
+
 	def test_second_call_is_blocked_before_anything_is_created(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no="SN-1",
 			item_code="MU00128-001",
@@ -418,6 +430,7 @@ class TestUnpackIdempotency(IntegrationTestCase):
 
 	def test_draft_work_order_is_refused(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no="SN-1",
 			item_code="MU00128-001",
@@ -432,6 +445,7 @@ class TestUnpackIdempotency(IntegrationTestCase):
 
 	def test_non_repair_work_order_is_refused(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no="SN-1",
 			item_code="MU00128-001",
@@ -447,6 +461,7 @@ class TestUnpackIdempotency(IntegrationTestCase):
 
 	def test_repair_without_serial_is_refused(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no=None,
 			item_code="MU00128-001",
@@ -535,8 +550,12 @@ class TestUnpackEligibility(IntegrationTestCase):
 class TestRepairLineageReachesPMO(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
-		super().setUpClass()
 		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
 		cls.warehouse = frappe.get_value(
 			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
 		)

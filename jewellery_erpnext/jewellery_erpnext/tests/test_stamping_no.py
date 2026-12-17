@@ -259,7 +259,10 @@ class TestStampingIsSncOnly(IntegrationTestCase):
 
 	def test_a_later_edit_does_not_stamp_either(self):
 		"""The common desk case: someone opens an old serial and saves it."""
-		doc = self._make_serial_no("TEST-STAMP-EDITED")
+		created = self._make_serial_no("TEST-STAMP-EDITED")
+		# Reload as the desk would: the in-memory doc keeps purchase_rate=None while the
+		# DB holds 0.0, and ERPNext reads that as a change to a stock-managed field.
+		doc = frappe.get_doc("Serial No", created.name)
 		doc.description = "edited"
 		doc.save()
 		self._assert_unstamped(

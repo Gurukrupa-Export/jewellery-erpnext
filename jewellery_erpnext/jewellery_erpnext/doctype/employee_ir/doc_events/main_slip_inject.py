@@ -151,15 +151,7 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	# ever see them, and any ownership sort afterwards would be a no-op. Fetch the
 	# whole (already balance-capped) pool, rank it, then allocate ourselves. Same
 	# reasoning as tree_stock_entry._tree_owed_batches.
-	kwargs = frappe._dict(
-		posting_date=se.posting_date,
-		posting_time=se.posting_time,
-		item_code=item_code,
-		warehouse=s_wh,
-		for_stock_levels=False,
-		consider_negative_batches=False,
-	)
-	batches = capped_auto_batch_nos(kwargs) or []
+	batches = _read_source_batches(se, item_code, s_wh)
 	claim = _tree_draw_claim(se, item_code, s_wh, mode)
 
 	# Transfer rows land in a MOP department warehouse where the EIR injection then
@@ -170,8 +162,18 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	# the destination; fall back to the plain FIFO result if none can cover `need`.
 	t_wh = row.get("t_warehouse") if isinstance(row, dict) else row.t_warehouse
 	if t_wh:
+		# Hand over the pool read above: the selector would otherwise re-run the same
+		# capped_auto_batch_nos call (same kwargs, same transaction, nothing written in
+		# between) and get the same rows back.
 		reservable = _select_fifo_batches_reservable_at_dest(
-			se, item_code, s_wh, t_wh, need, mode=mode, claim=claim
+			se,
+			item_code,
+			s_wh,
+			t_wh,
+			need,
+			mode=mode,
+			claim=claim,
+			source_batches=batches,
 		)
 		if reservable is not None:
 			batches = reservable
@@ -238,6 +240,19 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	return out
 
 
+def _read_source_batches(se, item_code, s_wh):
+	"""Whole balance-capped batch pool of ``item_code`` in ``s_wh`` at the SE's posting time."""
+	kwargs = frappe._dict(
+		posting_date=se.posting_date,
+		posting_time=se.posting_time,
+		item_code=item_code,
+		warehouse=s_wh,
+		for_stock_levels=False,
+		consider_negative_batches=False,
+	)
+	return capped_auto_batch_nos(kwargs) or []
+
+
 def _fifo_precision():
 	return frappe.get_precision("Stock Entry Detail", "transfer_qty") or 3
 
@@ -296,7 +311,7 @@ def _throw_insufficient(item_code, need, s_wh, got):
 
 
 def _select_fifo_batches_reservable_at_dest(
-	se, item_code, s_wh, t_wh, need, mode=None, claim=None
+	se, item_code, s_wh, t_wh, need, mode=None, claim=None, source_batches=None
 ):
 	"""Pick source batches that can also be *reserved* at the destination.
 
@@ -308,20 +323,16 @@ def _select_fifo_batches_reservable_at_dest(
 	back to the plain pool, which is ranked the same way).
 
 	``claim`` (``_tree_draw_claim``) puts the drawing tree's own metal ahead of that order.
+
+	``source_batches`` is the caller's ``capped_auto_batch_nos`` result for this
+	same (item, ``s_wh``, posting date/time); when given it is used instead of a
+	second identical read. It is only filtered and sorted into a new list here,
+	never mutated.
 	"""
-	all_batches = (
-		capped_auto_batch_nos(
-			frappe._dict(
-				posting_date=se.posting_date,
-				posting_time=se.posting_time,
-				item_code=item_code,
-				warehouse=s_wh,
-				for_stock_levels=False,
-				consider_negative_batches=False,
-			)
-		)
-		or []
-	)
+	if source_batches is not None:
+		all_batches = source_batches
+	else:
+		all_batches = _read_source_batches(se, item_code, s_wh)
 	candidates = [b for b in all_batches if flt(b.get("qty")) > 0]
 	if not candidates:
 		return None
@@ -1451,6 +1462,9 @@ def _stamp_se_header(se, eir, row, mwo=None):
 	se.employee_ir = eir.name
 	se.custom_eir_operation_row = row.name
 	se.auto_created = 1
+	# Header only, as loss_stock_entry does: the injection targets this department's MFG
+	# warehouse (_resolve_department_warehouse), and a form-built transfer always carries it.
+	se.to_department = eir.department
 	tree_name = row_tree_name(row)
 	if tree_name:
 		se.custom_tree_number = tree_name
