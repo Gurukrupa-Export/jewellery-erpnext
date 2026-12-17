@@ -22,6 +22,9 @@ from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufac
 	create_mr_wo_stock_entry,
 	get_make_receive_entry_rows,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+	exclude_refinery_filter,
+)
 
 PURITY_PRIORITY = ("24KT", "22KT", "20KT", "18KT")
 # Item templates whose borrowed rows SNC settles: Metal and Finding variants...
@@ -225,6 +228,7 @@ def create_snc(mwo):
 		frappe.throw(
 			_("Create SNC is not available for this Manufacturing Work Order.")
 		)
+	_throw_unless_all_in_last_department(mwo)
 
 	original_transfer = _get_original_material_transfer(mwo.name)
 	pmo_is_customer_gold = _is_customer_gold(mwo)
@@ -441,6 +445,52 @@ def _throw_if_already_settled(mwo_name, snc_done):
 			).format(frappe.bold(mwo_name)),
 			title=_("Duplicate Settlement"),
 		)
+
+
+def _throw_unless_all_in_last_department(mwo):
+	"""Create SNC runs only once every work order of the PMO has reached the last department
+	(Tagging), checked before anything is created. Same rule and query as the serial-number
+	work order's submit (``ManufacturingWorkOrder.validate_other_work_orders``); the clicked
+	work order counts too."""
+	last_department, pending = _mwos_not_in_last_department(mwo)
+	if pending:
+		frappe.throw(
+			_(
+				"Create SNC needs every Manufacturing Work Order of {0} in {1}. "
+				"Not there yet:<br>{2}"
+			).format(
+				frappe.bold(mwo.manufacturing_order),
+				frappe.bold(last_department),
+				"<br>".join(f"- <b>{name}</b>" for name in pending),
+			),
+			title=_("Work Orders Not in {0}").format(last_department),
+		)
+
+
+def _mwos_not_in_last_department(mwo):
+	"""``(last department, MWOs of the PMO not in it)``: not cancelled, not split, refinery
+	work orders left out."""
+	last_department = frappe.db.get_value(
+		"Department Operation",
+		{"is_last_operation": 1, "manufacturer": mwo.manufacturer},
+		"department",
+	)
+	if not last_department:
+		frappe.throw(_("Please set last operation first in Department Operation"))
+	pending = frappe.get_all(
+		"Manufacturing Work Order",
+		filters=exclude_refinery_filter(
+			{
+				"manufacturing_order": mwo.manufacturing_order,
+				"docstatus": ["!=", 2],
+				"department": ["!=", last_department],
+				"has_split_mwo": 0,
+			}
+		),
+		pluck="name",
+		order_by="name asc",
+	)
+	return last_department, pending
 
 
 def _prelock_settlement_counters(mwo):
