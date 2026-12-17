@@ -35,13 +35,39 @@ def _mwo(**fields):
 	return frappe._dict(values)
 
 
+def _wo(name, department, for_fg=0, docstatus=1, has_split_mwo=0):
+	return {
+		"name": name,
+		"manufacturing_order": "PMO-0001",
+		"department": department,
+		"for_fg": for_fg,
+		"docstatus": docstatus,
+		"has_split_mwo": has_split_mwo,
+		"is_refinery_mwo": 0,
+	}
+
+
+def _matches(row, filters):
+	"""Plain ``=`` and ``["!=", value]`` filters, the two the department query uses."""
+	for field, condition in filters.items():
+		if isinstance(condition, list) and condition[0] == "!=":
+			if row[field] == condition[1]:
+				return False
+		elif row[field] != condition:
+			return False
+	return True
+
+
 class TestCreateSncLastDepartment(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
 		pass
 
-	def _run(self, call, last_department=TAGGING, not_there=()):
-		"""Run ``call`` with the last department and the list of MWOs outside it stubbed."""
+	def _run(self, call, last_department=TAGGING, not_there=(), work_orders=None):
+		"""Run ``call`` with the last department and the list of MWOs outside it stubbed.
+
+		With ``work_orders`` the list query is answered from those rows, applying its own
+		filters, instead of returning ``not_there``."""
 		self.get_all_calls = []
 		real_get_value = frappe.db.get_value
 		real_get_all = frappe.get_all
@@ -54,7 +80,13 @@ class TestCreateSncLastDepartment(IntegrationTestCase):
 		def get_all(doctype, *args, **kwargs):
 			if doctype == "Manufacturing Work Order":
 				self.get_all_calls.append(kwargs)
-				return list(not_there)
+				if work_orders is None:
+					return list(not_there)
+				return [
+					row["name"]
+					for row in work_orders
+					if _matches(row, kwargs["filters"])
+				]
 			return real_get_all(doctype, *args, **kwargs)
 
 		def exclude_refinery(filters):
@@ -108,15 +140,39 @@ class TestCreateSncLastDepartment(IntegrationTestCase):
 	def test_goes_on_when_every_work_order_is_in_tagging(self):
 		self.assertTrue(self._create_snc(_mwo(), not_there=[]))
 
+	def test_the_serial_number_work_order_in_serial_number_does_not_block(self):
+		work_orders = [
+			_wo("MWO-0001", TAGGING),
+			_wo("MWO-0002", TAGGING),
+			_wo("MWO-0003-FG", "Serial Number - KGGK", for_fg=1),
+		]
+		self.assertTrue(self._create_snc(_mwo(), work_orders=work_orders))
+
+	def test_only_the_working_order_outside_tagging_is_listed(self):
+		work_orders = [
+			_wo("MWO-0001", TAGGING),
+			_wo("MWO-0002", "Polishing - KGGK"),
+			_wo("MWO-0003-FG", "Serial Number - KGGK", for_fg=1),
+			_wo("MWO-0004", "Polishing - KGGK", docstatus=2),
+			_wo("MWO-0005", "Polishing - KGGK", has_split_mwo=1),
+		]
+		with self.assertRaises(frappe.ValidationError) as caught:
+			self._create_snc(_mwo(), work_orders=work_orders)
+		message = str(caught.exception)
+		self.assertIn("MWO-0002", message)
+		for left_out in ("MWO-0003-FG", "MWO-0004", "MWO-0005"):
+			self.assertNotIn(left_out, message)
+
 	def test_no_last_department_set_is_refused(self):
 		with self.assertRaises(frappe.ValidationError) as caught:
 			self._create_snc(_mwo(), last_department=None)
 		self.assertIn("last operation", str(caught.exception))
 		self.assertFalse(self.after_called)
 
-	def test_query_matches_the_serial_number_work_order_rule(self):
-		# Same filter as ManufacturingWorkOrder.validate_other_work_orders: this PMO, not
-		# cancelled, not split, outside the last department, refinery work orders left out.
+	def test_query_leaves_out_the_serial_number_work_order(self):
+		# The filter of ManufacturingWorkOrder.validate_other_work_orders (this PMO, not
+		# cancelled, not split, outside the last department, refinery left out), plus
+		# for_fg = 0: the serial-number work order stays in Serial Number, never in Tagging.
 		last, pending = self._run(
 			lambda: snc._mwos_not_in_last_department(_mwo()), not_there=["MWO-0002"]
 		)
@@ -129,6 +185,7 @@ class TestCreateSncLastDepartment(IntegrationTestCase):
 				"docstatus": ["!=", 2],
 				"department": ["!=", TAGGING],
 				"has_split_mwo": 0,
+				"for_fg": 0,
 				"is_refinery_mwo": 0,
 			},
 		)

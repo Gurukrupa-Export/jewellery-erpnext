@@ -451,7 +451,8 @@ def _throw_unless_all_in_last_department(mwo):
 	"""Create SNC runs only once every work order of the PMO has reached the last department
 	(Tagging), checked before anything is created. Same rule and query as the serial-number
 	work order's submit (``ManufacturingWorkOrder.validate_other_work_orders``); the clicked
-	work order counts too."""
+	work order counts too. The serial-number (FG) work order is left out: it stays in the
+	Serial Number department."""
 	last_department, pending = _mwos_not_in_last_department(mwo)
 	if pending:
 		frappe.throw(
@@ -468,8 +469,8 @@ def _throw_unless_all_in_last_department(mwo):
 
 
 def _mwos_not_in_last_department(mwo):
-	"""``(last department, MWOs of the PMO not in it)``: not cancelled, not split, refinery
-	work orders left out."""
+	"""``(last department, MWOs of the PMO not in it)``: not cancelled, not split; the
+	serial-number (FG) work order and refinery work orders are left out."""
 	last_department = frappe.db.get_value(
 		"Department Operation",
 		{"is_last_operation": 1, "manufacturer": mwo.manufacturer},
@@ -485,6 +486,8 @@ def _mwos_not_in_last_department(mwo):
 				"docstatus": ["!=", 2],
 				"department": ["!=", last_department],
 				"has_split_mwo": 0,
+				# The serial-number work order stays in Serial Number, never in Tagging.
+				"for_fg": 0,
 			}
 		),
 		pluck="name",
