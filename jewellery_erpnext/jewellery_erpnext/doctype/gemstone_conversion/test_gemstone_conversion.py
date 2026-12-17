@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.tests import IntegrationTestCase
+from frappe.tests import IntegrationTestCase, UnitTestCase
 
 from jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion import (
 	gemstone_conversion as gc,
@@ -89,7 +89,7 @@ def _attrs(size, pr="35"):
 	return {"Gemstone Type": "Synthetic", "Gemstone Size": size, "Gemstone PR": pr}
 
 
-class TestGemstoneSizeValue(IntegrationTestCase):
+class TestGemstoneSizeValue(UnitTestCase):
 	"""Gemstone Size is parsed as numbers; it used to be passed to eval()."""
 
 	def test_single_and_multi_dimension_sizes(self):
@@ -112,7 +112,7 @@ class TestGemstoneSizeValue(IntegrationTestCase):
 					gc._gemstone_size_value(size, "G-1")
 
 
-class TestValidateGemstoneItemSize(IntegrationTestCase):
+class TestValidateGemstoneItemSize(UnitTestCase):
 	def _run(self, source_size, target_size):
 		doc = SimpleNamespace(
 			g_source_item="G-SRC",
@@ -162,7 +162,7 @@ class TestValidateGemstoneItemSize(IntegrationTestCase):
 
 
 
-class TestGemstoneConversionEndpointPermission(IntegrationTestCase):
+class TestGemstoneConversionEndpointPermission(UnitTestCase):
 	"""Whitelisted endpoints require write access on Gemstone Conversion."""
 
 	def _as_guest(self, fn):
