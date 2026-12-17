@@ -629,7 +629,7 @@ class TestCancelLossStockEntry(_Base):
 class TestRefreshMslTracking(_Base):
 	def setUp(self):
 		super().setUp()
-		self.recalc = self._start(patch(f"{TRACKING}.recalculate_msl_tracking"))
+		self.recalc = self._start(patch(f"{TRACKING}._recalculate_msl_tracking"))
 		self.log_error = self._start(patch.object(frappe, "log_error"))
 
 	def test_no_warehouse_is_a_no_op(self):
