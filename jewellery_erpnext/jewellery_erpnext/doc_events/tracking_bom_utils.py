@@ -1,6 +1,10 @@
 import frappe
 from frappe.utils import flt
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+)
+
 
 def keep_po_rate(doc, row):
 	"""True when the row's Purchase Order rate must survive the Tracking BOM rate.
@@ -13,7 +17,11 @@ def keep_po_rate(doc, row):
 	Used on the Quotation and on the Sales Order mapped from it (``custom_po_details`` is copied
 	across); the Quotation keeps the sales type in ``custom_sales_type``, the Sales Order in
 	``sales_type``.
+
+	A demo customer's rows never keep it: every value on their documents is 0.
 	"""
+	if is_demo_customer(doc.get("customer") or doc.get("party_name")):
+		return False
 	sales_type = (
 		doc.get("sales_type")
 		if doc.doctype == "Sales Order"

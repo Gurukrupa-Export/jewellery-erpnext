@@ -8,10 +8,15 @@ from frappe.utils import flt
 from jewellery_erpnext.jewellery_erpnext.customization.quotation.doc_events.remote_po import (
 	fetch_remote_ref_customer,
 )
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+)
+from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
+	refetch_fg_purchase_rate,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.purchase_invoice import (
 	_get_rcm_base_account_head,
 )
-from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import refetch_fg_purchase_rate
 
 # from jewellery_erpnext.utils import update_existing
 
@@ -227,6 +232,10 @@ def set_gst_details(self):
 
 def update_rate(self):
 	if self.purchase_type != "FG Purchase":
+		return
+	if is_demo_customer(self.get("ref_customer")):
+		# Demo customer: the BOM carries no value, so it can't price the order. The rate stays what
+		# the user enters (what the supplier actually charges) and no "unpriced" re-pricing runs.
 		return
 
 	quotation_rates = _quotation_rates(self)

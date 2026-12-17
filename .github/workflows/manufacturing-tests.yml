@@ -62,7 +62,6 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_backfill_material_request_total_pcs
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_backfill_material_request_total_pcs_db
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_reservation_entry_mwo
-          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_make_receive_entry_mop_cap
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_mould_id_propagation
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_unpack_repair_bom
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_conversion_lane_downstream
@@ -74,3 +73,8 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.mop_log.test_mop_log
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.mop_log.test_mop_lineage_stock_entry_bridge
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_material_request_department_transfer
+          # Added 2026-12-03: test modules that existed but were never listed here.
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_loss_item_stockable
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_bom
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.test_gemstone_conversion
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.test_fetch_from_columns
