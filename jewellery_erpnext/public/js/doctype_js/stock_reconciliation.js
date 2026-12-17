@@ -24,14 +24,18 @@ frappe.ui.form.on("Stock Reconciliation", {
 		frm.events.get_items = (frm) => sr_get_items_dialog(frm);
 		sr_set_department_from_employee(frm);
 		sr_colour_differences();
+		sr_take_over_get_child_button();
 	},
 
 	setup() {
 		sr_colour_differences();
+		sr_take_over_get_child_button();
 	},
 
 	refresh(frm) {
 		sr_toggle_employee_button(frm);
+		// A meta re-sync re-runs the DB Client Script, which adds its button handler again.
+		sr_take_over_get_child_button();
 		// onload runs once per document per session, but a reload (Reload, save, submit, reopening
 		// from the list) re-syncs the meta and replaces the docfields, dropping the formatters.
 		if (sr_colour_differences()) {
@@ -39,6 +43,7 @@ frappe.ui.form.on("Stock Reconciliation", {
 				"custom_positive_difference_qty",
 				"custom_negative_difference_qty",
 				"custom_stock_comparison",
+				"custom_purity_difference_summary",
 			]);
 		}
 	},
@@ -76,6 +81,8 @@ const SR_SIGN_COLOURS = [
 	["Stock Reconciliation", "custom_negative_difference_qty", "negative"], // stored as a magnitude
 	["Stock Comparison", "diff_qty", "signed"],
 	["Stock Comparison", "pure_weight", "signed"],
+	["Stock Reconciliation Purity Difference", "positive_difference_qty", "positive"],
+	["Stock Reconciliation Purity Difference", "negative_difference_qty", "negative"], // a magnitude
 ];
 
 function sr_sign_formatter(sign) {
@@ -487,4 +494,80 @@ function sr_lock_items_for_approval(frm) {
 	remove_row_buttons();
 	// Again once every refresh handler (DB Client Scripts included) has added its buttons.
 	frappe.after_ajax(() => setTimeout(remove_row_buttons, 0));
+}
+
+// "Get Child Stock Reconcilliation": the children's side of Stock Comparison. This reconciliation's
+// own quantities are put there on save (stock_reonciliation.sync_comparison_from_items); this
+// button adds what every Child Stock Reconcilation (not cancelled) counted, as totals, so pressing
+// it again never double-counts. It replaces the handler of the DB Client Script
+// "Stock Reconciliation Get work Order" (one child at a time, both sides at once); the rest of
+// that script is untouched.
+const SR_GET_CHILD_BUTTON = "custom_get_child_stock_reconcilliation";
+
+function sr_take_over_get_child_button() {
+	const handlers = frappe.ui.form.handlers?.["Stock Reconciliation"]?.[SR_GET_CHILD_BUTTON] || [];
+	if (handlers.length === 1 && handlers[0]._sr_get_child) return;
+	frappe.ui.form.off("Stock Reconciliation", SR_GET_CHILD_BUTTON);
+	frappe.ui.form.on("Stock Reconciliation", SR_GET_CHILD_BUTTON, (frm) => sr_get_child_quantities(frm));
+	const added = frappe.ui.form.handlers["Stock Reconciliation"][SR_GET_CHILD_BUTTON];
+	added[added.length - 1]._sr_get_child = true;
+}
+
+async function sr_get_child_quantities(frm) {
+	if (frm.is_new()) {
+		frappe.msgprint(__("Save the Stock Reconciliation first."));
+		return;
+	}
+	if (sr_items_locked(frm)) {
+		sr_items_locked_message(frm);
+		return;
+	}
+	// Keyed by Manufacturing Work Order when any item row has one, else by Item Code (as the server).
+	const by_work_order = (frm.doc.items || []).some((row) => row.custom_manufacturing_work_order);
+	const { children = [], rows: totals = {} } = await frappe.xcall(
+		`${SR_METHODS}.get_child_reconciliation_totals`,
+		{ stock_reconciliation: frm.doc.name, by_work_order: by_work_order ? 1 : 0 }
+	);
+	if (!children.length) {
+		frappe.msgprint(__("No Child Stock Reconcilation is linked to {0}.", [frm.doc.name]));
+		return;
+	}
+	const key = (row) => (by_work_order ? row.custom_manufacturing_work_order : row.item_code) || "";
+	const seen = new Set();
+	(frm.doc.custom_stock_comparison || []).forEach((row) => {
+		const total = totals[key(row)];
+		if (key(row)) seen.add(key(row));
+		// A row the children did not count gets 0 on their side.
+		row.qty = total ? flt(total.qty) : 0;
+		row.custom_gross_weight = total ? flt(total.gross_weight) : 0;
+		if (total) {
+			row.item_code = row.item_code || total.item_code;
+			row.warehouse = row.warehouse || total.warehouse;
+			row.valuation_rate = row.valuation_rate || total.valuation_rate;
+		}
+	});
+	// Counted by a child but not in this reconciliation: a new row with 0 on this side.
+	Object.entries(totals).forEach(([k, total]) => {
+		if (seen.has(k)) return;
+		const row = frm.add_child("custom_stock_comparison");
+		row.item_code = total.item_code;
+		row.warehouse = total.warehouse;
+		row.valuation_rate = total.valuation_rate;
+		if (by_work_order) row.custom_manufacturing_work_order = total.manufacturing_work_order || k;
+		row.qty = flt(total.qty);
+		row.custom_gross_weight = flt(total.gross_weight);
+		row.currenty_qty = 0;
+		row.gross_weight_in_stock_reconciliation = 0;
+	});
+	frm.refresh_field("custom_stock_comparison");
+	await sr_recalculate(frm);
+	frm.dirty();
+	frappe.msgprint({
+		title: __("Child Quantities Fetched"),
+		message: __(
+			"Quantities counted in {0} Child Stock Reconcilation(s): {1}. Save to update the Purity-wise Difference.",
+			[children.length, children.join(", ")]
+		),
+		indicator: "green",
+	});
 }
