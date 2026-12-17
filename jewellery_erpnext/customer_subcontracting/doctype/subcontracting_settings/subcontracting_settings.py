@@ -21,6 +21,8 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 SETTINGS_DOCTYPE = "Subcontracting Settings"
 ENABLE_FLAG = "enable_customer_gold_flow"
 
@@ -618,6 +620,11 @@ def get_customer_gold_receipt_type():
 	is all the form needs. Enabling the flow requires this type
 	(``validate_customer_gold_receipt_config``), so a non-``None`` answer means the flow is on.
 	"""
+	require_doctype_perm("Stock Entry", "read")
+	return _get_customer_gold_receipt_type()
+
+
+def _get_customer_gold_receipt_type():
 	if not is_customer_gold_enabled():
 		return None
 

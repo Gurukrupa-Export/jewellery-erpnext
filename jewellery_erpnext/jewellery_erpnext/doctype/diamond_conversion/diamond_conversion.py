@@ -17,6 +17,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.diamond_conversion_
 from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.doc_events.utils import (
 	update_batch_details,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 
 # The conversion type both new validations are gated on. Renamed from "Sieve Size to Sieve Size
 # Range" by patches/rename_diamond_conversion_sieve_type.py.
@@ -582,6 +583,7 @@ def get_source_batches(doctype, txt, searchfield, start, page_len, filters):
 	rebuilds kwargs with ``dict(zip(fn.__code__.co_varnames, args))`` and ``co_varnames`` is
 	positional and includes locals, so any extra input has to ride inside ``filters``.
 	"""
+	require_doctype_perm("Batch", "select")
 	conversion_type = None
 	if isinstance(filters, dict):
 		# search_widget also hands through str / None / list, none of which support pop.

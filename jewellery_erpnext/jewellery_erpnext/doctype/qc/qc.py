@@ -11,6 +11,8 @@ from frappe import _, db
 from frappe.model.document import Document
 from frappe.utils import cint, flt, now, time_diff
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 
 class QC(Document):
 	def after_insert(self):
@@ -189,6 +191,7 @@ class QC(Document):
 
 @frappe.whitelist()
 def receive_gross_wt_from_qc(doc_name, mwo, mnf_opt, eir, g_wt, r_gwt):
+	require_doc_perm("QC", doc_name, "write")
 	try:
 		db.begin()
 		# Set Recieving Weight same operation in QC List

@@ -687,7 +687,7 @@ class TestRefCustomerOnBatches(_Case):
 			patch.object(batch_rename, "get_next_serial", return_value="01"),
 			patch.object(batch_rename, "_source_row_rate", return_value=0.0),
 			patch.object(
-				batch_rename, "get_customer_gold_receipt_type", return_value=None
+				batch_rename, "_get_customer_gold_receipt_type", return_value=None
 			),
 			patch.object(batch_rename.frappe, "new_doc", side_effect=new_doc),
 			patch.object(batch_rename.frappe.db, "exists", return_value=False),

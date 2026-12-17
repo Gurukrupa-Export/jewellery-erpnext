@@ -5,6 +5,8 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 # The Item Attribute whose values are stored on finding items as Item Variant
 # Attribute rows. This is the identifier space the loss gate matches against, so
 # a Finding Category Loss Booking row that names anything else can never fire.
@@ -152,6 +154,7 @@ class DepartmentOperation(Document):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_finding_categories(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Attribute Value", "select")
 	# Link-field query for Finding Category Loss Booking.finding_category.
 	#
 	# Sourced from the `Finding Category` Item Attribute rather than filtering

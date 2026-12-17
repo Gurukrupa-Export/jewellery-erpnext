@@ -249,7 +249,7 @@ class TestManufacturingPlanMetalType(UnitTestCase):
 				mp_mod.frappe, "get_value", return_value=source_details.copy()
 			),
 			patch.object(mp_mod.frappe.db, "get_value", return_value=bom_details),
-			patch.object(mp_mod, "make_manufacturing_order") as make_order,
+			patch.object(mp_mod, "_make_manufacturing_order") as make_order,
 		):
 			self.assertEqual(mp_mod.create_manufacturing_order(doc, row, cache), 1)
 		make_order.assert_called_once()

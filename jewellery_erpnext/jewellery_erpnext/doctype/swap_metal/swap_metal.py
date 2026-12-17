@@ -6,7 +6,10 @@ import json
 import frappe
 from erpnext.setup.doctype.brand.brand import get_brand_defaults
 from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
-from erpnext.stock.doctype.stock_entry.stock_entry import get_uom_details, get_warehouse_details
+from erpnext.stock.doctype.stock_entry.stock_entry import (
+	get_uom_details,
+	get_warehouse_details,
+)
 from erpnext.stock.get_item_details import (
 	get_bin_details,
 	get_conversion_factor,
@@ -25,6 +28,8 @@ from frappe.utils import (
 	month_diff,
 	nowdate,
 )
+
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 
 class SwapMetal(Document):
@@ -50,7 +55,7 @@ class SwapMetal(Document):
 			existing_rows = {row.item_code: row for row in self.target_table}
 			appended = False
 
-		
+
 		m_items = {}
 		for r in self.source_table:
 			if r.item_code.startswith('M'):
@@ -65,7 +70,7 @@ class SwapMetal(Document):
 						"s_warehouse": r.s_warehouse
 					}
 
-	
+
 		for item_code, data in m_items.items():
 			department = frappe.db.get_value('Warehouse', data['s_warehouse'], 'department')
 			department_value = frappe.get_all(
@@ -97,9 +102,9 @@ class SwapMetal(Document):
 				})
 				appended = True
 
-		
+
 		for row in self.target_table :
-			batch = frappe.get_list("Batch", 
+			batch = frappe.get_list("Batch",
 					filters={
 						"item": row.item_code,
 						"custom_customer": row.customer,
@@ -112,8 +117,8 @@ class SwapMetal(Document):
 				row.batch_no = batch[0].name
 				# frappe.throw(f"{row.customer}")
 			else:
-				frappe.msgprint(f"No matching Batch found for Item: {row.item_code}, Customer: {row.customer}, Inventory Type: {row.inventory_type}")	
-	
+				frappe.msgprint(f"No matching Batch found for Item: {row.item_code}, Customer: {row.customer}, Inventory Type: {row.inventory_type}")
+
 
 
 
@@ -150,7 +155,9 @@ class SwapMetal(Document):
 		return [emp_wh, dep_wh]
 
 	def set_source_and_remain_table(self):
-		from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import get_last_mop_index
+		from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
+			get_last_mop_index,
+		)
 
 		flow_index = get_last_mop_index(self.operation)
 		get_balance_table = []
@@ -427,11 +434,13 @@ from erpnext.controllers.queries import get_batch_no
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def from_standard_get_batch_no(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Batch", "select")
 	data = get_batch_no(doctype, txt, searchfield, start, page_len, filters)
 	return data
 
 
 @frappe.whitelist()
 def get_selected_batch_qty(batch):
+	require_doc_perm("Batch", batch)
 	batch_qty = frappe.get_value("Batch", batch, "batch_qty")
 	return batch_qty

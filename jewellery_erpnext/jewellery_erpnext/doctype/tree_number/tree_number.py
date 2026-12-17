@@ -13,6 +13,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.tree_number.tree_utils import (
 	get_computed_gold_wt,
 	get_flask_weights,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 
 
 class TreeNumber(Document):
@@ -391,6 +392,7 @@ def tree_metal_item_query(doctype, txt, searchfield, start, page_len, filters):
 
 	Metal COLOUR is deliberately not filtered: a multicolour tree holds one row per colour.
 	"""
+	require_doctype_perm("Item", "select")
 	tree = frappe.db.get_value(
 		"Tree Number",
 		(filters or {}).get("tree_number"),
