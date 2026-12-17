@@ -2324,7 +2324,9 @@ function fill_items_from_serial_no(frm) {
 				});
 			}
 		})
-		.finally(() => {
+		// frappe.call returns a jQuery promise, which has no .finally (TypeError
+		// left __serial_filling stuck true and aborted multi-row paste).
+		.always(() => {
 			frm.__serial_filling = false;
 		});
 }
