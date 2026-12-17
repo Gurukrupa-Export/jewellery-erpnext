@@ -14,6 +14,7 @@ validate(). Everything is rolled back per test.
 Run: bench --site <site> run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_pc_huid_serial_customer
 """
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
@@ -99,8 +100,7 @@ class TestProductCertificationHuidOnFetchedCustomer(IntegrationTestCase):
 		return frappe.get_doc("Serial No", serial_no)
 
 	def _fetching_customer(self):
-		customer_field = frappe.get_meta("Serial No").get_field("customer")
-		return patch.object(customer_field, "fetch_from", "custom_bom_no.customer")
+		return _customer_fetch_from("custom_bom_no.customer")
 
 	@skipUnless(HAS_MANAGED_FIELDS, "needs ERPNext 16.52+")
 	def test_control_the_plain_save_is_refused(self):
@@ -127,8 +127,7 @@ class TestProductCertificationHuidOnFetchedCustomer(IntegrationTestCase):
 	def test_a_site_that_does_not_fetch_the_customer_is_left_alone(self):
 		serial_no = self._new_serial()
 		self._link_bom(serial_no, self.customer)
-		customer_field = frappe.get_meta("Serial No").get_field("customer")
-		with patch.object(customer_field, "fetch_from", None):
+		with _customer_fetch_from(None):
 			serial = self._add_huid(serial_no)
 
 		self.assertIn(HUID, [row.huid for row in serial.huid])
@@ -141,6 +140,22 @@ class TestProductCertificationHuidOnFetchedCustomer(IntegrationTestCase):
 			with patch.object(type(serial), "db_set") as db_set:
 				stamp_fetched_customer(serial)
 		db_set.assert_not_called()
+
+
+@contextmanager
+def _customer_fetch_from(fetch_from):
+	"""Patch Serial No.customer's fetch_from on the cached meta.
+
+	Frappe 16.63 caches the fetch map on the meta (Meta._fields_to_fetch_by_link), so save()
+	would not see the patched fetch_from; drop the cache while patched and again afterwards.
+	"""
+	meta = frappe.get_meta("Serial No")
+	with patch.object(meta.get_field("customer"), "fetch_from", fetch_from):
+		meta.__dict__.pop("_fields_to_fetch_by_link", None)
+		try:
+			yield
+		finally:
+			meta.__dict__.pop("_fields_to_fetch_by_link", None)
 
 
 def _company():

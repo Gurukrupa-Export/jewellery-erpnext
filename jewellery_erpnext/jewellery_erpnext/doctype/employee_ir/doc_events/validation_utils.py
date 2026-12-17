@@ -59,22 +59,29 @@ def validate_duplication_and_gr_wt(self):
 		"Department Operation", self.operation, "allow_finding_mwo"
 	)
 
-	# Batch database check
-	mop_list = [row.manufacturing_operation for row in self.employee_ir_operations]
-	EIR = frappe.qb.DocType("Employee IR")
-	EOP = frappe.qb.DocType("Employee IR Operation")
-	duplicates = (
-		frappe.qb.from_(EIR)
-		.left_join(EOP)
-		.on(EOP.parent == EIR.name)
-		.select(EOP.manufacturing_operation)
-		.where(
-			(EIR.name != self.name)
-			& (EIR.type == self.type)
-			& (EOP.manufacturing_operation.isin(mop_list))
-			& (EIR.docstatus != 2)
-		)
-	).run(pluck="manufacturing_operation")
+	# Batch database check. An empty list would render `IN ()` (SQL 1064), so skip it then.
+	# Save-time UX only: the authoritative, lock-protected check is current_operation_guard.
+	mop_list = [
+		row.manufacturing_operation
+		for row in self.employee_ir_operations
+		if row.manufacturing_operation
+	]
+	duplicates = []
+	if mop_list:
+		EIR = frappe.qb.DocType("Employee IR")
+		EOP = frappe.qb.DocType("Employee IR Operation")
+		duplicates = (
+			frappe.qb.from_(EIR)
+			.left_join(EOP)
+			.on(EOP.parent == EIR.name)
+			.select(EOP.manufacturing_operation)
+			.where(
+				(EIR.name != self.name)
+				& (EIR.type == self.type)
+				& (EOP.manufacturing_operation.isin(mop_list))
+				& (EIR.docstatus != 2)
+			)
+		).run(pluck="manufacturing_operation")
 
 	if duplicates:
 		frappe.throw(
@@ -173,9 +180,32 @@ def validate_gross_wt(row, precision, main_slip=None, is_raw_material=False):
 		)
 
 
-def update_mop_balance(mop_name):
+def update_mop_balance(mop_name, ignore_links=False):
 	doc = frappe.get_doc("Manufacturing Operation", mop_name)
+	if ignore_links:
+		doc.flags.ignore_links = True
+	# doc.validate()
+	# doc.on_update()
+	# doc.update_children()
+	# doc.db_update_all()
+	if doc.operation == "CAD Updation" or doc.department == "Computer Aided Designing - GEPL":
+		if doc.manufacturing_work_order:
+			doc.manufacturing_plan_kggk = frappe.db.get_value(
+				"Manufacturing Work Order", doc.manufacturing_work_order, "manufacturing_plan"
+			)
+		doc.flags.ignore_links = True
+		doc.save()
+		if doc.manufacturing_plan:
+			doc.db_set("manufacturing_plan", None)
+	elif doc.department == "Computer Aided Manufacturing - GEPL":
+		doc.flags.ignore_links = True
+		doc.save()
+	# else:
+	# 	doc.save()
+
 	return doc
+
+
 
 
 def validate_manually_book_loss_details(self):

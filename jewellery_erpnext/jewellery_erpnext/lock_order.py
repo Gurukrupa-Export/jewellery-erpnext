@@ -8,8 +8,65 @@ Canonical order (acquire in this sequence inside every multi-doctype write):
 
     Parent control row  ->  tabSeries  ->  tabBin  ->  Batch / SBB
         ->  Stock Reservation Entry  ->  Stock Ledger Entry
-        ->  MOP Log  ->  Manufacturing Operation
-        ->  stamping counter (terminal)
+        ->  MOP Log  ->  Manufacturing Operation  ->  Manufacturing Work Order
+        ->  stamping counter / Employee IR draft re-check (terminal)
+
+Manufacturing Operation comes before Manufacturing Work Order because that is the order the
+hottest existing path already uses: a Stock Entry's MOP Log bridge locks the operation
+(``MOPLog.validate``) and ``stamp_snc_requirement`` then writes the work order.
+
+RULE D -- the work-order lifecycle block (:func:`lock_manufacturing_operations` then
+:func:`lock_work_orders`, see ``doc_events/current_operation_guard.py``) is taken by Employee IR
+and Department IR saves, submits and cancels, before the document is named or its own rows are
+locked. Every attempt starts with ``current_operation_guard.begin_attempt`` -- the first
+statement of the controller's ``check_if_latest`` (an existing document) or ``before_insert`` (a
+new one): a save or submit during the EOD sync or an open stock-reconciliation window is refused
+there by plain reads, before any lock below. A NEW document takes the block in ``before_insert``,
+i.e. before ``set_new_name`` locks the shared naming-series row, so no request ever waits on a
+busy work order while holding that row. A save or submit of an EXISTING document takes it in its
+controller's ``check_if_latest``, before Frappe loads the document's own rows FOR UPDATE. An
+Employee IR Receive SUBMIT takes its Tree / Series / Bin pre-locks there first
+(``employee_ir.take_receive_prelocks``) and the block right after them, so the Stock Entry order
+Tree -> Series -> Bin -> MOP -> MWO holds; only when they were not taken early (warn mode) does
+``on_submit_receive`` take both, in the same order. Cancels still lock their own rows
+(``check_if_latest``) and their trees before the block.
+
+RULE E -- the block is two-phase: every operation row first, then every work-order row, each
+set sorted, taken once. A Department IR save adds its row operations' PREVIOUS operations to the
+operation phase, because ``update_previous_mop_data`` writes them afterwards. An interactive
+attempt waits for the whole block (both phases, and a re-entrant second pass) within ONE budget
+(``current_operation_lock_wait``, 15 s): each statement waits for what is left of it, and once it
+is spent the remaining rows are taken NOWAIT; background jobs keep the server's
+``innodb_lock_wait_timeout`` per statement. While holding the block, never WAIT on another
+document's rows: only non-waiting locking reads (``NOWAIT`` / ``SKIP LOCKED``: the terminal
+Employee IR draft re-check and the confirmation of what the transaction's older snapshot reported)
+are allowed.
+
+Writes that follow the block must lock only the rows they change. A ``set_value`` / ``UPDATE`` with
+a filter no index serves scans the whole table and, under REPEATABLE READ, keeps a next-key lock on
+every row and gap it read until the transaction ends -- every other writer of that table waits, and
+one that already holds a row there closes a deadlock cycle with the block. The cancels write
+``tabMOP Log`` (by voucher), ``tabDepartment IR Operation`` / ``tabStock Entry Detail`` (by
+operation) and ``tabEmployee IR`` / ``tabEmployee IR Operation`` (casting-tree stamps), none of
+them indexed for those filters on production: they read the matching names with a plain read and
+write by primary key (:func:`update_by_primary_key`).
+
+Residual edges, by design (each resolves as an InnoDB 1213: one side rolls back and is retried):
+
+* an Employee IR Receive's metal-injection / loss Stock Entries lock source Bins resolved only at
+  that point (each Stock Entry's ``prelock_bins``), i.e. after the block; so does the
+  Process Loss / injection cancel of an Employee Receive cancel (``prelock_bins_on_cancel``);
+* Refining Entry and the work-order split write the work order before its operations;
+* the terminal draft re-check is the last statement of ``on_update`` / ``on_submit``, but Frappe
+  still runs ``save_version`` / ``on_change`` / the Server Scripts after it in the same
+  transaction, holding the re-check's share / gap locks for those milliseconds;
+* ``preallocate_series`` / ``lock_bins`` (the Receive pre-locks) are plain ``FOR UPDATE`` and wait
+  the server default, outside the block's budget;
+* a casting Employee Issue cancel cancels its tree's Stock Entries (``cancel_tree_stock_entries``,
+  ``prelock_bins_on_cancel``) after the block;
+* a REST ``PUT`` / ``PATCH`` of a saved Employee / Department IR loads the document
+  ``for_update`` (its own parent and child rows) before ``check_if_latest`` runs the pre-locks and
+  the block; a concurrent new document of the same work order can then deadlock with it.
 
 Two rules every custom on_submit / hook must follow:
 
@@ -233,6 +290,43 @@ def _lock_rows_by_name(table, fields, names, wait):
 		if rows:
 			locked[name] = rows[0]
 	return locked
+
+
+def update_by_primary_key(
+	doctype, filters, fieldname, value=None, *, update_modified=True
+):
+	"""``frappe.db.set_value(doctype, filters, fieldname, value)`` that locks only the rows it
+	changes. Returns the names it updated (sorted).
+
+	``set_value`` with a filter dict is ONE ``UPDATE ... WHERE <filters>``. When no index serves
+	those filters, InnoDB scans the whole table and -- under REPEATABLE READ -- keeps a next-key
+	lock on every row and gap it read until the transaction ends (RULE E: writes after the block).
+	Here the matching names come from a plain (consistent, lock-free) read and the UPDATE goes by
+	primary key, with the filters applied again so a row that stopped matching is left alone.
+
+	A plain read does not see rows committed after this transaction's snapshot. Safe for a
+	voucher's own rows (all written by its own submit, and the cancel holds the voucher). For the
+	link clears before ``delete_doc`` (rows of cancelled or discarded documents naming the deleted
+	operation) a row that became cancelled after the snapshot is missed here, and ``delete_doc``'s
+	link check -- reading the same snapshot -- then refuses the delete with a LinkExistsError and
+	the whole cancel rolls back: nothing is deleted while still linked; the user retries.
+	"""
+	names = sorted(
+		set(
+			frappe.db.get_values(
+				doctype, filters, "name", pluck=True, order_by="name asc"
+			)
+		)
+	)
+	if names:
+		frappe.db.set_value(
+			doctype,
+			{**filters, "name": ("in", names)},
+			fieldname,
+			value,
+			update_modified=update_modified,
+		)
+	return names
 
 
 def lock_manufacturing_operations(names, *, wait=None):

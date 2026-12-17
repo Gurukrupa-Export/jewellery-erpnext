@@ -25,17 +25,29 @@ frappe.ui.form.on("Manufacturing Work Order", {
 									response.message.make_receive && response.message.make_receive.docname
 										? response.message.make_receive.docname
 										: __("Not created");
+								// Gold taken back from another work order that ran on it (a swap).
+								const swaps = (response.message.swaps || [])
+									.map((swap) =>
+										__("{0}: Material Receive {1}, Material Transfer {2}", [
+											swap.lender,
+											swap.make_receive || __("None"),
+											swap.transfer || __("None"),
+										])
+									)
+									.join("<br>");
 								frappe.msgprint({
 									title: __("SNC Created"),
 									indicator: "green",
-									message: __(
-										"Material Receive: {0}<br>Metal Conversion: {1}<br>Material Transfer: {2}",
-										[
-											make_receive,
-											(response.message.conversions || []).join(", ") || __("None"),
-											(response.message.transfers || []).join(", ") || __("None"),
-										]
-									),
+									message:
+										__(
+											"Material Receive: {0}<br>Metal Conversion: {1}<br>Material Transfer: {2}",
+											[
+												make_receive,
+												(response.message.conversions || []).join(", ") || __("None"),
+												(response.message.transfers || []).join(", ") || __("None"),
+											]
+										) +
+										(swaps ? "<br><br>" + __("Taken back from:") + "<br>" + swaps : ""),
 								});
 								frm.reload_doc();
 							},
@@ -79,7 +91,44 @@ frappe.ui.form.on("Manufacturing Work Order", {
 					}
 				});
 		}
-		if (frm.doc.docstatus == 1 && frm.doc.is_finding_mwo == 1) {
+		if (frm.doc.docstatus == 1 && frm.doc.department == "Computer Aided Designing - GEPL") {
+			frm.add_custom_button(__("Finish"), function () {
+				frappe.confirm(__("Mark open Manufacturing Operation(s) as Finished?"), () => {
+					frm.call({
+						doc: frm.doc,
+						method: "finish_operations",
+						freeze: true,
+						freeze_message: __("Finishing...."),
+						callback: (r) => {
+							if (!r.exc) frm.reload_doc();
+						},
+					});
+				});
+			});
+		}
+
+		if (frm.doc.docstatus == 1 && frm.doc.is_without_so == 1) {
+			// Finding Manufacturing - Without SO: one button sends what is left on the current
+			// operation to the department Raw Material warehouse. Finish PMO / Transfer Finding
+			// belong to findings made for a parent piece, which these orders do not have.
+			frm.add_custom_button(__("Finish Operation"), function () {
+				frappe.confirm(
+					__(
+						"Transfer the remaining material to the department Raw Material warehouse and finish the current operation?"
+					),
+					() =>
+						frappe.call({
+							method: "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.without_so_finish.finish_without_so_operation",
+							args: { mwo: frm.doc.name },
+							freeze: true,
+							freeze_message: __("Finishing operation..."),
+							callback: (r) => {
+								if (!r.exc) frm.reload_doc();
+							},
+						})
+				);
+			});
+		} else if (frm.doc.docstatus == 1 && frm.doc.is_finding_mwo == 1) {
 			if (!frm.doc.final_transfer_entry) {
 				frm.add_custom_button(__("Finish PMO"), function () {
 					frm.trigger("transfer_to_raw");
@@ -91,6 +140,7 @@ frappe.ui.form.on("Manufacturing Work Order", {
 				});
 			}
 		}
+
 		// if (frm.doc.docstatus == 0 && frm.doc.department && frm.doc.department.startsWith("Serial Number")) {
 		// 	frm.add_custom_button(__("Create Repack"), function () {
 		// 		frappe.call({

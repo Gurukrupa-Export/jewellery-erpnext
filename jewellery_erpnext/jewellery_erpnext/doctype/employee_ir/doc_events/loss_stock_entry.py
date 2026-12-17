@@ -38,6 +38,20 @@ CHILD_TABLE_MANUAL = "manually_book_loss_details"
 TOLERANCE = 0.0001
 
 
+def _owner_label(owner):
+	"""``"<doctype> <name>"`` of the document a loss is booked for, for messages.
+
+	The reservation helpers below serve Employee IR and the Manufacturing Operation's
+	diamond / gemstone loss booking (dg_loss_booking) alike; each passes its own document. A
+	stand-in without a string ``doctype`` (a test double) reads as Employee IR, so the
+	Employee IR wording is unchanged.
+	"""
+	doctype = getattr(owner, "doctype", None)
+	if not isinstance(doctype, str) or not doctype:
+		doctype = "Employee IR"
+	return f"{_(doctype)} {owner.name}"
+
+
 def _sre_remaining(sre):
 	"""Reservation an SRE still holds, in stock UOM.
 
@@ -501,57 +515,6 @@ def _query_batch_and_qty_sres(mwo, item_code, batch_no):
 	return rows
 
 
-def get_batch_sre_headroom(mwo, batch_nos):
-	"""``{(item_code, batch_no): largest single remaining SRE}`` for ``mwo``.
-
-	The most loss ``_validate_sre_qty`` will let a single row book against a batch.
-	That guard deliberately does NOT aggregate across the batch's SREs -- it throws
-	when the row's qty exceeds the largest *one* of them -- so this is the real
-	per-row ceiling, and the loss waterfall needs it up front.
-
-	Why it matters: the old flat split spread loss thinly over every batch, so a
-	row's share was almost always well under its reservation. The waterfall
-	concentrates the whole loss on the Regular Stock tier, which can push one row
-	past a reservation that is legitimately split across several operation-tagged
-	SREs (see ``_find_sre``). Capping the tier's capacity here makes the excess
-	spill to the next tier instead of failing an Employee IR that submits today.
-
-	One round-trip for the whole document. A batch with no batch-level SRE (the
-	Qty-based fallback) is absent from the result, and the caller then applies no
-	cap -- preserving today's behaviour rather than guessing.
-	"""
-	batch_nos = sorted({b for b in (batch_nos or []) if b})
-	if not mwo or not batch_nos:
-		return {}
-
-	rows = frappe.db.sql(
-		"""
-        SELECT
-            sre.item_code AS item_code,
-            sbe.batch_no AS batch_no,
-            MAX(
-                sre.reserved_qty
-                - IFNULL(sre.delivered_qty, 0)
-                - IFNULL(sre.transferred_qty, 0)
-                - IFNULL(sre.consumed_qty, 0)
-            ) AS headroom
-        FROM `tabStock Reservation Entry` sre
-        INNER JOIN `tabSerial and Batch Entry` sbe ON sbe.parent = sre.name
-        WHERE sre.manufacturing_work_order = %(mwo)s
-          AND sre.docstatus = 1
-          AND sbe.batch_no IN %(batches)s
-        GROUP BY sre.item_code, sbe.batch_no
-        """,
-		{"mwo": mwo, "batches": batch_nos},
-		as_dict=True,
-	)
-	return {
-		(r["item_code"], r["batch_no"]): flt(r["headroom"], 3)
-		for r in rows
-		if flt(r["headroom"]) > TOLERANCE
-	}
-
-
 def _find_sre(eir, row, mwo, table_name, qty):
 	"""Return ``(sre_doc, candidates)`` for this loss row.
 
@@ -617,10 +580,10 @@ def _find_sre(eir, row, mwo, table_name, qty):
 	if not rows:
 		frappe.throw(
 			_(
-				"Employee IR {0}: No active Stock Reservation Entry found for "
+				"{0}: No active Stock Reservation Entry found for "
 				"MWO {1}, Item {2}, Batch {3} ({4} row {5})."
 			).format(
-				eir.name,
+				_owner_label(eir),
 				mwo,
 				row.item_code,
 				row.batch_no,
@@ -719,12 +682,12 @@ def _pick_spent_sre_by_physical_stock(eir, row, rows, qty, table_name):
 	holders_txt = ", ".join(f"{wh}={q}" for wh, q in holders) if holders else _("none")
 	frappe.throw(
 		_(
-			"Employee IR {0}, {1} row {2}: the reservation for batch {3} (item {4}) was "
+			"{0}, {1} row {2}: the reservation for batch {3} (item {4}) was "
 			"already fully consumed upstream, and none of its warehouses [{5}] still "
 			"physically holds the {6} required for the loss. Warehouses currently "
 			"holding this batch: {7}."
 		).format(
-			eir.name,
+			_owner_label(eir),
 			table_name,
 			row.idx,
 			row.batch_no,
@@ -916,12 +879,12 @@ def _validate_sre_qty(eir, row, sre_doc, candidates, qty, table_name):
 		if physical + TOLERANCE < qty:
 			frappe.throw(
 				_(
-					"Employee IR {0}, {1} row {2}: loss qty {3} exceeds the physical "
+					"{0}, {1} row {2}: loss qty {3} exceeds the physical "
 					"stock of batch {4} in warehouse {5} ({6}). The reservation for this "
 					"batch was already fully consumed upstream, so the loss must be "
 					"covered by physical stock."
 				).format(
-					eir.name,
+					_owner_label(eir),
 					table_name,
 					row.idx,
 					qty,
@@ -937,11 +900,11 @@ def _validate_sre_qty(eir, row, sre_doc, candidates, qty, table_name):
 		breakdown = ", ".join(f"{c['name']}={_sre_remaining(c)}" for c in candidates)
 		frappe.throw(
 			_(
-				"Employee IR {0}, {1} row {2}: loss qty {3} cannot be covered by "
+				"{0}, {1} row {2}: loss qty {3} cannot be covered by "
 				"any single Stock Reservation Entry for batch {4} in warehouse {5} "
 				"(largest remaining is {6}={7}; batch totals {8} remaining across [{9}])."
 			).format(
-				eir.name,
+				_owner_label(eir),
 				table_name,
 				row.idx,
 				qty,
@@ -1159,10 +1122,10 @@ def _reduce_sre(eir, row, sre_doc, loss_qty, table_name):
 			# silently discarding the reduction. Fail loudly instead.
 			frappe.throw(
 				_(
-					"Employee IR {0}, {1} row {2}: Stock Reservation Entry {3} reserves "
+					"{0}, {1} row {2}: Stock Reservation Entry {3} reserves "
 					"batches [{4}] but not {5}, so the loss cannot be deducted from it."
 				).format(
-					eir.name,
+					_owner_label(eir),
 					table_name,
 					row.idx,
 					sre_doc.name,
@@ -1205,15 +1168,29 @@ def _reduce_sre(eir, row, sre_doc, loss_qty, table_name):
 	# does not have to LIKE-scan every reservation in the table, while the snapshot
 	# carries the payload needed to rebuild the reservation.
 	new_sre.employee_ir = eir.name
-	new_sre.custom_replaced_sre_snapshot = json.dumps(
-		{
-			"employee_ir": eir.name,
-			"original_reserved_qty": original_reserved_qty,
-			"original_delivered_qty": original_delivered_qty,
-			"batch_no": row.batch_no if is_batched else None,
-			"original_sb_qty": original_sb_qty,
-		}
-	)
+	snapshot = {
+		"employee_ir": eir.name,
+		"original_reserved_qty": original_reserved_qty,
+		"original_delivered_qty": original_delivered_qty,
+		"batch_no": row.batch_no if is_batched else None,
+		"original_sb_qty": original_sb_qty,
+	}
+	# Reducing a reservation another document already reduced: keep that document's markers,
+	# so restoring this reduction hands the reservation back to it still restorable.
+	previous = {
+		key: value
+		for key, value in (
+			("previous_employee_ir", getattr(sre_doc, "employee_ir", None)),
+			(
+				"previous_snapshot",
+				getattr(sre_doc, "custom_replaced_sre_snapshot", None),
+			),
+		)
+		if isinstance(value, str) and value
+	}
+	if previous:
+		snapshot.update(previous)
+	new_sre.custom_replaced_sre_snapshot = json.dumps(snapshot)
 
 	if is_batched:
 		# DECREMENT the affected batch row only. Assigning the whole new header qty
@@ -1239,6 +1216,7 @@ def _reduce_sre(eir, row, sre_doc, loss_qty, table_name):
 	new_sre.flags.ignore_permissions = True
 	new_sre.insert(ignore_links=True)
 	new_sre.submit()
+	return new_sre.name
 
 
 def _restore_reduced_sres(eir):
@@ -1269,8 +1247,13 @@ def _restore_reduced_sres(eir):
 		snapshot = {}
 		try:
 			snapshot = json.loads(sre_row.custom_replaced_sre_snapshot or "{}")
-		except Exception:
-			pass
+		except (ValueError, TypeError):
+			# A corrupt snapshot falls back to {} as before, but is no longer silent.
+			frappe.log_error(
+				title="Employee IR: unreadable SRE snapshot",
+				message=f"Stock Reservation Entry {sre_row.name}: "
+				f"custom_replaced_sre_snapshot is not valid JSON.\n\n{frappe.get_traceback()}",
+			)
 
 		# Restore the reservation the EIR actually took away: the pre-loss REMAINING qty,
 		# since the restored entry (like the reduced one) carries delivered_qty = 0.
@@ -1303,9 +1286,12 @@ def _restore_reduced_sres(eir):
 		restored.available_qty = max(flt(sre_doc.available_qty), orig_qty)
 		# copy_doc carries no_copy fields, so both markers ride along from the reduced
 		# entry. Clear them: this reservation is whole again and must not be picked up
-		# by a second cancel of the same EIR.
-		restored.employee_ir = None
-		restored.custom_replaced_sre_snapshot = None
+		# by a second cancel of the same EIR. When the reduction was taken off a reservation
+		# an earlier document had reduced, that document's markers go back instead.
+		restored.employee_ir = snapshot.get("previous_employee_ir") or None
+		restored.custom_replaced_sre_snapshot = (
+			snapshot.get("previous_snapshot") or None
+		)
 
 		if restored.sb_entries:
 			if snap_batch and snap_sb_qty is not None:

@@ -19,6 +19,18 @@ class TestFetchFromColumns(IntegrationTestCase):
 	if any app `fetch_from` ever targets an unprovisioned custom_* column again.
 	"""
 
+	@classmethod
+	def setUpClass(cls):
+		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
+		cls.warehouse = frappe.get_value(
+			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
+		)
+
 	def test_guard_provisions_all_custom_fetch_targets(self):
 		# Idempotent: a no-op once every column exists.
 		ensure_fetch_from_columns()
