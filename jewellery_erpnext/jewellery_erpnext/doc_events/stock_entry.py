@@ -33,6 +33,17 @@ def before_validate(self, method):
 
 	pure_item_purity = None
 
+	# Company."Calculate Pure Gold Qty" (default on). A company that does not
+	# manufacture (e.g. a hallmarking centre) unticks it, so its metal rows skip the
+	# Manufacturing Setting Pure Gold Item lookup instead of blocking the save.
+	# A missing field (before migrate) reads as None and keeps the old behaviour.
+	calc_pure_gold = (
+		frappe.get_cached_value("Company", self.company, "custom_calculate_pure_gold_qty")
+		if self.company
+		else None
+	)
+	skip_pure_gold = calc_pure_gold is not None and not cint(calc_pure_gold)
+
 	dir_staus_data = frappe._dict()
 
 	for row in self.items:
@@ -50,7 +61,7 @@ def before_validate(self, method):
 				frappe.throw(
 					_("Stock Entry not allowed for {0} in between transit").format(row.manufacturing_operation)
 				)
-		if row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in ['Customer Goods Transfer','Customer Goods Issue','Customer Goods Received']:
+		if not skip_pure_gold and row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in ['Customer Goods Transfer','Customer Goods Issue','Customer Goods Received']:
 			if not pure_item_purity:
 				# pure_item = frappe.db.get_value("Manufacturing Setting", self.company, "pure_gold_item")
 
