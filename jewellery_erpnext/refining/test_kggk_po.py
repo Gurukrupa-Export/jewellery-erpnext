@@ -57,11 +57,16 @@ class TestKggkPoServer(IntegrationTestCase):
 
 	@classmethod
 	def setUpClass(cls):
-		super().setUpClass()
-		_ensure_po_fields()
-		cls.warehouse = frappe.db.get_value(
-			"Warehouse", {"company": COMPANY, "is_group": 0}, "name"
+		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
 		)
+		cls.warehouse = frappe.get_value(
+			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
+		)
+		_ensure_po_fields()
 
 	def setUp(self):
 		_no_commit(self)
@@ -165,19 +170,45 @@ class TestKggkPoServer(IntegrationTestCase):
 			)
 
 		rows = [
-			{"item_code": "A", "qty": 2, "uom": "Gram", "source_type": SOURCE_TYPE_UNUSED},
-			{"item_code": "B", "qty": 1, "uom": "Nos", "source_type": SOURCE_TYPE_SERIAL},
-			{"item_code": "C", "qty": 1.5, "uom": "Gram", "source_type": SOURCE_TYPE_BOM_COMPONENT},
-			{"item_code": "D", "qty": 0, "uom": "Gram", "source_type": SOURCE_TYPE_UNUSED},
+			{
+				"item_code": "A",
+				"qty": 2,
+				"uom": "Gram",
+				"source_type": SOURCE_TYPE_UNUSED,
+			},
+			{
+				"item_code": "B",
+				"qty": 1,
+				"uom": "Nos",
+				"source_type": SOURCE_TYPE_SERIAL,
+			},
+			{
+				"item_code": "C",
+				"qty": 1.5,
+				"uom": "Gram",
+				"source_type": SOURCE_TYPE_BOM_COMPONENT,
+			},
+			{
+				"item_code": "D",
+				"qty": 0,
+				"uom": "Gram",
+				"source_type": SOURCE_TYPE_UNUSED,
+			},
 		]
 		# Loose material: the BOM breakdown is display-only, the zero row is dropped.
 		self.assertEqual(
-			[r["item_code"] for r in kggk_po.sent_material_rows(entry(REFINING_TYPE_UNUSED, rows))],
+			[
+				r["item_code"]
+				for r in kggk_po.sent_material_rows(entry(REFINING_TYPE_UNUSED, rows))
+			],
 			["A"],
 		)
 		# Serial: the piece travels as its BOM breakdown, never as the piece count.
 		self.assertEqual(
-			[r["item_code"] for r in kggk_po.sent_material_rows(entry(REFINING_TYPE_SERIAL, rows))],
+			[
+				r["item_code"]
+				for r in kggk_po.sent_material_rows(entry(REFINING_TYPE_SERIAL, rows))
+			],
 			["A", "C"],
 		)
 
@@ -232,12 +263,24 @@ class TestKggkPoRefiner(IntegrationTestCase):
 
 	@classmethod
 	def setUpClass(cls):
-		super().setUpClass()
+		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
+		cls.warehouse = frappe.get_value(
+			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
+		)
 		cls.customer = _ensure_customer()
 
 	def setUp(self):
-		self.fetch = patch(f"{MOD}.fetch_refining_po", return_value=_po_payload()).start()
-		self.push = patch(f"{MOD}.push_receipt", return_value={"action": "applied"}).start()
+		self.fetch = patch(
+			f"{MOD}.fetch_refining_po", return_value=_po_payload()
+		).start()
+		self.push = patch(
+			f"{MOD}.push_receipt", return_value={"action": "applied"}
+		).start()
 		self.reverse = patch(
 			f"{MOD}.push_reversal", return_value={"action": "reversed"}
 		).start()
@@ -290,7 +333,12 @@ class TestKggkPoRefiner(IntegrationTestCase):
 	def test_missing_item_is_reported(self):
 		self.fetch.return_value = _po_payload(
 			materials=[
-				{"item_code": "_No Such Item Here", "qty": 1, "uom": "Gram", "is_consumable": 0}
+				{
+					"item_code": "_No Such Item Here",
+					"qty": 1,
+					"uom": "Gram",
+					"is_consumable": 0,
+				}
 			]
 		)
 		with self.assertRaises(frappe.ValidationError):

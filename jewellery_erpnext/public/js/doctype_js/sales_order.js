@@ -214,23 +214,34 @@ frappe.ui.form.on("Sales Order", {
 		throw_if_bom_job_pending(frm);
 	},
 	validate: function (frm) {
-		frm.doc.items.forEach(function (d) {
-			if (d.bom) {
-				frappe.db.get_value(
-					"Item Price",
-					{
-						item_code: d.item_code,
-						price_list: frm.doc.selling_price_list,
-					},
-					"price_list_rate",
-					function (r) {
-						if (r && r.price_list_rate) {
-							frappe.model.set_value(d.doctype, d.name, "rate", r.price_list_rate);
-						}
-					}
+		const bom_rows = (frm.doc.items || []).filter((d) => d.bom);
+		if (!bom_rows.length) return;
+		const item_codes = [...new Set(bom_rows.map((d) => d.item_code))];
+		// One request for every row's price instead of one per row. Default ordering and
+		// first-row-per-item, as the old per-row get_value (limit 1) picked. The promise
+		// is returned so the rates are set before the save goes ahead.
+		return frappe.db
+			.get_list("Item Price", {
+				filters: {
+					item_code: ["in", item_codes],
+					price_list: frm.doc.selling_price_list,
+				},
+				fields: ["item_code", "price_list_rate"],
+				limit: 0,
+			})
+			.then((prices) => {
+				const rate_by_item = {};
+				(prices || []).forEach((p) => {
+					if (!(p.item_code in rate_by_item)) rate_by_item[p.item_code] = p.price_list_rate;
+				});
+				return Promise.all(
+					bom_rows
+						.filter((d) => rate_by_item[d.item_code])
+						.map((d) =>
+							frappe.model.set_value(d.doctype, d.name, "rate", rate_by_item[d.item_code])
+						)
 				);
-			}
-		});
+			});
 	},
 	onload_post_render(frm) {
 		filter_customer(frm);

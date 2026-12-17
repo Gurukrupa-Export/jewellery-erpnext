@@ -150,6 +150,25 @@ class TestScanAndValidate(_WorkflowHarness):
 		self.assertEqual(len(doc.operations), 1)
 		self.assertIn("already listed", str(frappe.local.message_log))
 
+	def test_scan_into_a_new_form_replaces_its_empty_row(self):
+		# The Desk opens a new Process Transfer with one blank row (mandatory table); the scanned
+		# job takes its place instead of becoming row 2 below a row that fails the save.
+		a, b, _c = self.cell3()
+		mwo, mop = self.job_in(a)
+		doc = self.transfer(a, b, [])
+		doc.operations = []
+		doc.append("operations", {})
+		doc.add_work_orders([mwo])
+		self.assertEqual(
+			[
+				(r.idx, r.manufacturing_work_order, r.manufacturing_operation)
+				for r in doc.operations
+			],
+			[(1, mwo, mop)],
+		)
+		doc.insert()
+		self.assertEqual(len(doc.operations), 1)
+
 	def test_scan_does_not_reveal_work_orders_the_user_cannot_read(self):
 		a, b, _c = self.cell3()
 		hidden, _ = self.job_in(a)
@@ -742,12 +761,11 @@ class TestCancel(_WorkflowHarness):
 			(self.state(mwo).manufacturing_operation, self.state(mwo).current_process),
 			(mop, b),
 		)
-		# This branch's Department IR Issue cancel leaves the source operation WIP (kggk_uat puts
-		# it back to Not Started), so the job is not at rest and the transfer cannot be cancelled.
-		with self.assertRaisesRegex(ProcessTransitionConflictError, "is WIP"):
-			frappe.get_doc(PT, doc.name).cancel()
-		# With the operation back at rest, the undone Issue does not count as a later change.
-		frappe.db.set_value("Manufacturing Operation", mop, "status", "Not Started")
+		# A Department IR Issue cancel puts the source operation back to Not Started (as on
+		# kggk_uat), so the job is at rest and the undone Issue does not count as a later change.
+		self.assertEqual(
+			frappe.db.get_value("Manufacturing Operation", mop, "status"), "Not Started"
+		)
 		frappe.get_doc(PT, doc.name).cancel()
 		self.assertEqual(
 			(self.mop_process(mop), self.state(mwo).current_process), (a, a)

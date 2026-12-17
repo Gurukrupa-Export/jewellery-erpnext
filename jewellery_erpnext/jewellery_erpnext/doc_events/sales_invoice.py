@@ -6,7 +6,12 @@ from frappe import _
 from frappe.query_builder.custom import ConstantColumn
 from frappe.utils import flt, get_last_day, getdate
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	zero_sales_document,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.quotation import update_totals
+from jewellery_erpnext.utils import get_doc_values
 
 
 def _so_gold_rate_changed(si_gold_rate, sales_order):
@@ -73,7 +78,34 @@ def _cached_run(cache, query):
 	return cache[key]
 
 
+def _customer_metal_purity(customer, metal_type, metal_touch):
+	"""The customer's Metal Criteria purity for this metal type and touch.
+
+	Parameterized (the values used to be pasted into the SQL) and checked: a customer
+	with no matching Metal Criteria row used to fail with a bare IndexError.
+	"""
+	rows = frappe.db.sql(
+		"""
+		select metal_purity from `tabMetal Criteria`
+		where parent = %s and metal_type = %s and metal_touch = %s
+		""",
+		(customer, metal_type, metal_touch),
+		as_dict=True,
+	)
+	if not rows:
+		frappe.throw(
+			_(
+				"No Metal Criteria found on Customer {0} for Metal Type {1} and Metal Touch {2}."
+			).format(customer, metal_type, metal_touch),
+			title=_("Metal Criteria Missing"),
+		)
+	return rows[0]["metal_purity"]
+
+
 def before_validate(self, method):
+	# Metal Criteria purity per (metal_type, metal_touch): the same pair repeats across
+	# every BOM's metal and finding rows.
+	metal_purity_cache = {}
 	if self.is_return:
 		for row in self.get("invoice_item") or []:
 			if flt(row.qty) > 0:
@@ -115,9 +147,12 @@ def before_validate(self, method):
 		prec = frappe.db.get_value(
 			"Customer", self.customer, "custom_precision_variable"
 		)
+		# A demo customer's BOM carries no value: nothing to re-price (and no Metal Criteria
+		# to price from); zero_sales_document zeroes the rows in validate.
 		if not (
 			self.company == "KG GK Jewellers Private Limited"
 			or customer_group == "Internal"
+			or is_demo_customer(self.customer)
 		):
 			for row_s in self.items:
 				if row_s.bom:
@@ -129,10 +164,12 @@ def before_validate(self, method):
 						update_making_charges(
 							row_s, bom_doc, row, self.gold_rate_with_gst
 						)
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						key = (row.metal_type, row.metal_touch)
+						if key not in metal_purity_cache:
+							metal_purity_cache[key] = _customer_metal_purity(
+								self.customer, row.metal_type, row.metal_touch
+							)
+						customer_metal_purity = metal_purity_cache[key]
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -147,10 +184,12 @@ def before_validate(self, method):
 						update_making_charges(
 							row_s, bom_doc, row, self.gold_rate_with_gst
 						)
-						customer_metal_purity = frappe.db.sql(
-							f"""select metal_purity from `tabMetal Criteria` where parent = '{self.customer}' and metal_type = '{row.metal_type}' and metal_touch = '{row.metal_touch}'""",
-							as_dict=True,
-						)[0]["metal_purity"]
+						key = (row.metal_type, row.metal_touch)
+						if key not in metal_purity_cache:
+							metal_purity_cache[key] = _customer_metal_purity(
+								self.customer, row.metal_type, row.metal_touch
+							)
+						customer_metal_purity = metal_purity_cache[key]
 						row.customer_metal_purity = customer_metal_purity
 						rate = (
 							float(row.customer_metal_purity) * self.gold_rate_with_gst
@@ -210,9 +249,36 @@ def validate(self, method):
 			),
 			0,
 		)
+		# Only these totals are read from each BOM: fetch them for every row in one query
+		# rather than loading the full BOM (with all its child tables) per row.
+		bom_names = {row_s.bom for row_s in self.items if row_s.bom}
+		bom_totals = (
+			{
+				b.name: b
+				for b in frappe.get_all(
+					"BOM",
+					filters={"name": ["in", list(bom_names)]},
+					fields=[
+						"name",
+						"total_diamond_pcs",
+						"total_gemstone_pcs",
+						"total_other_weight",
+						"total_metal_weight",
+						"finding_weight",
+						"total_diamond_weight_in_gms",
+						"total_gemstone_weight_in_gms",
+						"gross_weight",
+					],
+				)
+			}
+			if bom_names
+			else {}
+		)
 		for row_s in self.items:
 			if row_s.bom:
-				bom_doc = frappe.get_doc("BOM", row_s.bom)
+				# Fallback keeps get_doc's behaviour (DoesNotExistError) for a BOM the
+				# bulk read did not return.
+				bom_doc = bom_totals.get(row_s.bom) or frappe.get_doc("BOM", row_s.bom)
 				row_s.custom_diamond_pcs = bom_doc.total_diamond_pcs
 				row_s.custom_gemstone_pcs = bom_doc.total_gemstone_pcs
 				row_s.custom_other_weight = bom_doc.total_other_weight
@@ -239,6 +305,10 @@ def validate(self, method):
 		self.custom_gross_weight = totals["custom_gross_weight"]
 		payment_terms_data = update_si_data(self)
 		update_payment_terms(self, payment_terms_data)
+		if is_demo_customer(self.customer):
+			# Demo customer: the return comes back at 0, as the piece went out.
+			zero_sales_document(self, "invoice_item")
+			self.calculate_taxes_and_totals()
 		return
 	prec = frappe.db.get_value("Customer", self.customer, "custom_precision_variable")
 
@@ -296,6 +366,7 @@ def validate(self, method):
 	if not (
 		self.company == "KG GK Jewellers Private Limited"
 		or customer_group == "Internal"
+		or is_demo_customer(self.customer)
 	):
 		self.total = 0
 		for row in self.items:
@@ -336,6 +407,9 @@ def validate(self, method):
 				) = row.net_rate = row.base_amount = row.base_rate = total_bom_amount
 			self.total += row.amount
 
+	if is_demo_customer(self.customer):
+		# Demo customer: billed at 0, and the piece's 0 stock value is expected.
+		zero_sales_document(self, "invoice_item")
 	set_gst_details(self)
 	self.calculate_taxes_and_totals()
 
@@ -369,6 +443,10 @@ def get_allowed_item_types(customer, sales_type):
 
 def on_submit(self, method):
 	if self.company == "Sadguru Diamond":
+		return
+	if is_demo_customer(self.customer):
+		# Demo customer: no making (Hybrid "Subcontracting Charges") or certification value
+		# to bill on a separate invoice.
 		return
 	if self.is_return and self.sales_type == "Hybrid":
 		total_making_charge = 0
@@ -460,7 +538,9 @@ def on_submit(self, method):
 			if row.item_code == "Subcontracting Charges":
 				return
 			# frappe.msgprint(f"Row: {row.idx}, Item: {row.item_code}, BOM: {row.bom}")
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			# Only these two BOM fields are read (metal_touch from the LAST row, after the
+			# loop), so fetch them instead of the whole BOM with all its child tables.
+			bom_doc = get_doc_values("BOM", row.bom, ["making_charge", "metal_touch"])
 			total_making_charge += bom_doc.making_charge
 		new_si = frappe.copy_doc(self)
 		new_si.sales_invoice = self.name
@@ -540,7 +620,8 @@ def on_submit(self, method):
 		for row in self.items:
 			if not row.bom:
 				continue
-			bom_doc = frappe.get_doc("BOM", row.bom)
+			# Only certification_amount is read: fetch it, not the whole BOM.
+			bom_doc = get_doc_values("BOM", row.bom, ["certification_amount"])
 			if bom_doc.certification_amount and separate_hallmarking_invoice:
 				custom_item, hsn_code, uom = frappe.db.get_value(
 					"E Invoice Item",
@@ -1728,6 +1809,7 @@ def update_bom_details(
 	if not (
 		self.company == "KG GK Jewellers Private Limited"
 		or customer_group == "Internal"
+		or is_demo_customer(self.customer)
 	):
 		bom_doc.validate()
 		bom_doc.save()

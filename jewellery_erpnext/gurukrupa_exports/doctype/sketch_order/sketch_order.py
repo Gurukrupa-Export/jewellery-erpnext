@@ -62,7 +62,9 @@ class SketchOrder(Document):
 		if self.order_type != "Purchase":
 			for row in self.final_sketch_approval_cmo:
 				if row.item_remark != "Copy Paste Item":
-					item_template = create_item_template_from_sketch_order(self, row.name)
+					item_template = create_item_template_from_sketch_order(
+						self, row.name
+					)
 					update_item_template(self, item_template)
 					frappe.db.set_value(row.doctype, row.name, "item", item_template)
 					frappe.msgprint(
@@ -137,17 +139,21 @@ def populate_child_table(self):
 		for j in designer_with_approved_qty:
 			if j["designer"] in designer:
 				continue
+			designer_name = None
 			for k in range(j["qty"]):
 				count = check_count(self, j["designer"])
 				if count == j["qty"]:
 					continue
+				# Same designer on every iteration: read the name once, not once per row.
+				if designer_name is None:
+					designer_name = frappe.db.get_value(
+						"Employee", j["designer"], "employee_name"
+					)
 				self.append(
 					"final_sketch_approval_cmo",
 					{
 						"designer": j["designer"],
-						"designer_name": frappe.db.get_value(
-							"Employee", j["designer"], "employee_name"
-						),
+						"designer_name": designer_name,
 						"category": self.category,
 					},
 				)
