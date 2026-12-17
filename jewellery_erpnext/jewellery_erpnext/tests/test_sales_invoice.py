@@ -141,6 +141,36 @@ def _bom(**overrides):
 	return SimpleNamespace(**fields)
 
 
+_real_get_all = frappe.get_all
+
+
+def _bom_get_all(boms_by_name):
+	"""frappe.get_all side-effect for the return path's bulk BOM-totals read: answers
+	"BOM" from boms_by_name (name -> _bom()) and passes every other call through
+	unchanged, since Frappe reads translations and metadata through get_all too."""
+
+	def _get_all(*args, **kwargs):
+		doctype = args[0] if args else kwargs.get("doctype")
+		if doctype != "BOM":
+			return _real_get_all(*args, **kwargs)
+		return [
+			frappe._dict(
+				{
+					f: name if f == "name" else getattr(boms_by_name[name], f)
+					for f in kwargs["fields"]
+				}
+			)
+			for name in kwargs["filters"]["name"][1]
+			if name in boms_by_name
+		]
+
+	return _get_all
+
+
+def _bom_get_all_calls(mock_get_all):
+	return [c for c in mock_get_all.call_args_list if c.args[:1] == ("BOM",)]
+
+
 def _qb_chain_mock(run_rows):
 	"""Mock for frappe.qb.DocType().from_(...).select().distinct().where().run()."""
 	mock_qb = MagicMock()
@@ -158,21 +188,6 @@ def _sub_category_si(*categories):
 	return DummySalesInvoice(
 		items=[StubItemRow(custom_item_sub_category=cat) for cat in categories]
 	)
-
-
-def _get_doc_side_effect(cpt, eii_or_map):
-	"""frappe.get_doc side-effect: the Customer Payment Terms doc for that doctype,
-	else the E Invoice Item doc — either a single doc, or a name -> doc map. The map
-	is a plain dict (frappe._dict is itself a dict subclass, so exclude it)."""
-
-	def _get_doc(doctype, name):
-		if doctype == "Customer Payment Terms":
-			return cpt
-		if isinstance(eii_or_map, dict) and not isinstance(eii_or_map, frappe._dict):
-			return eii_or_map[name]
-		return eii_or_map
-
-	return _get_doc
 
 
 def _run_with_patches(si, method, *patchers):
@@ -366,7 +381,7 @@ class TestSalesInvoiceBeforeValidate(_SIBase):
 		)
 		self.assertEqual(si.invoice_item, None)
 
-	def test_hybrid_purges_subcontracting_charges_when_real_items_exist(self):
+	def test_hybrid_keeps_subcontracting_charges_when_real_items_exist(self):
 		si = DummySalesInvoice(
 			company=KG_COMPANY,
 			sales_type="Hybrid",
@@ -378,8 +393,10 @@ class TestSalesInvoiceBeforeValidate(_SIBase):
 		_run_with_patches(
 			si, si_events.before_validate, *_std_before_validate_patches(get_value={})
 		)
-		self.assertEqual(len(si.items), 1)
-		self.assertEqual(si.items[0].item_code, "Gold Ring")
+		# The row is kept so on_submit() does not split off a second invoice.
+		self.assertEqual(
+			[row.item_code for row in si.items], ["Gold Ring", "Subcontracting Charges"]
+		)
 
 	def test_hybrid_keeps_all_rows_when_only_subcontracting_charges(self):
 		si = DummySalesInvoice(
@@ -516,14 +533,72 @@ class TestSalesInvoiceValidate(_SIBase):
 		)
 		si.calculate_taxes_and_totals = MagicMock()
 		mocks = _run_with_patches(
-			si, si_events.validate, *_std_validate_patches(include_income_account=False)
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=(
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all({"BOM-1": _bom()}),
+					),
+				),
+			),
 		)
-		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		# The totals come from the one bulk read; no full BOM document is loaded.
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
 		self._assert_bom_header_sums(si)
 		mocks.set_gst_details.assert_called_once_with(si)
 		mocks.update_si_data.assert_called_once_with(si)
 		mocks.update_payment_terms.assert_called_once_with(si, {})
 		si.calculate_taxes_and_totals.assert_called_once()
+
+	def test_is_return_reads_every_row_bom_in_one_query(self):
+		si = DummySalesInvoice(
+			is_return=1,
+			items=[
+				StubItemRow(bom="BOM-1"),
+				StubItemRow(bom="BOM-2"),
+				StubItemRow(bom="BOM-1"),
+			],
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=(
+					patch(
+						f"{SI}.frappe.get_all",
+						side_effect=_bom_get_all(
+							{"BOM-1": _bom(), "BOM-2": _bom(gross_weight=4.0)}
+						),
+					),
+				),
+			),
+		)
+		self.assertEqual(len(_bom_get_all_calls(mocks.get_all)), 1)
+		mocks.get_doc.assert_not_called()
+		self.assertEqual(si.custom_gross_weight, 6.0 + 4.0 + 6.0)
+
+	def test_is_return_falls_back_to_get_doc_for_a_bom_the_bulk_read_misses(self):
+		"""A BOM the bulk read does not return is loaded with get_doc, as before."""
+		si = DummySalesInvoice(
+			is_return=1, items=[StubItemRow(bom="BOM-1"), StubItemRow()]
+		)
+		si.calculate_taxes_and_totals = MagicMock()
+		mocks = _run_with_patches(
+			si,
+			si_events.validate,
+			*_std_validate_patches(
+				include_income_account=False,
+				extra=(patch(f"{SI}.frappe.get_all", side_effect=_bom_get_all({})),),
+			),
+		)
+		mocks.get_doc.assert_called_once_with("BOM", "BOM-1")
+		self._assert_bom_header_sums(si)
 
 	def test_non_return_header_sums_and_calls_gst_and_taxes(self):
 		si = DummySalesInvoice(
@@ -617,8 +692,8 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
 			patch(
-				f"{SI}.frappe.get_doc",
-				side_effect=lambda dt, name: {
+				f"{SI}._bom_values",
+				side_effect=lambda name, fields: {
 					"BOM-1": _bom(making_charge=10.5),
 					"BOM-2": _bom(making_charge=20.25),
 				}[name],
@@ -666,7 +741,7 @@ class TestOnSubmit(_SIBase):
 		)
 		new_si = DummySalesInvoice(name="NEW-SI")
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
@@ -710,7 +785,7 @@ class TestOnSubmit(_SIBase):
 		new_si = DummySalesInvoice(name="NEW-SI")
 		new_si.insert = MagicMock(side_effect=Exception("boom"))
 		with (
-			patch(f"{SI}.frappe.get_doc", return_value=_bom(making_charge=5)),
+			patch(f"{SI}._bom_values", return_value=_bom(making_charge=5)),
 			patch(f"{SI}.frappe.copy_doc", return_value=new_si),
 			patch(
 				f"{SI}.frappe.db.get_value",
@@ -879,53 +954,48 @@ class TestGetAllowedItemTypes(_SIBase):
 			"Customer Payment Terms", {"customer": "CUST-1"}
 		)
 
-	def test_no_matching_sales_type_returns_empty(self):
-		cpt = frappe._dict(customer_payment_details=[frappe._dict(item_type="METAL")])
-		eii = frappe._dict(sales_type=[frappe._dict(sales_type="Outwork")])
+	def _run(self, item_types, matching_parents):
+		"""Run get_allowed_item_types for a customer whose payment terms list
+		item_types; matching_parents is what the one Sales Type Multiselect query
+		returns (the E Invoice Items that carry the invoice's sales type)."""
+		cpt = frappe._dict(
+			customer_payment_details=[frappe._dict(item_type=t) for t in item_types]
+		)
 		with (
 			patch(f"{SI}.frappe.db.get_value", return_value="CPT-1"),
-			patch(f"{SI}.frappe.get_doc", side_effect=_get_doc_side_effect(cpt, eii)),
+			patch(f"{SI}.frappe.get_doc", return_value=cpt),
+			patch(
+				f"{SI}.frappe.get_all", return_value=matching_parents
+			) as mock_get_all,
 		):
 			result = si_events.get_allowed_item_types("CUST-1", "Outright")
+		return result, mock_get_all
+
+	def test_no_matching_sales_type_returns_empty(self):
+		result, _ = self._run(["METAL"], [])
 		self.assertEqual(result, set())
 
 	def test_matching_sales_type_adds_item_type(self):
-		cpt = frappe._dict(
-			customer_payment_details=[
-				frappe._dict(item_type="METAL"),
-				frappe._dict(item_type="STONE"),
-			]
-		)
-		eii = frappe._dict(sales_type=[frappe._dict(sales_type="Outright")])
-		with (
-			patch(f"{SI}.frappe.db.get_value", return_value="CPT-1"),
-			patch(f"{SI}.frappe.get_doc", side_effect=_get_doc_side_effect(cpt, eii)),
-		):
-			result = si_events.get_allowed_item_types("CUST-1", "Outright")
+		result, _ = self._run(["METAL", "STONE"], ["METAL", "STONE"])
 		self.assertEqual(result, {"METAL", "STONE"})
 
 	def test_mixed_matching_and_non_matching_item_types(self):
-		cpt = frappe._dict(
-			customer_payment_details=[
-				frappe._dict(item_type="METAL"),
-				frappe._dict(item_type="STONE"),
-				frappe._dict(item_type="DIAMOND"),
-			]
-		)
-		eii_by_type = {
-			"METAL": frappe._dict(sales_type=[frappe._dict(sales_type="Outright")]),
-			"STONE": frappe._dict(sales_type=[frappe._dict(sales_type="Outright")]),
-			"DIAMOND": frappe._dict(sales_type=[frappe._dict(sales_type="Outwork")]),
-		}
-		with (
-			patch(f"{SI}.frappe.db.get_value", return_value="CPT-1"),
-			patch(
-				f"{SI}.frappe.get_doc",
-				side_effect=_get_doc_side_effect(cpt, eii_by_type),
-			),
-		):
-			result = si_events.get_allowed_item_types("CUST-1", "Outright")
+		result, _ = self._run(["METAL", "STONE", "DIAMOND"], ["METAL", "STONE"])
 		self.assertEqual(result, {"METAL", "STONE"})
+
+	def test_one_query_for_all_item_types_filtered_by_sales_type(self):
+		_, mock_get_all = self._run(["METAL", "STONE"], [])
+		mock_get_all.assert_called_once()
+		filters = mock_get_all.call_args.kwargs["filters"]
+		self.assertEqual(filters["parenttype"], "E Invoice Item")
+		self.assertEqual(filters["sales_type"], "Outright")
+		self.assertEqual(filters["parent"][0], "in")
+		self.assertEqual(set(filters["parent"][1]), {"METAL", "STONE"})
+
+	def test_no_payment_rows_skips_the_query(self):
+		result, mock_get_all = self._run([], ["METAL"])
+		self.assertEqual(result, set())
+		mock_get_all.assert_not_called()
 
 
 class TestSetGstDetails(_SIBase):
@@ -987,6 +1057,47 @@ class TestSetGstDetails(_SIBase):
 					si_events.set_gst_details(si)
 				self.assertEqual(si.taxes_and_charges, "TAX_TMPL")
 				self.assertEqual(si.items[0].item_tax_template, expected_template)
+
+	def test_hybrid_rows_get_gst_on_their_own_amount(self):
+		# Two rows at different rates: each row's GST amount is on its own value, not on
+		# the invoice total (which would give 3,000 x 1.5% and 3,000 x 2.5% = 45 / 75).
+		si = DummySalesInvoice(
+			sales_type="Hybrid",
+			company=KG_COMPANY,
+			total=3000.0,
+			items=[
+				StubItemRow(item_code="Gold Ring", amount=2800.0),
+				StubItemRow(item_code="Subcontracting Charges", amount=200.0),
+			],
+		)
+		rates = {
+			"GST 3% - KGJPL": [
+				frappe._dict(tax_type="Output Tax CGST - KGJPL", tax_rate=1.5),
+				frappe._dict(tax_type="Output Tax SGST - KGJPL", tax_rate=1.5),
+			],
+			"GST 5% - KGJPL": [
+				frappe._dict(tax_type="Output Tax CGST - KGJPL", tax_rate=2.5),
+				frappe._dict(tax_type="Output Tax SGST - KGJPL", tax_rate=2.5),
+				frappe._dict(tax_type="Output Tax CGST Refund - KGJPL", tax_rate=-2.5),
+			],
+		}
+
+		def get_all(doctype, filters=None, **kwargs):
+			if doctype == "Item Tax Template Detail":
+				return rates[filters["parent"]]
+			return []
+
+		with (
+			patch(f"{SI}.frappe.db.get_value", side_effect=["GJ", "GJ", "STC-TMPL"]),
+			patch(f"{SI}.frappe.get_all", side_effect=get_all),
+		):
+			si_events.set_gst_details(si)
+		ring, charge = si.items
+		self.assertEqual(ring.item_tax_template, "GST 3% - KGJPL")
+		self.assertEqual((ring.cgst_rate, ring.cgst_amount), (1.5, 42.0))
+		self.assertEqual(charge.item_tax_template, "GST 5% - KGJPL")
+		# The negative "Refund" line must not overwrite the 2.5% rate.
+		self.assertEqual((charge.cgst_rate, charge.cgst_amount), (2.5, 5.0))
 
 	def test_out_state_populates_igst_rates(self):
 		si = DummySalesInvoice(
@@ -1064,3 +1175,302 @@ class TestSetGstDetails(_SIBase):
 		self.assertEqual(si.items[0].gst_treatment, "Taxable")
 		self.assertEqual(si.items[0].cgst_rate, 1.5)
 		self.assertEqual(si.items[0].cgst_amount, 15.0)
+
+
+def _mc_qb_mock(rows):
+	"""``update_making_charges`` builds a longer chain than ``_qb_chain_mock`` covers.
+
+	Every method returns the same object so the whole
+	``from_ -> left_join -> on -> select -> where -> where -> limit -> run`` chain
+	resolves, whatever order it is called in.
+	"""
+	chain = MagicMock()
+	for method in (
+		"from_",
+		"left_join",
+		"on",
+		"select",
+		"where",
+		"limit",
+		"orderby",
+		"groupby",
+	):
+		getattr(chain, method).return_value = chain
+	chain.run.return_value = rows
+	chain.DocType.return_value = _QbExpr()
+	return chain
+
+
+class _QbExpr:
+	"""Stands in for a pypika field/criterion.
+
+	The query is assembled with real Python operators -- ``MCP.from_gold_rate <= rate``,
+	``(a) & (b)``, ``child.subcategory.isnull()`` -- so a bare MagicMock raises TypeError
+	on the first comparison, long before ``.run()``. Every operation returns self, so any
+	shape of expression collapses to one harmless object.
+	"""
+
+	def __getattr__(self, _name):
+		return self
+
+	def __call__(self, *_args, **_kwargs):
+		return self
+
+	def _self(self, *_args):
+		return self
+
+	__le__ = __ge__ = __lt__ = __gt__ = _self
+	__eq__ = __ne__ = _self
+	__and__ = __or__ = __rand__ = __ror__ = _self
+	__invert__ = _self
+	__hash__ = object.__hash__
+
+
+def _metal_row(**overrides):
+	"""A BOM Metal Detail row as the pricing block reads and writes it."""
+	fields = dict(
+		is_customer_item=0,
+		parentfield="metal_detail",
+		metal_type="Gold",
+		metal_touch="18K",
+		metal_purity=75.0,
+		quantity=10.0,
+		rate=0.0,
+		amount=0.0,
+		making_rate=0.0,
+		making_amount=0.0,
+		wastage_rate=0.0,
+		wastage_amount=0.0,
+		customer_metal_purity=0.0,
+		additional_net_weight=0.0,
+		fg_purchase_rate=0.0,
+		fg_purchase_amount=0.0,
+		finding_type=None,
+	)
+	fields.update(overrides)
+	row = SimpleNamespace(**fields)
+	row.get = lambda key, default=None: getattr(row, key, default)
+	return row
+
+
+class TestUpdateMakingChargesCustomerItem(_SIBase):
+	"""SOP §4: "Customer gold is sold at zero."
+
+	This function had NO test of any kind — the one test that referenced it patched it
+	out — which is how the caller came to overwrite its decision unnoticed. These two
+	classes are deliberately split: this one pins what the function DECIDES, the next
+	pins that the caller HONOURS it. A fake in the caller test is only honest while
+	this one holds it to the real contract.
+	"""
+
+	MC_ROW = {
+		"rate_per_gm": 500.0,
+		"rate_per_pc": 300.0,
+		"rate_per_gm_threshold": 2.0,
+		"wastage": 4.0,
+		"subcontracting_rate": 120.0,
+		"subcontracting_wastage": 2.0,
+		"wastage_per_pcs": 1.0,
+		"supplier_fg_purchase_rate": 0.0,
+	}
+
+	def _run(self, bom_row):
+		bom_doc = _bom(
+			customer="CUST-1",
+			company="Test Company",
+			metal_and_finding_weight=10.0,
+			metal_purity=75.0,
+			set_additional_rate=False,
+			total_diamond_weight=0,
+			total_diamond_weight_per_gram=0,
+			metal_detail=[bom_row],
+			finding_detail=[],
+		)
+		row = StubItemRow(item_code="Gold Ring")
+
+		def _get_value(doctype, name, fields=None, as_dict=False):
+			if doctype == "Item":
+				return frappe._dict(item_subcategory="Casual", setting_type="Close")
+			if doctype == "Customer":
+				return 2 if fields == "custom_precision_variable" else "External"
+			return None
+
+		with (
+			patch(f"{SI}.frappe.db.get_value", side_effect=_get_value),
+			patch(f"{SI}.frappe.qb", _mc_qb_mock([self.MC_ROW])),
+		):
+			si_events.update_making_charges(row, bom_doc, bom_row, 6000.0)
+		return bom_row
+
+	def test_a_customer_row_is_priced_at_zero(self):
+		"""The metal is the customer's. It is not sold to them."""
+		row = self._run(_metal_row(is_customer_item=1))
+		self.assertEqual(row.rate, 0)
+
+	def test_a_customer_row_still_bills_the_subcontracting_charge(self):
+		"""Zero metal does NOT mean zero invoice — the making charge is GK's to bill."""
+		row = self._run(_metal_row(is_customer_item=1))
+		self.assertEqual(row.making_rate, self.MC_ROW["subcontracting_rate"])
+		self.assertEqual(
+			row.making_amount, self.MC_ROW["subcontracting_rate"] * row.quantity
+		)
+		self.assertEqual(row.wastage_rate, self.MC_ROW["subcontracting_wastage"])
+
+	def test_a_company_row_is_not_zeroed(self):
+		"""Guard the guard: company metal keeps its own making rate, not zero."""
+		row = self._run(_metal_row(is_customer_item=0, quantity=10.0))
+		self.assertEqual(row.making_rate, self.MC_ROW["rate_per_gm"])
+		self.assertEqual(row.wastage_rate, self.MC_ROW["wastage"])
+
+
+class TestCustomerMetalIsNotRepricedByTheInvoice(_SIBase):
+	"""The defect: the caller overwrote the zero two lines after asking for it.
+
+	``before_validate`` called ``update_making_charges`` -- which sets ``rate = 0`` for a
+	customer row -- and then unconditionally recomputed ``rate`` from the customer's metal
+	purity and the full gold rate, and ``amount`` from that. ``bom_doc.save()`` persisted
+	it, so the stored BOM carried the customer's own metal at full value and
+	``total_metal_amount`` summed it in.
+
+	NOT an over-billing defect today, and the distinction is worth stating precisely:
+	``row_s.rate`` is built from the STORED ``total_bom_amount``, and nothing recomputes
+	that on save -- ``doc_events/bom.py:validate`` returns early for any BOM that is not a
+	Quotation, and ``set_bom_rate`` is commented out. So the corrupted rows never reached
+	the invoice total. They are inconsistent with ``total_bom_amount`` and with the
+	Delivery Note e-invoice breakup, which skips ``is_customer_item`` rows -- and the
+	moment anything recomputes the total from the rows, it becomes real money.
+
+	``update_making_charges`` is faked here so the assertions isolate the CALLER. The fake
+	reproduces only the one line that matters, and ``TestUpdateMakingChargesCustomerItem``
+	above is what keeps that faithful.
+	"""
+
+	GOLD_RATE_WITH_GST = 6180.0
+	GST = 3
+	CUSTOMER_PURITY = 75.0
+
+	def _run(self, rows):
+		bom_doc = _bom(
+			customer="CUST-1",
+			company="Test Company",
+			metal_detail=rows,
+			finding_detail=[],
+			total_metal_amount=0,
+			total_finding_amount=0,
+			total_wastage_amount=0,
+			name="BOM-1",
+		)
+		bom_doc.save = MagicMock()
+		si = DummySalesInvoice(
+			company="Test Company",
+			gold_rate_with_gst=self.GOLD_RATE_WITH_GST,
+			items=[StubItemRow(bom="BOM-1", item_code="Gold Ring")],
+		)
+
+		def _get_value(doctype, name, fields=None, as_dict=False):
+			if doctype == "Customer":
+				# Two different reads: customer_group gates the pricing block,
+				# custom_precision_variable is handed to round() and must be an int.
+				return 2 if fields == "custom_precision_variable" else "External"
+			if doctype == "Metal Criteria":
+				return self.CUSTOMER_PURITY
+			return None
+
+		def _fake_making_charges(row_s, bom, bom_row, gold_rate):
+			# The one line of the real function these assertions depend on --
+			# see TestUpdateMakingChargesCustomerItem.
+			if bom_row.is_customer_item:
+				bom_row.rate = 0
+
+		with (
+			patch(f"{SI}.frappe.db.get_value", side_effect=_get_value),
+			patch(f"{SI}.frappe.get_doc", return_value=bom_doc),
+			patch(f"{SI}.frappe.db.get_single_value", return_value=self.GST),
+			patch(f"{SI}.update_making_charges", side_effect=_fake_making_charges),
+			patch(f"{SI}.update_income_account"),
+			patch(f"{SI}.update_si_data"),
+			patch(f"{SI}.update_payment_terms"),
+		):
+			si_events.before_validate(si, None)
+		return bom_doc
+
+	#: What the unguarded code produced: purity x gold rate, GST-adjusted.
+	def _full_rate(self):
+		return round(
+			(self.CUSTOMER_PURITY * self.GOLD_RATE_WITH_GST) / (100 + self.GST), 2
+		)
+
+	def test_the_customer_row_keeps_the_zero_it_was_given(self):
+		customer_row = _metal_row(is_customer_item=1, quantity=10.0)
+		self._run([customer_row])
+
+		self.assertNotEqual(
+			customer_row.rate,
+			self._full_rate(),
+			msg="the customer's own metal was repriced at the full gold rate",
+		)
+		self.assertEqual(customer_row.rate, 0)
+
+	def test_the_customer_row_amount_is_zero_not_stale(self):
+		"""``update_making_charges`` sets only ``rate``; a stale ``amount`` would survive."""
+		customer_row = _metal_row(is_customer_item=1, quantity=10.0, amount=99999.0)
+		self._run([customer_row])
+
+		self.assertEqual(customer_row.amount, 0)
+		self.assertEqual(customer_row.wastage_amount, 0)
+
+	def test_a_company_row_is_still_priced_normally(self):
+		"""The other half. Zeroing everything would be just as wrong."""
+		company_row = _metal_row(is_customer_item=0, quantity=10.0)
+		self._run([company_row])
+
+		self.assertEqual(company_row.rate, self._full_rate())
+		self.assertEqual(
+			company_row.amount, round(self._full_rate() * 10.0, 2)
+		)
+
+	def test_total_metal_amount_excludes_the_customers_metal(self):
+		"""The figure that gets persisted, and the one a later recompute would read."""
+		customer_row = _metal_row(is_customer_item=1, quantity=10.0)
+		company_row = _metal_row(is_customer_item=0, quantity=4.0)
+		bom_doc = self._run([customer_row, company_row])
+
+		self.assertEqual(
+			bom_doc.total_metal_amount,
+			round(self._full_rate() * 4.0, 2),
+			msg="total_metal_amount included metal the customer supplied",
+		)
+
+
+class TestGetCustomerMetalPurity(IntegrationTestCase):
+	"""The Metal Criteria lookup is a bound filter, and a missing row names the item row."""
+
+	def _row(self):
+		return SimpleNamespace(metal_type="Gold", metal_touch="18K")
+
+	def test_returns_purity_and_filters_by_customer_type_and_touch(self):
+		with patch(f"{SI}.frappe.db.get_value", return_value=75.0) as get_value:
+			purity = si_events._get_customer_metal_purity(
+				"CUST-1", self._row(), SimpleNamespace(idx=3)
+			)
+
+		self.assertEqual(purity, 75.0)
+		get_value.assert_called_once_with(
+			"Metal Criteria",
+			{"parent": "CUST-1", "metal_type": "Gold", "metal_touch": "18K"},
+			"metal_purity",
+		)
+
+	def test_missing_criteria_throws_naming_the_row(self):
+		with (
+			patch(f"{SI}.frappe.db.get_value", return_value=None),
+			patch(f"{SI}.frappe.throw", side_effect=frappe.ValidationError) as throw,
+		):
+			with self.assertRaises(frappe.ValidationError):
+				si_events._get_customer_metal_purity(
+					"CUST-1", self._row(), SimpleNamespace(idx=3)
+				)
+
+		message = throw.call_args[0][0]
+		self.assertIn("3", message)
+		self.assertIn("CUST-1", message)

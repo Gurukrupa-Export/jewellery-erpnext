@@ -24,6 +24,18 @@ class GemstoneConversion(Document):
 		self.validate_target_item()
 
 	def on_submit(self):
+		# A Resize mints the conversion Repack and then a Material Transfer after the
+		# Repack's Bins. Take both counters first; with per-type naming the transfer's
+		# would otherwise be taken while Bins are held.
+		from jewellery_erpnext.jewellery_erpnext.lock_order import (
+			preallocate_series_for_docs,
+			series_stubs,
+		)
+
+		minted = ["Repack-Gemstone Conversion"]
+		if self.conversion_type == "Resize":
+			minted.append("Material Transfer")
+		preallocate_series_for_docs(*series_stubs(self.company, *minted))
 		make_gemstone_stock_entry(self)
 		if self.conversion_type == "Resize":
 			make_target_item_transfer_stock_entry(self)
@@ -723,10 +735,14 @@ def _gemstone_size_value(size, item_code):
 	return value
 
 
-def _get_item_attributes(item_code):
-	"""{attribute: attribute_value} of an item's variant attributes; {} when it has
-	none (JSON_OBJECTAGG then yields NULL, which json.loads cannot read)."""
-	rows = frappe.db.sql(
+def _variant_attributes(item_code):
+	"""{attribute: attribute_value} for ``item_code``'s variant attributes.
+
+	JSON_OBJECTAGG without GROUP BY always returns exactly one row, but its value is
+	NULL for an item with no variant attributes, which json.loads(None) used to turn
+	into a bare TypeError.
+	"""
+	final_dict = frappe.db.sql(
 		"""
 		SELECT
 			JSON_OBJECTAGG(attribute, attribute_value) AS final_dict
@@ -735,13 +751,17 @@ def _get_item_attributes(item_code):
 		""",
 		(item_code,),
 		as_dict=True,
-	)
-	final_dict = rows[0]["final_dict"] if rows else None
-	return json.loads(final_dict) if final_dict else {}
+	)[0]["final_dict"]
+	if not final_dict:
+		frappe.throw(
+			_("Item {0} has no variant attributes to compare.").format(item_code),
+			title=_("Variant Attributes Missing"),
+		)
+	return json.loads(final_dict)
 
 
 def validate_gemstone_item(self):
-	src_item = _get_item_attributes(self.g_source_item)
+	src_item = _variant_attributes(self.g_source_item)
 	s_gemstone_size = _gemstone_size_value(
 		src_item.get("Gemstone Size"), self.g_source_item
 	)
@@ -755,7 +775,7 @@ def validate_gemstone_item(self):
 		if target_row.item_code == self.g_loss_item:
 			continue
 
-		item = _get_item_attributes(target_row.item_code)
+		item = _variant_attributes(target_row.item_code)
 
 		if len(src_item) != len(item):
 			frappe.throw(f"Item Missmatch {target_row.item_code}")

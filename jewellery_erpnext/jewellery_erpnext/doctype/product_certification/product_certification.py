@@ -30,6 +30,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.product_certification.doc_event
 	create_po,
 	earring_units,
 	process_fire_assy_xrf_submit,
+	stamp_rows_from_batches,
 	update_bom_details,
 	validate_po_configuration,
 )
@@ -167,6 +168,7 @@ class ProductCertification(Document):
 			frappe.throw(_("Please set warehouse for selected supplier"))
 
 		self._normalise_sample_names()
+		self._normalise_blank_identity_fields()
 		self.validate_duplicate_product_rows()
 		self.validate_unique_sample_name()
 		self.validate_serial_warehouse_department()
@@ -231,13 +233,10 @@ class ProductCertification(Document):
 	def _normalise_sample_names(self):
 		"""A blank Sample Name is stored as NULL, never as "".
 
-		``receive_status.stored_identity`` reads the column raw while ``match_identity``
-		normalises a blank to ``None`` -- an asymmetry that is deliberate and documented
-		there. ``sample_name`` is the first field in that tuple an operator routinely types
-		into and clears, and a cleared cell arrives as ``""``; the grid's own CSV round trip
-		is worse, writing ``value || ""`` into every row. Pinning every blank to NULL keeps
-		the stored side on one value, so probe and stored agree on legacy rows (NULL from the
-		ALTER TABLE) and on new ones alike.
+		``sample_name`` is the field in the identity tuple an operator routinely types into and
+		clears, and a cleared cell arrives as ``""``; the grid's own CSV round trip is worse,
+		writing ``value || ""`` into every row. Pinning every blank to NULL keeps the stored
+		side on one value (``_normalise_blank_identity_fields`` does the same for the rest).
 
 		Stripping is not cosmetic either -- ``_slip_key`` is an exact match, so " S1" and
 		"S1" would otherwise be two groups and two exploded trios.
@@ -246,6 +245,20 @@ class ProductCertification(Document):
 			row.sample_name = (row.get("sample_name") or "").strip() or None
 		for row in self.exploded_product_details:
 			row.sample_name = (row.get("sample_name") or "").strip() or None
+
+	def _normalise_blank_identity_fields(self):
+		"""Blank Serial No / Work Order / Order / Tree No on Product Details are stored as NULL.
+
+		A cleared Link cell arrives as ``""``. CRT-2026-00179 row 1 was first filled from a
+		serial and then turned into a tree row; its Serial No was saved as ``""`` while every
+		scanned tree row has NULL. ``stored_identity`` now treats both as blank, but storing one
+		value keeps the column clean for every other reader too.
+		"""
+		fields = [f for f in MATCH_FIELDS if f not in ("item_code", "sample_name")]
+		for row in self.product_details:
+			for field in fields:
+				if row.get(field) == "":
+					row.set(field, None)
 
 	def validate_unique_sample_name(self):
 		"""A Sample Name identifies one physical assay sample, so it may appear on exactly
@@ -536,9 +549,8 @@ class ProductCertification(Document):
 		# identity of a Product Details row, as validate_items defines it" -- sharing it is
 		# what stops the two drifting apart.
 		#
-		# The stored side is deliberately NOT normalised: the filter this replaces sent a
-		# blank as None, which the query builder turns into IS NULL, so a stored "" never
-		# matched a blank row. Comparing raw values keeps that distinction.
+		# The stored side is normalised the same way (stored_identity): an Issue row that
+		# stored a cleared Serial No as "" must still match its own Receive row.
 		issued = {
 			stored_identity(issue_row)
 			for issue_row in frappe.get_all(
@@ -1782,9 +1794,9 @@ def _issue_rows_by_batch(base_row, warehouse, qty, taken, posting_date=None, pos
 
 	Same batches, same quantities, same FIFO order as the picker was already choosing; they
 	are just resolved here, up front, so each one gets its own visible row. ``inventory_type``
-	is deliberately left as the caller set it: the receipt side reads its own value from the
-	exploded rows, so stamping per-batch ownership here alone would put the two sides of one
-	certification into disagreement.
+	is not set here: ``create_stock_entry`` books every row under its batch's owner once the
+	table is built (``stamp_rows_from_batches``), and the receipt side does the same for the
+	batches it draws back, so both sides of one certification agree.
 
 	``taken`` is shared across the document so two rows of the same item cannot both spend
 	the same batch. Returns ``[base_row]`` unchanged for a serialised or non-batched item, or
@@ -2016,7 +2028,9 @@ def create_stock_entry(doc):
 						"t_warehouse": supplier_wh
 						if doc.type == "Issue"
 						else s_warehouse,
-						"Inventory_type": "Regular Stock",
+						# No inventory_type: the piece's lane comes from its serial's last receipt
+						# (serial_ownership.stamp_serial_row_ownership). The "Inventory_type" key
+						# that sat here was capitalised, so it never reached the row anyway.
 						"reference_doctype": "Serial No",
 						"reference_docname": row.serial_no,
 						"serial_and_batch_bundle": None,
@@ -2044,6 +2058,9 @@ def create_stock_entry(doc):
 			frappe.throw(_("No item found for Repack"))
 		se_doc.flags.throw_batch_error = True
 		se_doc.inventory_type = "Regular Stock"
+		# This entry is auto_created, so update_batches never copies a batch's owner onto its
+		# row: a customer's batch would otherwise be issued as "Regular Stock".
+		stamp_rows_from_batches(se_doc.items)
 		se_doc.save()
 		se_doc.submit()
 		frappe.msgprint(_("Stock Entry created"))
@@ -2474,7 +2491,6 @@ def get_stock_item_against_mwo(
 				"qty": qty,
 				"s_warehouse": item_s_warehouse,
 				"t_warehouse": t_warehouse,
-				"Inventory_type": "Regular Stock",
 				"reference_doctype": "Manufacturing Work Order"
 				if row.manufacturing_work_order
 				else "Parent Manufacturing Order",
@@ -2614,7 +2630,6 @@ def get_stock_item_against_mwo(
 				"qty": qty,
 				"s_warehouse": item.t_warehouse,  # Issue's target becomes Receive's source
 				"t_warehouse": s_warehouse,  # Department warehouse as target for receive
-				"Inventory_type": "Regular Stock",
 				# Mirror the Issue line's own reference so the next partial receipt can
 				# match its outstanding on the same key. Falls back to the exploded row
 				# for legacy Issue entries that carry no reference.

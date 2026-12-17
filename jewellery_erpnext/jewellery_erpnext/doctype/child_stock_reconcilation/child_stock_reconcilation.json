@@ -1,6 +1,6 @@
 {
  "actions": [],
- "autoname": "hash",
+ "autoname": "naming_series:",
  "creation": "2024-04-22 13:29:08.001760",
  "default_view": "List",
  "description": "This tool helps you to update or fix the quantity and valuation of stock in the system. It is typically used to synchronise the system values and what actually exists in your warehouses.",
@@ -10,6 +10,7 @@
  "field_order": [
   "naming_series",
   "stock_reconcillation",
+  "stock_reconciliation_status",
   "company",
   "purpose",
   "col1",
@@ -47,7 +48,7 @@
    "fieldtype": "Select",
    "label": "Series",
    "no_copy": 1,
-   "options": "MAT-RECO-.YYYY.-",
+   "options": "MAT-CRECO-.YYYY.-",
    "print_hide": 1,
    "reqd": 1,
    "set_only_once": 1
@@ -57,6 +58,17 @@
    "fieldtype": "Link",
    "label": "Stock Reconcillation",
    "options": "Stock Reconciliation"
+  },
+  {
+   "allow_on_submit": 1,
+   "description": "Status of the linked Stock Reconciliation, kept in step with it.",
+   "fieldname": "stock_reconciliation_status",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Stock Reconciliation Status",
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fetch_from": "stock_reconcillation.company",
@@ -237,7 +249,7 @@
    "default": "0",
    "fieldname": "main_slip",
    "fieldtype": "Check",
-   "label": "Main Slip"
+   "label": "Employee Raw Material"
   },
   {
    "fieldname": "scan_barcode_manufacturing_work_order",
@@ -250,11 +262,11 @@
  "icon": "fa fa-upload-alt",
  "is_submittable": 1,
  "links": [],
- "modified": "2026-05-30 11:30:06.638047",
+ "modified": "2026-12-15 12:00:00.000000",
  "modified_by": "shubham_k@gkexport.com",
  "module": "Jewellery Erpnext",
  "name": "Child Stock Reconcilation",
- "naming_rule": "Random",
+ "naming_rule": "By \"Naming Series\" field",
  "owner": "Administrator",
  "permissions": [
   {

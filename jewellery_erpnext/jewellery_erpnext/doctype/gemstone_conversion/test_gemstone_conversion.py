@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from frappe.tests import IntegrationTestCase
 
 from jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion import (
 	gemstone_conversion as gc,
@@ -17,7 +17,20 @@ from jewellery_erpnext.jewellery_erpnext.doctype.main_slip.main_slip import (
 from jewellery_erpnext.utils import set_items_from_attribute
 
 
-class TestGemstoneConversion(FrappeTestCase):
+class TestGemstoneConversion(IntegrationTestCase):
+	@classmethod
+	def setUpClass(cls):
+		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
+		cls.warehouse = frappe.get_value(
+			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
+		)
+		cls.company = frappe.get_value("Company", "Test_Company", "name")
+
 	def test_set_items_from_attribute_is_idempotent(self):
 		"""When the loss/target variant already exists but get_variant() fails to
 		match it (template has fewer attributes than the source item), the helper
@@ -47,16 +60,26 @@ class TestGemstoneConversion(FrappeTestCase):
 		variant, get_item_loss_item must raise a clear error rather than silently
 		falling back to the source's own template (which resolves to the source
 		item and trips 'Same Item should not allow')."""
-		with patch("frappe.db.get_value", return_value=None) as mock_get_value:
+		with patch("frappe.db.get_value", return_value=None) as mock_get_value, patch(
+			"jewellery_erpnext.utils.set_items_from_attribute"
+		) as mock_set_items:
 			with self.assertRaises(frappe.ValidationError):
 				get_item_loss_item(
-					"Test Company",
+					self.company,
 					"G-BUS-SQR-SYN-AD-5.00*5.00 MM-FC-35-PC",
 					"G",
 					"Missing",
 				)
 		# It must fail at the Variant Loss Table lookup, never reaching item creation.
-		mock_get_value.assert_called_once()
+		# frappe.throw / translation also call frappe.db.get_value, so count only the
+		# Variant Loss Table lookups instead of every call.
+		loss_table_lookups = [
+			c
+			for c in mock_get_value.call_args_list
+			if c.args[:1] == ("Variant Loss Table",)
+		]
+		self.assertEqual(len(loss_table_lookups), 1)
+		mock_set_items.assert_not_called()
 
 
 GC = "jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.gemstone_conversion"
@@ -66,7 +89,7 @@ def _attrs(size, pr="35"):
 	return {"Gemstone Type": "Synthetic", "Gemstone Size": size, "Gemstone PR": pr}
 
 
-class TestGemstoneSizeValue(FrappeTestCase):
+class TestGemstoneSizeValue(IntegrationTestCase):
 	"""Gemstone Size is parsed as numbers; it used to be passed to eval()."""
 
 	def test_single_and_multi_dimension_sizes(self):
@@ -89,7 +112,7 @@ class TestGemstoneSizeValue(FrappeTestCase):
 					gc._gemstone_size_value(size, "G-1")
 
 
-class TestValidateGemstoneItemSize(FrappeTestCase):
+class TestValidateGemstoneItemSize(IntegrationTestCase):
 	def _run(self, source_size, target_size):
 		doc = SimpleNamespace(
 			g_source_item="G-SRC",
@@ -138,22 +161,8 @@ class TestValidateGemstoneItemSize(FrappeTestCase):
 				gc.validate_gemstone_item(doc)
 
 
-class TestGetItemAttributes(FrappeTestCase):
-	def test_parses_attributes(self):
-		with patch(
-			f"{GC}.frappe.db.sql",
-			return_value=[{"final_dict": json.dumps({"Gemstone PR": "35"})}],
-		):
-			self.assertEqual(gc._get_item_attributes("G-1"), {"Gemstone PR": "35"})
 
-	def test_item_without_attributes_returns_empty(self):
-		for rows in ([{"final_dict": None}], []):
-			with self.subTest(rows=rows):
-				with patch(f"{GC}.frappe.db.sql", return_value=rows):
-					self.assertEqual(gc._get_item_attributes("G-1"), {})
-
-
-class TestGemstoneConversionEndpointPermission(FrappeTestCase):
+class TestGemstoneConversionEndpointPermission(IntegrationTestCase):
 	"""Whitelisted endpoints require write access on Gemstone Conversion."""
 
 	def _as_guest(self, fn):

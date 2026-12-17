@@ -53,7 +53,7 @@ class SketchOrder(Document):
 			setattr(s, count_field, len(self.get(source_field, [])))
 
 		label = "Hold" if count_field == "hold" else "Rejected"
-		frappe.msgprint(_(f"{label} Image is approved"))
+		frappe.msgprint(_("{0} Image is approved").format(_(label)))
 
 	def on_submit(self):
 		self.make_items()
@@ -136,17 +136,21 @@ def populate_child_table(self):
 		for j in designer_with_approved_qty:
 			if j["designer"] in designer:
 				continue
+			designer_name = None
 			for k in range(j["qty"]):
 				count = check_count(self, j["designer"])
 				if count == j["qty"]:
 					continue
+				# Same designer on every iteration: read the name once, not once per row.
+				if designer_name is None:
+					designer_name = frappe.db.get_value(
+						"Employee", j["designer"], "employee_name"
+					)
 				self.append(
 					"final_sketch_approval_cmo",
 					{
 						"designer": j["designer"],
-						"designer_name": frappe.db.get_value(
-							"Employee", j["designer"], "employee_name"
-						),
+						"designer_name": designer_name,
 						"category": self.category,
 					},
 				)
