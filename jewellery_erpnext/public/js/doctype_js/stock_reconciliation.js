@@ -533,10 +533,26 @@ async function sr_get_child_quantities(frm) {
 		return;
 	}
 	const key = (row) => (by_work_order ? row.custom_manufacturing_work_order : row.item_code) || "";
+	// This reconciliation's side from Items now, as the server does on save, so the differences
+	// are right before saving (items added since the last save would otherwise show 0 here).
+	const own = {};
+	(frm.doc.items || []).forEach((row) => {
+		const k = by_work_order ? row.custom_manufacturing_work_order : row.item_code;
+		if (!k) return;
+		own[k] = own[k] || { row, qty: 0, gross_weight: 0 };
+		own[k].qty += flt(row.qty);
+		own[k].gross_weight += flt(row.custom_gross_weight);
+	});
+	const set_own = (row, k) => {
+		row.currenty_qty = own[k] ? flt(own[k].qty, SR_PRECISION) : 0;
+		row.gross_weight_in_stock_reconciliation = own[k] ? flt(own[k].gross_weight, SR_PRECISION) : 0;
+	};
 	const seen = new Set();
 	(frm.doc.custom_stock_comparison || []).forEach((row) => {
-		const total = totals[key(row)];
-		if (key(row)) seen.add(key(row));
+		const k = key(row);
+		const total = totals[k];
+		if (k) seen.add(k);
+		set_own(row, k);
 		// A row the children did not count gets 0 on their side.
 		row.qty = total ? flt(total.qty) : 0;
 		row.custom_gross_weight = total ? flt(total.gross_weight) : 0;
@@ -546,19 +562,20 @@ async function sr_get_child_quantities(frm) {
 			row.valuation_rate = row.valuation_rate || total.valuation_rate;
 		}
 	});
-	// Counted by a child but not in this reconciliation: a new row with 0 on this side.
-	Object.entries(totals).forEach(([k, total]) => {
-		if (seen.has(k)) return;
+	// Keys not in the table yet: counted by a child and / or in Items.
+	const add_row = (k, total, item) => {
 		const row = frm.add_child("custom_stock_comparison");
-		row.item_code = total.item_code;
-		row.warehouse = total.warehouse;
-		row.valuation_rate = total.valuation_rate;
-		if (by_work_order) row.custom_manufacturing_work_order = total.manufacturing_work_order || k;
-		row.qty = flt(total.qty);
-		row.custom_gross_weight = flt(total.gross_weight);
-		row.currenty_qty = 0;
-		row.gross_weight_in_stock_reconciliation = 0;
-	});
+		row.item_code = total?.item_code || item?.item_code;
+		row.warehouse = total?.warehouse || item?.warehouse;
+		row.valuation_rate = total?.valuation_rate || item?.valuation_rate;
+		if (by_work_order) row.custom_manufacturing_work_order = k;
+		row.qty = total ? flt(total.qty) : 0;
+		row.custom_gross_weight = total ? flt(total.gross_weight) : 0;
+		set_own(row, k);
+		seen.add(k);
+	};
+	Object.entries(totals).forEach(([k, total]) => !seen.has(k) && add_row(k, total, own[k]?.row));
+	Object.keys(own).forEach((k) => !seen.has(k) && add_row(k, null, own[k].row));
 	frm.refresh_field("custom_stock_comparison");
 	await sr_recalculate(frm);
 	frm.dirty();

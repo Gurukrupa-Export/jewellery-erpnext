@@ -236,23 +236,58 @@ def _comparison_key(row, by_work_order, work_order_field):
 	return cstr(row.get(work_order_field) if by_work_order else row.get("item_code"))
 
 
+def _saved_state(doc):
+	get_before = getattr(doc, "get_doc_before_save", None)
+	before = get_before() if get_before else None
+	return before.get("workflow_state") if before else None
+
+
+def _comparison_editable(doc):
+	"""A draft whose saved state is not Send For Approval: its comparison may still change. Once
+	sent, the comparison stays as it was sent (not rewritten on a save during approval or on
+	Approve)."""
+	return cint(doc.get("docstatus")) == 0 and _saved_state(doc) != APPROVAL_STATE
+
+
+def _has_child_reconciliations(name):
+	return bool(
+		name
+		and frappe.get_all(
+			CHILD_RECONCILIATION,
+			filters={"stock_reconcillation": name, "docstatus": ["!=", 2]},
+			pluck="name",
+			limit=1,
+		)
+	)
+
+
+def reset_apply_workflow(doc):
+	"""validate, before the site's "Adjust Qty" Server Script (a Before Save script runs after the
+	validate hooks): an ordinary draft save starts from 0 so that script derives the flag from the
+	current comparison (it only ever sets 1). Without this, the rows the save adds before any child
+	is counted flagged every reconciliation for approval for good, and the direct Submit
+	(custom_apply_workflow == 0) was gone even once the counts matched. Not reset on the save that
+	moves the draft to another state, so the flag that allowed the transition is kept."""
+	if not doc.meta.has_field("custom_apply_workflow") or not _comparison_editable(doc):
+		return
+	if cstr(doc.get("workflow_state")) != cstr(_saved_state(doc) or doc.get("workflow_state")):
+		return
+	doc.custom_apply_workflow = 0
+
+
 def sync_comparison_from_items(doc):
 	"""validate: Stock Comparison takes this reconciliation's own quantities from Items (Quantity
 	in Stock Reconciliation, its gross weight). New keys get a row; a row whose key left Items
 	gets 0, and is dropped when the children counted nothing for it either. The children's side
 	(qty, custom_gross_weight) and Qty to Adjust are never touched here.
 
-	Only while the reconciliation is editable: a draft whose saved state is not Send For Approval
-	(so the Draft -> Send For Approval save still copies the final Items). Once sent, the
-	comparison stays as it was sent -- an older document whose comparison was built before its
-	Items changed is not rewritten on Approve or on a save during approval."""
-	if not doc.meta.has_field("custom_stock_comparison"):
+	Only while the comparison is editable (``_comparison_editable``: the Draft -> Send For
+	Approval save still copies the final Items) and only once the reconciliation has a Child Stock
+	Reconcilation: without one there is nothing to compare, and rows with nothing counted would
+	read as differences (the "Adjust Qty" Server Script would then send it for approval)."""
+	if not doc.meta.has_field("custom_stock_comparison") or not _comparison_editable(doc):
 		return
-	if cint(doc.get("docstatus")) != 0:
-		return
-	get_before = getattr(doc, "get_doc_before_save", None)
-	before = get_before() if get_before else None
-	if before and before.get("workflow_state") == APPROVAL_STATE:
+	if not _has_child_reconciliations(doc.get("name")):
 		return
 	items = doc.get("items") or []
 	by_work_order = _comparison_by_work_order(items)
@@ -339,7 +374,9 @@ def get_child_reconciliation_totals(stock_reconciliation, by_work_order=0):
 		"Stock Reconciliation", "read", doc=stock_reconciliation, throw=True
 	)
 	by_work_order = cint(by_work_order)
-	children = frappe.get_all(
+	# get_list: only the children the user may read (the old button opened each with
+	# frappe.client.get, which checks it).
+	children = frappe.get_list(
 		CHILD_RECONCILIATION,
 		filters={"stock_reconcillation": stock_reconciliation, "docstatus": ["!=", 2]},
 		pluck="name",
@@ -399,6 +436,11 @@ def purity_difference_summary(rows):
 			if cstr(attr.attribute_value).strip():
 				touch[attr.parent] = cstr(attr.attribute_value).strip()
 	items = bulk_map("Item", codes, ["item_group", "stock_uom"]) if codes else {}
+	# Alloy is never counted as metal (as for pure weight): an Alloy item with a Metal Touch stays
+	# under its item group, not in that purity's row with the gold.
+	for code in list(touch):
+		if (items.get(code) or {}).get("item_group") in NO_PURE_WEIGHT_GROUPS:
+			del touch[code]
 
 	totals = {}
 	for row in rows:
@@ -479,6 +521,7 @@ def set_reconciliation_summaries(self, method=None):
 	(``sync_comparison_from_items``); the children's side comes from "Get Child Stock
 	Reconcilliation". The positive / negative difference is also summarised per purity."""
 	items = self.get("items") or []
+	reset_apply_workflow(self)
 	sync_comparison_from_items(self)
 	comparison = self.get("custom_stock_comparison") or []
 	purities = purity_items(

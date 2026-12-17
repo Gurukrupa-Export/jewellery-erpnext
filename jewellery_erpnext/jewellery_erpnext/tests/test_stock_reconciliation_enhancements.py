@@ -2165,6 +2165,12 @@ class TestSyncComparisonFromItems(_Base):
 	"""On save, Stock Comparison takes this reconciliation's own quantities from Items; the
 	children's side (qty) is kept."""
 
+	def setUp(self):
+		super().setUp()
+		self.stack.enter_context(
+			patch.object(sr, "_has_child_reconciliations", return_value=True)
+		)
+
 	@staticmethod
 	def _doc(items, comparison, fields=("custom_stock_comparison",)):
 		return _Doc(meta=_Meta(fields), items=items, custom_stock_comparison=comparison)
@@ -2346,6 +2352,8 @@ class TestChildReconciliationTotals(_Base):
 			}
 		)
 		self.stack.enter_context(patch.object(frappe, "get_all", side_effect=stub))
+		# children through get_list (permission-checked), their rows through get_all
+		self.stack.enter_context(patch.object(frappe, "get_list", side_effect=stub))
 		self.stack.enter_context(
 			patch.object(frappe, "has_permission", return_value=True)
 		)
@@ -2480,3 +2488,173 @@ class TestPurityDifferenceWiring(_Base):
 		)
 		with open(os.path.join(root, "create_test_data.py")) as f:
 			self.assertIn("add_stock_reconciliation_purity_difference", f.read())
+
+
+class TestComparisonOnlyWithChildren(_Base):
+	def test_no_child_no_rows(self):
+		doc = _Doc(
+			meta=_Meta(("custom_stock_comparison",)),
+			name="MAT-RECO-1",
+			items=[_row(item_code="A", qty=5)],
+			custom_stock_comparison=[],
+		)
+		self.stack.enter_context(
+			patch.object(sr, "_has_child_reconciliations", return_value=False)
+		)
+		sr.sync_comparison_from_items(doc)
+		# nothing to compare: no rows that would read as differences (and flag it for approval)
+		self.assertEqual(doc.custom_stock_comparison, [])
+
+
+class TestResetApplyWorkflow(_Base):
+	"""custom_apply_workflow is re-derived by the site's "Adjust Qty" script on every ordinary
+	draft save (it only ever sets 1), so a matching count can be submitted directly again."""
+
+	@staticmethod
+	def _doc(state, saved_state, docstatus=0, fields=("custom_apply_workflow",)):
+		doc = _Doc(
+			meta=_Meta(fields),
+			workflow_state=state,
+			docstatus=docstatus,
+			custom_apply_workflow=1,
+		)
+		doc.get_doc_before_save = (
+			lambda: _Doc(workflow_state=saved_state) if saved_state else None
+		)
+		return doc
+
+	def test_an_ordinary_draft_save_starts_from_zero(self):
+		doc = self._doc("Draft", "Draft")
+		sr.reset_apply_workflow(doc)
+		self.assertEqual(doc.custom_apply_workflow, 0)
+
+	def test_a_new_draft_starts_from_zero(self):
+		doc = self._doc("Draft", None)
+		sr.reset_apply_workflow(doc)
+		self.assertEqual(doc.custom_apply_workflow, 0)
+
+	def test_the_send_for_approval_save_keeps_the_flag(self):
+		# the flag allowed this transition; Approve needs it to stay 1
+		doc = self._doc("Send For Approval", "Draft")
+		sr.reset_apply_workflow(doc)
+		self.assertEqual(doc.custom_apply_workflow, 1)
+
+	def test_kept_while_waiting_for_approval(self):
+		doc = self._doc("Send For Approval", "Send For Approval")
+		sr.reset_apply_workflow(doc)
+		self.assertEqual(doc.custom_apply_workflow, 1)
+
+	def test_kept_on_approve_and_without_the_field(self):
+		for doc in (
+			self._doc("Submitted", "Send For Approval", docstatus=1),
+			self._doc("Draft", "Draft", fields=()),
+		):
+			sr.reset_apply_workflow(doc)
+			self.assertEqual(doc.custom_apply_workflow, 1)
+
+
+class TestAlloyNeverUnderAMetalPurity(_Base):
+	def test_alloy_with_a_metal_touch_stays_under_alloy(self):
+		touch = [
+			_row(parent="AL-18", attribute_value="18KT"),
+			_row(parent="G-18", attribute_value="18KT"),
+		]
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll({"Item Variant Attribute": lambda kw: touch}),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"bulk_map",
+				return_value={
+					"AL-18": {"item_group": "Alloy", "stock_uom": "Gram"},
+					"G-18": {"item_group": "Metal - V", "stock_uom": "Gram"},
+				},
+			)
+		)
+		summary = sr.purity_difference_summary(
+			[_row(item_code="AL-18", diff_qty=1.0), _row(item_code="G-18", diff_qty=2.0)]
+		)
+		self.assertEqual(
+			[(r["purity"], r["positive_difference_qty"]) for r in summary],
+			[("18KT", 2.0), ("Alloy", 1.0)],
+		)
+
+
+class TestPurityDifferenceBackfill(_Base):
+	"""Existing reconciliations (any state) get the Purity-wise Difference from their stored rows."""
+
+	def test_built_from_stored_rows_without_saving(self):
+		from jewellery_erpnext.patches import (
+			set_stock_reconciliation_purity_difference as backfill,
+		)
+
+		inserted, deleted = [], []
+		rows = [
+			_row(parent="MAT-RECO-1", item_code="M-22", qty=8.0, currenty_qty=10.0),
+			_row(parent="MAT-RECO-1", item_code="F-22", qty=3.0, currenty_qty=2.5),
+			_row(parent="MAT-RECO-2", item_code="M-22", qty=1.0, currenty_qty=1.0),
+		]
+
+		class _Inserted(SimpleNamespace):
+			def db_insert(self):
+				inserted.append(vars(self))
+
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda name: True,
+					delete=lambda dt, filters: deleted.append(filters["parent"]),
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_meta", return_value=_Meta((backfill.FIELD,)))
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll(
+					{"Stock Comparison": lambda kw: [frappe._dict(r) for r in rows]}
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_doc", side_effect=lambda d: _Inserted(**d))
+		)
+		self.stack.enter_context(
+			patch.object(
+				backfill,
+				"purity_difference_summary",
+				side_effect=lambda rs: [
+					{
+						"purity": "22KT",
+						"uom": "Gram",
+						"positive_difference_qty": sum(
+							r.diff_qty for r in rs if r.diff_qty > 0
+						),
+						"negative_difference_qty": -sum(
+							r.diff_qty for r in rs if r.diff_qty < 0
+						),
+					}
+				],
+			)
+		)
+		backfill.execute()
+		self.assertEqual(deleted, ["MAT-RECO-1", "MAT-RECO-2"])  # replaced: re-runnable
+		first = inserted[0]
+		self.assertEqual(
+			(first["parent"], first["parentfield"], first["idx"]),
+			("MAT-RECO-1", backfill.FIELD, 1),
+		)
+		self.assertEqual(
+			(first["positive_difference_qty"], first["negative_difference_qty"]),
+			(2.0, 0.5),
+		)
