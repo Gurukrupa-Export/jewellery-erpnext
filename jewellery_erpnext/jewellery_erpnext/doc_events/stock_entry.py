@@ -41,6 +41,10 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.zero_valuation impo
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	create_mop_log_for_stock_transfer_to_mo as create_mop_log,
 )
+from jewellery_erpnext.jewellery_erpnext.job_work import (
+	add_job_work_additional_costs,
+	complete_job_work_mwo,
+)
 from jewellery_erpnext.jewellery_erpnext.lock_order import (
 	lock_bins,
 	lock_bins_for_rows,
@@ -186,6 +190,11 @@ def set_target_inventory_dimensions(self, method=None):
 def before_validate(self, method):
 	validate_ir(self)
 	validate_mop_is_current(self)
+
+	if self.stock_entry_type == "Customer Goods Issue":
+		self.flags.throw_batch_error = True
+	add_job_work_additional_costs(self)
+
 	if self.docstatus == 0:
 		# FIFO batch allocation now runs automatically for every draft (incl.
 		# brand-new / unsaved docs) — this replaces the old "Get FIFO Batches"
@@ -1228,6 +1237,7 @@ def _owners_by_casefold(mops):
 
 
 def on_cancel(self, method=None):
+	complete_job_work_mwo(self, cancel=True)
 	update_manufacturing_operation(self, True)
 	sync_mop_log_for_stock_entry(self, is_cancelled=True)
 	release_material_request_links(self)
@@ -1353,6 +1363,7 @@ def before_submit(self, method):
 
 def onsubmit(self, method):
 	validate_items(self)
+	complete_job_work_mwo(self)
 	if creates_mwo_reservation(self):
 		stock_reservation_entry_for_mwo(self)
 		sync_mop_log_for_stock_entry(self)
