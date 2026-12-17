@@ -96,3 +96,4 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_serial_bom
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.gemstone_conversion.test_gemstone_conversion
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.test_fetch_from_columns
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_correct_duplicate_eir_receive
