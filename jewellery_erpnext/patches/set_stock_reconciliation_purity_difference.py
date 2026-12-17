@@ -28,7 +28,7 @@ def execute():
 	for row in frappe.get_all(
 		"Stock Comparison",
 		filters={"parenttype": PARENT, "parentfield": "custom_stock_comparison"},
-		fields=["parent", "item_code", "qty", "currenty_qty"],
+		fields=["parent", "item_code", "qty", "currenty_qty", "child_qty_fetched"],
 		order_by="parent asc, idx asc",
 	):
 		rows_by_parent.setdefault(row.parent, []).append(row)
