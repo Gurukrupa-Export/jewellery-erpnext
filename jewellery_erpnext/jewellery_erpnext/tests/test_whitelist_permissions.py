@@ -66,6 +66,13 @@ OPEN_ENDPOINTS = {
 	"jewellery_erpnext.refining.doctype.refining_entry.refining_entry.get_blocked_variants_for": (
 		"checks Refining Entry read, which the doctype grants to All"
 	),
+	f"{_J}.customization.stock_reconciliation.stock_reonciliation.get_employee_parent_warehouses": (
+		"reads through frappe.get_list, which applies the user's Warehouse permissions"
+	),
+	f"{_J}.customization.utils.default_manufacturer.get_default_manufacturer": (
+		"returns the user's own default Manufacturer, or the site's only one; the Employee IR"
+		" and Department IR forms call it on load"
+	),
 }
 
 # Endpoints that check permissions only after loading the named document (or after a site
@@ -102,6 +109,15 @@ CHECK_AFTER_LOAD = {
 		"doc.check_permission('write')"
 	),
 	f"{_J}.doctype.tracking_bom.tracking_bom.update_tracking_bom_detail": "write on the doc",
+	f"{_J}.doctype.manufacturing_work_order.doc_events.refinery_mwo.get_refinery_transfer_candidates": (
+		"refinery.check_permission('read')"
+	),
+	f"{_J}.doctype.manufacturing_work_order.doc_events.refinery_mwo.transfer_to_refinery_mwo": (
+		"input check, then refinery.check_permission('write')"
+	),
+	"jewellery_erpnext.refining.kggk_po.get_refining_po": "Purchase Order read on the doc",
+	"jewellery_erpnext.refining.kggk_po.apply_gk_receipt": "Purchase Order write on the doc",
+	"jewellery_erpnext.refining.kggk_po.reverse_gk_receipt": "Purchase Order write on the doc",
 	f"{_J}.doctype.tree_number.tree_number.get_batch_balance": "tree.check_permission('read')",
 	f"{_J}.doctype.tree_number.tree_number.get_work_order_summary": "tree.check_permission('read')",
 }
