@@ -11,10 +11,13 @@ Receive later had nothing of its ownership left: "short by 1.8 ... Only 0.0 ... 
 warehouse also holds metal under a different ownership" (GEPL-TR-26-00360 on gepl-prod; on the KGGK
 copy KGJPL-TR-26-00437's GJCU0009 metal was drawn by trees 00439, 00453 and 00455).
 
-These tests pin the ordering: the tree's own batches, then other batches of the tree's owner, then
-the old order for whatever is left. They also pin the gate (only a consuming, tree-stamped draw out
-of that tree's own MSL is steered) and that nothing else changes: no new throw, the destination
-reservable check still applies, and an untagged draw keeps customer-first FIFO.
+These tests pin the rule: the tree's own batches (each only up to what the tree still owes on it),
+then other batches of the tree's owner, never more of an owner than the tree issued, and never
+another owner's metal; a draw the tree cannot cover is refused. Ordering alone let a tree that issued
+0.375 g of a customer's gold draw more of it from the same batch (KGJPL-TR-26-00439 / -00513 on the
+KGGK dummy, GEPL-TR-26-00591 on gepl-prod). They also pin the gate (only a consuming, tree-stamped
+draw out of that tree's own MSL is steered), that the destination reservable check still applies,
+and that an untagged draw keeps customer-first FIFO.
 """
 
 from types import SimpleNamespace
@@ -67,8 +70,16 @@ def _pool(*pairs):
 	return [frappe._dict(batch_no=b, qty=q) for b, q in pairs]
 
 
-def _claim(own=(), tiers=(REGULAR,)):
-	return frappe._dict(own=set(own), tiers=set(tiers))
+def _claim(own=None, tiers=(REGULAR,), tier_owed=None):
+	"""A ``tree_draw_claim`` result. ``own`` is ``{batch: owed}``; ``tier_owed`` defaults to ``own``
+	summed per owner, so a tier with no own batch left must be given explicitly."""
+	own = dict(own or {})
+	if tier_owed is None:
+		tier_owed = {}
+		for batch_no, qty in own.items():
+			tier = BATCHES[batch_no][0]
+			tier_owed[tier] = tier_owed.get(tier, 0.0) + qty
+	return frappe._dict(tree=TREE, own=own, tiers=set(tiers), tier_owed=dict(tier_owed))
 
 
 def _draw_row(qty, t_wh=DEPT_WO):
@@ -111,6 +122,7 @@ def _casting_draw(qty, tree=TREE):
 		posting_date="2026-11-30",
 		posting_time="10:00:00",
 		items=[_draw_row(qty)],
+		flags=frappe._dict(),
 	)
 
 
@@ -134,9 +146,25 @@ class TestTreeDrawClaim(IntegrationTestCase):
 				_msl_row("REG-OWN", 1.0, into_msl=False),
 			]
 		)
-		self.assertEqual(claim.own, {"REG-OWN"})
+		self.assertEqual(claim.own, {"REG-OWN": 2.0})
 		# CG-A-1 is netted to zero but still says the tree holds CUST-A metal.
 		self.assertEqual(claim.tiers, {CUST_A, REGULAR})
+		# ...yet nothing more of CUST-A may be drawn: only the owed Regular Stock is left.
+		self.assertEqual(claim.tier_owed, {REGULAR: 2.0})
+
+	def test_tier_owed_is_the_issued_split_less_what_was_drawn(self):
+		# The reported shape: 0.375 of a customer's gold + 1.25 company gold, 0.1 g of the
+		# customer's already drawn by an earlier work order of the same tree.
+		claim = self._claim(
+			[
+				_msl_row("CG-A-1", 0.375),
+				_msl_row("REG-OWN", 1.25),
+				_msl_row("CG-A-1", 0.1, into_msl=False),
+			]
+		)
+		self.assertAlmostEqual(claim.tier_owed[CUST_A], 0.275, places=6)
+		self.assertAlmostEqual(claim.tier_owed[REGULAR], 1.25, places=6)
+		self.assertEqual(claim.tree, TREE)
 
 	def test_customer_goods_without_customer_counts_as_regular_stock(self):
 		claim = self._claim([_msl_row("CG-NOCUST", 2.0)])
@@ -229,7 +257,7 @@ class TestCastingDrawTakesTreeMetalFirst(IntegrationTestCase):
 		out = self._expand(
 			_pool(("CG-B-1", 5.0), ("REG-1", 5.0), ("REG-OWN", 5.0)),
 			2.0,
-			_claim(own={"REG-OWN"}, tiers={REGULAR}),
+			_claim(own={"REG-OWN": 5.0}, tiers={REGULAR}),
 		)
 		self.assertEqual([(r["batch_no"], r["qty"]) for r in out], [("REG-OWN", 2.0)])
 		self.assertEqual(out[0]["inventory_type"], "Regular Stock")
@@ -239,7 +267,7 @@ class TestCastingDrawTakesTreeMetalFirst(IntegrationTestCase):
 		out = self._expand(
 			_pool(("CG-B-1", 5.0), ("REG-1", 5.0)),
 			2.0,
-			_claim(own={"REG-OWN"}, tiers={REGULAR}),
+			_claim(own={"REG-OWN": 2.0}, tiers={REGULAR}),
 		)
 		self.assertEqual([r["batch_no"] for r in out], ["REG-1"])
 
@@ -247,24 +275,116 @@ class TestCastingDrawTakesTreeMetalFirst(IntegrationTestCase):
 		out = self._expand(
 			_pool(("CG-B-1", 5.0), ("CG-A-2", 5.0), ("REG-1", 5.0)),
 			1.5,
-			_claim(own=set(), tiers={CUST_A}),
+			_claim(own={}, tiers={CUST_A}, tier_owed={CUST_A: 1.5}),
 		)
 		self.assertEqual([(r["batch_no"], r["qty"]) for r in out], [("CG-A-2", 1.5)])
 		self.assertEqual(out[0]["inventory_type"], "Customer Goods")
 		self.assertEqual(out[0]["customer"], "CUST-A")
 
-	def test_need_beyond_the_trees_metal_still_draws_the_rest_in_the_old_order(self):
-		# Ordering only: no new throw. The 2 g the tree cannot cover comes from the old
-		# customer-first order, exactly as before the change.
+	def test_need_beyond_what_the_tree_issued_is_refused_not_drawn_from_others(self):
+		# The tree owes 1 g of Regular Stock. Before, the 2 g it could not cover came from
+		# whatever else sat in the shared warehouse; now the draw is refused.
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._expand(
+				_pool(("REG-1", 5.0), ("CG-B-1", 5.0), ("REG-OWN", 1.0)),
+				3.0,
+				_claim(own={"REG-OWN": 1.0}, tiers={REGULAR}),
+			)
+		self.assertIn(TREE, str(ctx.exception))
+		self.assertIn("Regular Stock", str(ctx.exception))
+
+	def _picked(self, out):
+		return [(r["batch_no"], round(r["qty"], 6)) for r in out]
+
+	def test_reported_case_takes_exactly_the_issued_split(self):
+		# Tree issued CUST-A 0.375 (batch CG-A-1) + Regular 1.25 (REG-OWN). The MSL holds 3 g of
+		# CG-A-1 and 5 g of CG-A-2 for other jobs. Receiving 1.625 g takes 0.375 + 1.25, nothing more.
 		out = self._expand(
-			_pool(("REG-1", 5.0), ("CG-B-1", 5.0), ("REG-OWN", 1.0)),
-			3.0,
-			_claim(own={"REG-OWN"}, tiers={REGULAR}),
+			_pool(("CG-A-1", 3.0), ("CG-A-2", 5.0), ("REG-1", 5.0), ("REG-OWN", 1.25)),
+			1.625,
+			_claim(own={"CG-A-1": 0.375, "REG-OWN": 1.25}, tiers={CUST_A, REGULAR}),
+		)
+		self.assertEqual(self._picked(out), [("CG-A-1", 0.375), ("REG-OWN", 1.25)])
+		self.assertEqual(out[0]["customer"], "CUST-A")
+		self.assertEqual(out[1]["inventory_type"], "Regular Stock")
+
+	def test_partial_receive_takes_customer_gold_first_but_never_more_than_issued(self):
+		out = self._expand(
+			_pool(("CG-A-1", 3.0), ("REG-OWN", 1.25)),
+			1.0,
+			_claim(own={"CG-A-1": 0.375, "REG-OWN": 1.25}, tiers={CUST_A, REGULAR}),
+		)
+		self.assertEqual(self._picked(out), [("CG-A-1", 0.375), ("REG-OWN", 0.625)])
+
+	def test_own_batch_used_up_elsewhere_is_replaced_by_the_same_owner_within_its_cap(
+		self,
+	):
+		# Only 0.1 of CG-A-1 is left; CG-A-2 (same customer) stands in for the other 0.275 only.
+		out = self._expand(
+			_pool(("CG-B-1", 5.0), ("CG-A-1", 0.1), ("CG-A-2", 5.0), ("REG-OWN", 1.25)),
+			1.625,
+			_claim(own={"CG-A-1": 0.375, "REG-OWN": 1.25}, tiers={CUST_A, REGULAR}),
 		)
 		self.assertEqual(
-			[(r["batch_no"], r["qty"]) for r in out],
-			[("REG-OWN", 1.0), ("REG-1", 2.0)],
+			self._picked(out),
+			[("CG-A-1", 0.1), ("REG-OWN", 1.25), ("CG-A-2", 0.275)],
 		)
+
+	def test_another_customers_metal_is_never_used(self):
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self._expand(
+				_pool(("CG-B-1", 5.0), ("CG-A-1", 0.2)),
+				0.375,
+				_claim(own={"CG-A-1": 0.375}, tiers={CUST_A}),
+			)
+		self.assertIn("CUST-A", str(ctx.exception))
+
+	def test_rows_of_one_entry_share_the_claim(self):
+		# Two rows of the same item in one entry: together they still take only 0.375 of CUST-A.
+		se = _casting_draw(1.0)
+		se.items = [_draw_row(1.0), _draw_row(0.625)]
+		pool = _pool(("CG-A-1", 3.0), ("REG-OWN", 1.25))
+		claim = _claim(own={"CG-A-1": 0.375, "REG-OWN": 1.25}, tiers={CUST_A, REGULAR})
+		with patch.object(
+			msi, "capped_auto_batch_nos", return_value=pool
+		), patch.object(
+			msi, "_select_fifo_batches_reservable_at_dest", return_value=None
+		), patch.object(msi, "_tree_draw_claim", return_value=claim), patch.object(
+			msi, "batch_priority_map", side_effect=_ranks
+		), patch.object(msi.frappe, "get_cached_value", return_value=1):
+			msi._apply_fifo_to_transfer_stock_entry(se, "consume")
+		got = {}
+		for r in se.items:
+			got[r["batch_no"]] = round(got.get(r["batch_no"], 0.0) + r["qty"], 6)
+		self.assertEqual(got, {"CG-A-1": 0.375, "REG-OWN": 1.25})
+
+	def test_each_own_batch_gives_back_only_what_the_tree_issued_of_it(self):
+		# The tree issued 0.1 of CG-A-1 and 0.275 of CG-A-2 (same customer). Plenty of both sits in
+		# the MSL; each batch is drawn back by its own issued qty, not the owner's whole claim.
+		out = self._expand(
+			_pool(("CG-A-1", 3.0), ("CG-A-2", 5.0)),
+			0.375,
+			_claim(own={"CG-A-1": 0.1, "CG-A-2": 0.275}, tiers={CUST_A}),
+		)
+		self.assertEqual(self._picked(out), [("CG-A-1", 0.1), ("CG-A-2", 0.275)])
+
+	def test_stand_in_taken_by_an_earlier_row_counts_against_the_owners_claim(self):
+		# An earlier row of this entry already drew 0.2 of CG-A-2 for this tree. Of the 0.375
+		# owed to CUST-A only 0.175 is left, even though CG-A-1 itself is still owed 0.375.
+		se = _casting_draw(0.375)
+		se.flags.tree_claim_taken = {METAL: {"CG-A-2": 0.2}}
+		claim = _claim(own={"CG-A-1": 0.375}, tiers={CUST_A})
+		with patch.object(
+			msi, "capped_auto_batch_nos", return_value=_pool(("CG-A-1", 3.0))
+		), patch.object(
+			msi, "_select_fifo_batches_reservable_at_dest", return_value=None
+		), patch.object(msi, "_tree_draw_claim", return_value=claim), patch.object(
+			msi, "batch_priority_map", side_effect=_ranks
+		), patch.object(msi.frappe, "get_cached_value", return_value=1):
+			with self.assertRaises(frappe.ValidationError):
+				msi._expand_source_rows_for_fifo(se, _draw_row(0.375))
+			out = msi._expand_source_rows_for_fifo(se, _draw_row(0.175))
+		self.assertEqual(self._picked(out), [("CG-A-1", 0.175)])
 
 	def test_without_a_claim_the_old_customer_first_order_is_unchanged(self):
 		out = self._expand(_pool(("REG-1", 5.0), ("CG-B-1", 5.0)), 1.0, None)
@@ -272,22 +392,27 @@ class TestCastingDrawTakesTreeMetalFirst(IntegrationTestCase):
 
 	def test_shortfall_still_throws_the_existing_message(self):
 		with self.assertRaises(frappe.ValidationError):
-			self._expand(_pool(("REG-OWN", 0.5)), 1.0, _claim(own={"REG-OWN"}))
+			self._expand(_pool(("REG-OWN", 0.5)), 1.0, _claim(own={"REG-OWN": 1.0}))
 
 
 class TestReservableSelectionHonoursTheClaim(IntegrationTestCase):
 	"""``_select_fifo_batches_reservable_at_dest`` ranks by the claim and still skips over-reserved."""
 
 	def _select(self, pool, need, claim, over_reserved=()):
+		real_sql = frappe.db.sql
+
+		def sql(query, *args, **kwargs):
+			# Only the destination-reservation read is faked; every other query (precision,
+			# meta) reaches the real database, or flt() would silently read 0.
+			if "Stock Reservation Entry" in str(query):
+				return [{"batch_no": b, "qty": 9.0} for b in over_reserved]
+			return real_sql(query, *args, **kwargs)
+
 		with patch.object(
 			msi, "capped_auto_batch_nos", return_value=pool
 		), patch.object(msi, "batch_priority_map", side_effect=_ranks), patch.object(
 			msi, "get_batch_qty", return_value=[]
-		), patch.object(
-			msi.frappe.db,
-			"sql",
-			return_value=[{"batch_no": b, "qty": 9.0} for b in over_reserved],
-		):
+		), patch.object(msi.frappe.db, "sql", side_effect=sql):
 			return msi._select_fifo_batches_reservable_at_dest(
 				_casting_draw(need), METAL, MSL, DEPT_WO, need, claim=claim
 			)
@@ -296,9 +421,19 @@ class TestReservableSelectionHonoursTheClaim(IntegrationTestCase):
 		out = self._select(
 			_pool(("CG-B-1", 5.0), ("REG-OWN", 5.0)),
 			2.0,
-			_claim(own={"REG-OWN"}),
+			_claim(own={"REG-OWN": 5.0}),
 		)
 		self.assertEqual([(a.batch_no, a.qty) for a in out], [("REG-OWN", 2.0)])
+
+	def test_reservable_pick_is_capped_at_what_the_tree_owes(self):
+		# REG-OWN holds 5 g but the tree owes only 1.25 of it: the selector cannot cover 2 g, so
+		# it returns None and the capped main path decides (and refuses).
+		out = self._select(
+			_pool(("CG-B-1", 5.0), ("REG-OWN", 5.0)),
+			2.0,
+			_claim(own={"REG-OWN": 1.25}),
+		)
+		self.assertIsNone(out)
 
 	def test_over_reserved_own_batch_is_skipped_for_the_same_owner_not_the_customer(
 		self,
@@ -306,7 +441,7 @@ class TestReservableSelectionHonoursTheClaim(IntegrationTestCase):
 		out = self._select(
 			_pool(("CG-B-1", 5.0), ("REG-OWN", 5.0), ("REG-1", 5.0)),
 			2.0,
-			_claim(own={"REG-OWN"}),
+			_claim(own={"REG-OWN": 2.0}),
 			over_reserved={"REG-OWN"},
 		)
 		self.assertEqual([a.batch_no for a in out], ["REG-1"])
@@ -356,3 +491,66 @@ class TestCastingDrawEndToEnd(IntegrationTestCase):
 			_pool(("CG-A-1", 3.0), ("REG-OWN", 2.0)),
 		)
 		self.assertEqual(picked, [("CG-A-1", 0.138)])
+
+	def test_kgjpl_00439_shape_draws_the_issued_split(self):
+		# KGJPL-TR-26-00439 issued 0.461 customer + 1.539 Regular; its receive drew 1.5 g, all of it
+		# another three customer batches. Now: 0.461 of its own customer batch, the rest Regular.
+		picked = self._apply(
+			_casting_draw(1.5),
+			[_msl_row("CG-A-1", 0.461), _msl_row("REG-OWN", 1.539)],
+			_pool(("CG-A-2", 0.92), ("CG-A-1", 2.0), ("REG-OWN", 1.539)),
+		)
+		self.assertEqual(
+			[(b, round(q, 6)) for b, q in picked],
+			[("CG-A-1", 0.461), ("REG-OWN", 1.039)],
+		)
+
+	def test_customer_gold_already_drawn_by_an_earlier_order_is_not_drawn_again(self):
+		picked = self._apply(
+			_casting_draw(1.0),
+			[
+				_msl_row("CG-A-1", 0.375),
+				_msl_row("REG-OWN", 1.25),
+				_msl_row("CG-A-1", 0.375, into_msl=False),
+			],
+			_pool(("CG-A-1", 3.0), ("REG-OWN", 1.25)),
+		)
+		self.assertEqual(picked, [("REG-OWN", 1.0)])
+
+
+class TestTreeReceiveFallbackCappedPerOwner(IntegrationTestCase):
+	"""``tree_stock_entry._tree_fallback_batches``: a stand-in never adds to an owner's claim."""
+
+	def _fallback(self, owed, offered, pool, limit):
+		tree = frappe._dict(name=TREE)
+		se = frappe._dict(posting_date="2026-11-30", posting_time="10:00:00")
+		with patch.object(tes, "_tree_netted_owed", return_value=owed), patch.object(
+			tes, "capped_auto_batch_nos", return_value=pool
+		), patch.object(tes, "batch_priority_map", side_effect=_ranks), patch.object(
+			tes, "_ensure_posting_datetime"
+		):
+			return tes._tree_fallback_batches(
+				se, tree, METAL, MSL, offered=offered, limit=limit
+			)
+
+	def test_customer_stand_in_is_capped_at_what_the_tree_still_owes_of_that_customer(
+		self,
+	):
+		# Tree owes 0.375 of CUST-A, its own CG-A-1 offers 0.2: CG-A-2 may stand in for 0.175 only,
+		# even though the caller asks for 1.0 more.
+		out = self._fallback(
+			{"CG-A-1": 0.375, "REG-OWN": 1.25},
+			{"CG-A-1": 0.2, "REG-OWN": 1.25},
+			_pool(("CG-A-1", 0.2), ("CG-A-2", 5.0), ("REG-OWN", 1.25)),
+			1.0,
+		)
+		self.assertEqual([(b, round(q, 6)) for b, q in out], [("CG-A-2", 0.175)])
+
+	def test_regular_stand_in_is_capped_too(self):
+		out = self._fallback(
+			{"REG-OWN": 1.25},
+			{},
+			_pool(("REG-1", 5.0)),
+			3.0,
+		)
+		self.assertEqual([(b, round(q, 6)) for b, q in out], [("REG-1", 1.25)])

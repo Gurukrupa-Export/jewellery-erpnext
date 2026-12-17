@@ -2536,9 +2536,10 @@ class TestTreeFallbackBatches(IntegrationTestCase):
 		self.assertEqual(out, [("B-C1B", 3.0), ("B-REG", 2.0)])
 
 	def test_what_the_own_pool_already_offers_is_not_offered_twice(self):
-		"""The own pool puts up all 4.0 of B-MINE, so the fallback must not re-offer any of it."""
+		"""The own pool puts up all 4.0 of B-MINE left (of 6.0 owed), so the fallback must not
+		re-offer any of it; the other 2.0 owed comes from a same-tier batch."""
 		out = self._call(
-			own={"B-MINE": 4.0},
+			own={"B-MINE": 6.0},
 			available=[
 				{"batch_no": "B-MINE", "qty": 4.0},
 				{"batch_no": "B-REG", "qty": 50.0},
@@ -2550,11 +2551,23 @@ class TestTreeFallbackBatches(IntegrationTestCase):
 		self.assertEqual(out, [("B-REG", 2.0)])
 
 	def test_the_residual_of_the_trees_own_batch_is_still_available_to_it(self):
-		"""Owed 81.38 of a batch the warehouse holds 326.814 of: the other 245.434 is same-tier
-		metal like any other, and stranding the tree next to it would be the same bug in a new
-		place. Regression: KGJPL-TR-26-00040 projected 223.61 g short while that residual sat
-		unclaimed in its own batch.
+		"""Owed 81.38 of a batch the warehouse holds 326.814 of, and 100 of another own batch that
+		is gone: the residual of the first is same-tier metal like any other, and stranding the
+		tree next to it would be the same bug in a new place. Regression: KGJPL-TR-26-00040
+		projected 223.61 g short while that residual sat unclaimed in its own batch.
 		"""
+		out = self._call(
+			own={"B-MINE": 81.38, "B-GONE": 100.0},
+			available=[{"batch_no": "B-MINE", "qty": 326.814}],
+			ownership={"B-MINE": self.REG, "B-GONE": self.REG},
+			limit=100.0,
+			offered={"B-MINE": 81.38},
+		)
+		self.assertEqual(out, [("B-MINE", 100.0)])
+
+	def test_no_stand_in_beyond_what_the_tree_still_owes_of_that_owner(self):
+		"""The tree issued 81.38 and its own pool already offers all of it: the residual of the
+		same batch belongs to other jobs, so nothing more is handed back (GEPL-TR-26-00591)."""
 		out = self._call(
 			own={"B-MINE": 81.38},
 			available=[{"batch_no": "B-MINE", "qty": 326.814}],
@@ -2562,7 +2575,7 @@ class TestTreeFallbackBatches(IntegrationTestCase):
 			limit=100.0,
 			offered={"B-MINE": 81.38},
 		)
-		self.assertEqual(out, [("B-MINE", 100.0)])
+		self.assertEqual(out, [])
 
 	def test_a_tree_that_issued_nothing_gets_no_substitute(self):
 		out = self._call(
@@ -3598,7 +3611,9 @@ class TestMopCarriesTheTree(IntegrationTestCase):
 			tree_casting.unlink_tree_on_issue_cancel(eir)
 
 		return [
-			c for c in set_value.call_args_list if c.args[0] == "Manufacturing Operation"
+			c
+			for c in set_value.call_args_list
+			if c.args[0] == "Manufacturing Operation"
 		]
 
 	def test_cancel_clears_the_mop_stamp(self):
@@ -3689,9 +3704,7 @@ class TestTreeLossCap(IntegrationTestCase):
 		get_value.assert_not_called()
 
 	def test_the_cap_is_read_from_the_trees_operation(self):
-		with patch.object(
-			tse.frappe.db, "get_value", return_value=4.5
-		) as get_value:
+		with patch.object(tse.frappe.db, "get_value", return_value=4.5) as get_value:
 			self.assertEqual(tse._tree_loss_allowed(self._tree()), 4.5)
 		get_value.assert_called_once_with(
 			"Department Operation", "Casting", "allow_loss_on_tree_number"
