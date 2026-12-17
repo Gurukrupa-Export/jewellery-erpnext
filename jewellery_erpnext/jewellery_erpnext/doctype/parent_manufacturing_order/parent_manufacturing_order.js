@@ -127,8 +127,9 @@ frappe.ui.form.on("Parent Manufacturing Order", {
 				);
 			});
 		}
-		// Set by the server's onload: submitted, not on Hold or Closed, and the user holds a
-		// role from Jewellery Settings. The server methods check the role again.
+		// Set by the server's onload: submitted, not on Hold or Closed, its own piece not yet
+		// made, and the user holds a role from Jewellery Settings. The server methods check
+		// the role again.
 		if (frm.doc.docstatus == 1 && frm.doc.__onload?.can_create_material_request) {
 			frm.add_custom_button(__("Create Material Request"), () =>
 				create_material_request_for_pending_raw_materials(frm)
