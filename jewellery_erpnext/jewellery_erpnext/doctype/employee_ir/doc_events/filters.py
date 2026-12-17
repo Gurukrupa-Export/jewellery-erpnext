@@ -7,11 +7,13 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.customer
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.material_loss_gate import (
 	get_blocked_loss_variants,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 
 
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_batch_details(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Batch", "select")
 	# Returns batch_no candidates for Manually Book Loss Details. Filters by
 	# item_code (always required) plus manufacturing_operation and
 	# manufacturing_work_order when the row supplies them; missing filters are
@@ -63,6 +65,7 @@ def get_batch_details(doctype, txt, searchfield, start, page_len, filters):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_manual_loss_items(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Item", "select")
 	# Returns item_code candidates for Manually Book Loss Details, restricted to
 	# items that appear in the selected Manufacturing Work Order (via MOP Log,
 	# the same ledger get_batch_details reads). Narrowed by manufacturing_operation

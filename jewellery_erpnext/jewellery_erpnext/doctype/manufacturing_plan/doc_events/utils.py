@@ -2,10 +2,13 @@ import frappe
 from frappe.query_builder import Case
 from frappe.query_builder.functions import Locate
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_mwo_details(doctype, txt, searchfield, start, page_len, filters):
+    require_doctype_perm("Manufacturing Work Order", "select")
     MWO = frappe.qb.DocType("Manufacturing Work Order")
 
     query = (

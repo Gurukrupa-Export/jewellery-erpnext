@@ -15,6 +15,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	set_bom_rate,
 	update_serial_details,
 )
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 
 
 def set_do_not_explode(self):
@@ -718,6 +719,7 @@ def set_specifications_for_modified_bom(self, fields_list):
 
 @frappe.whitelist()
 def check_diamond_sieve_size_tolerance_value_exist(filters):
+	require_doctype_perm("Attribute Value", "read")
 	result = frappe.get_all(
 		"Attribute Value Diamond Sieve Size",
 		fields=[
@@ -734,6 +736,7 @@ def check_diamond_sieve_size_tolerance_value_exist(filters):
 
 @frappe.whitelist()
 def get_weight_in_cts_from_attribute_value(filters):
+	require_doctype_perm("Attribute Value", "read")
 	result = frappe.get_all(
 		"Attribute Value", fields=["weight_in_cts"], filters=filters
 	)
@@ -742,6 +745,7 @@ def get_weight_in_cts_from_attribute_value(filters):
 
 @frappe.whitelist()
 def get_quality_diamond_sieve_size_tolerance_value(filters):
+	require_doctype_perm("Attribute Value", "read")
 	result = frappe.get_all(
 		"Attribute Value Diamond Sieve Size",
 		fields=[
@@ -758,6 +762,7 @@ def get_quality_diamond_sieve_size_tolerance_value(filters):
 
 @frappe.whitelist()
 def get_records_universal_attribute_value(filters):
+	require_doctype_perm("Attribute Value", "read")
 	result = frappe.get_all(
 		"Attribute Value Diamond Sieve Size",
 		fields=["diamond_quality", "diamond_shape", "from_weight", "to_weight"],
@@ -768,6 +773,11 @@ def get_records_universal_attribute_value(filters):
 
 @frappe.whitelist()
 def get_bom_details(serial_no, customer):
+	require_doc_perm(
+		"Serial No",
+		serial_no if serial_no and frappe.db.exists("Serial No", serial_no) else None,
+		"select",
+	)
 	try:
 		return frappe.get_doc("BOM", {"tag_no": serial_no, "is_active": 1})
 	except Exception as e:
