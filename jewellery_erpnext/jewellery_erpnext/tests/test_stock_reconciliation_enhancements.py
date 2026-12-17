@@ -2165,12 +2165,6 @@ class TestSyncComparisonFromItems(_Base):
 	"""On save, Stock Comparison takes this reconciliation's own quantities from Items; the
 	children's side (qty) is kept."""
 
-	def setUp(self):
-		super().setUp()
-		self.stack.enter_context(
-			patch.object(sr, "_has_child_reconciliations", return_value=True)
-		)
-
 	@staticmethod
 	def _doc(items, comparison, fields=("custom_stock_comparison",)):
 		return _Doc(meta=_Meta(fields), items=items, custom_stock_comparison=comparison)
@@ -2490,32 +2484,32 @@ class TestPurityDifferenceWiring(_Base):
 			self.assertIn("add_stock_reconciliation_purity_difference", f.read())
 
 
-class TestComparisonOnlyWithChildren(_Base):
-	def test_no_child_no_rows(self):
+class TestComparisonWithoutChildren(_Base):
+	def test_no_child_yet_rows_filled_without_a_difference(self):
 		doc = _Doc(
-			meta=_Meta(("custom_stock_comparison",)),
+			meta=_Meta(("custom_stock_comparison", "custom_apply_workflow")),
 			name="MAT-RECO-1",
-			items=[_row(item_code="A", qty=5)],
+			items=[_row(item_code="A", qty=5), _row(item_code="B", qty=2)],
 			custom_stock_comparison=[],
+			custom_apply_workflow=0,
 		)
-		self.stack.enter_context(
-			patch.object(sr, "_has_child_reconciliations", return_value=False)
-		)
-		sr.sync_comparison_from_items(doc)
-		# nothing to compare: no rows that would read as differences (and flag it for approval)
-		self.assertEqual(doc.custom_stock_comparison, [])
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		# no Child Stock Reconcilation is looked up: the siteless db stub fails on any query
+		sr.set_reconciliation_summaries(doc)
+		rows = {r.item_code: r for r in doc.custom_stock_comparison}
+		self.assertEqual({k: r.currenty_qty for k, r in rows.items()}, {"A": 5.0, "B": 2.0})
+		self.assertEqual([r.diff_qty for r in rows.values()], [0.0, 0.0])  # not counted yet
+		self.assertEqual(doc.custom_apply_workflow, 0)
 
 
 class TestNotCountedYet(_Base):
-	"""Save fills this reconciliation's side as soon as it has a Child Stock Reconcilation; a row
-	whose child quantity has not been fetched yet shows no difference, so the site's "Adjust Qty"
-	script (it reads diff_qty, and never clears custom_apply_workflow) does not flag it."""
+	"""Save fills this reconciliation's side from Items; a row whose child quantity has not been
+	fetched yet shows no difference, so the site's "Adjust Qty" script (it reads diff_qty, and
+	never clears custom_apply_workflow) does not flag it."""
 
 	def setUp(self):
 		super().setUp()
-		self.stack.enter_context(
-			patch.object(sr, "_has_child_reconciliations", return_value=True)
-		)
 		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
 		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
 
