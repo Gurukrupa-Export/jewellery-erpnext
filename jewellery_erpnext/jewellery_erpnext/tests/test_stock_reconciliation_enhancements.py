@@ -2506,51 +2506,49 @@ class TestComparisonOnlyWithChildren(_Base):
 		self.assertEqual(doc.custom_stock_comparison, [])
 
 
-class TestResetApplyWorkflow(_Base):
-	"""custom_apply_workflow is re-derived by the site's "Adjust Qty" script on every ordinary
-	draft save (it only ever sets 1), so a matching count can be submitted directly again."""
+class TestComparisonWaitsForGetChild(_Base):
+	"""Save refreshes this reconciliation's side only once "Get Child Stock Reconcilliation" has
+	built Stock Comparison: rows added earlier would carry a child qty of 0, read as differences,
+	and the site's "Adjust Qty" script would flag the reconciliation for approval for good."""
+
+	def setUp(self):
+		super().setUp()
+		self.has_child = self.stack.enter_context(
+			patch.object(sr, "_has_child_reconciliations", return_value=True)
+		)
 
 	@staticmethod
-	def _doc(state, saved_state, docstatus=0, fields=("custom_apply_workflow",)):
-		doc = _Doc(
-			meta=_Meta(fields),
-			workflow_state=state,
-			docstatus=docstatus,
-			custom_apply_workflow=1,
+	def _doc(comparison, apply_workflow=0):
+		return _Doc(
+			meta=_Meta(("custom_stock_comparison", "custom_apply_workflow")),
+			name="MAT-RECO-1",
+			items=[_row(item_code="A", qty=5)],
+			custom_stock_comparison=comparison,
+			custom_apply_workflow=apply_workflow,
 		)
-		doc.get_doc_before_save = (
-			lambda: _Doc(workflow_state=saved_state) if saved_state else None
-		)
-		return doc
 
-	def test_an_ordinary_draft_save_starts_from_zero(self):
-		doc = self._doc("Draft", "Draft")
-		sr.reset_apply_workflow(doc)
-		self.assertEqual(doc.custom_apply_workflow, 0)
+	def test_child_exists_but_not_fetched_yet_no_rows(self):
+		doc = self._doc([])
+		sr.sync_comparison_from_items(doc)
+		self.assertEqual(doc.custom_stock_comparison, [])
+		# nothing reads as a difference, so nothing for "Adjust Qty" to flag
+		self.assertEqual(sr.difference_summary(doc.custom_stock_comparison), (0.0, 0.0))
+		self.has_child.assert_not_called()  # an empty table needs no query
 
-	def test_a_new_draft_starts_from_zero(self):
-		doc = self._doc("Draft", None)
-		sr.reset_apply_workflow(doc)
-		self.assertEqual(doc.custom_apply_workflow, 0)
+	def test_after_get_child_this_side_follows_items(self):
+		doc = self._doc([_row(item_code="A", qty=5.0, currenty_qty=2.0)])
+		sr.sync_comparison_from_items(doc)
+		self.assertEqual(doc.custom_stock_comparison[0].currenty_qty, 5.0)
+		self.assertEqual(doc.custom_stock_comparison[0].qty, 5.0)
 
-	def test_the_send_for_approval_save_keeps_the_flag(self):
-		# the flag allowed this transition; Approve needs it to stay 1
-		doc = self._doc("Send For Approval", "Draft")
-		sr.reset_apply_workflow(doc)
+	def test_a_flag_already_set_is_kept(self):
+		# matching counts after an earlier difference: still goes through approval, as before
+		doc = self._doc([_row(item_code="A", qty=5.0, currenty_qty=2.0)], apply_workflow=1)
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		sr.set_reconciliation_summaries(doc)  # the whole validate summary step
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 0.0)  # counts match now
 		self.assertEqual(doc.custom_apply_workflow, 1)
-
-	def test_kept_while_waiting_for_approval(self):
-		doc = self._doc("Send For Approval", "Send For Approval")
-		sr.reset_apply_workflow(doc)
-		self.assertEqual(doc.custom_apply_workflow, 1)
-
-	def test_kept_on_approve_and_without_the_field(self):
-		for doc in (
-			self._doc("Submitted", "Send For Approval", docstatus=1),
-			self._doc("Draft", "Draft", fields=()),
-		):
-			sr.reset_apply_workflow(doc)
-			self.assertEqual(doc.custom_apply_workflow, 1)
 
 
 class TestAlloyNeverUnderAMetalPurity(_Base):

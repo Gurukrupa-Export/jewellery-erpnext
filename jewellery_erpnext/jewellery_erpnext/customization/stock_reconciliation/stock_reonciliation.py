@@ -261,20 +261,6 @@ def _has_child_reconciliations(name):
 	)
 
 
-def reset_apply_workflow(doc):
-	"""validate, before the site's "Adjust Qty" Server Script (a Before Save script runs after the
-	validate hooks): an ordinary draft save starts from 0 so that script derives the flag from the
-	current comparison (it only ever sets 1). Without this, the rows the save adds before any child
-	is counted flagged every reconciliation for approval for good, and the direct Submit
-	(custom_apply_workflow == 0) was gone even once the counts matched. Not reset on the save that
-	moves the draft to another state, so the flag that allowed the transition is kept."""
-	if not doc.meta.has_field("custom_apply_workflow") or not _comparison_editable(doc):
-		return
-	if cstr(doc.get("workflow_state")) != cstr(_saved_state(doc) or doc.get("workflow_state")):
-		return
-	doc.custom_apply_workflow = 0
-
-
 def sync_comparison_from_items(doc):
 	"""validate: Stock Comparison takes this reconciliation's own quantities from Items (Quantity
 	in Stock Reconciliation, its gross weight). New keys get a row; a row whose key left Items
@@ -282,10 +268,14 @@ def sync_comparison_from_items(doc):
 	(qty, custom_gross_weight) and Qty to Adjust are never touched here.
 
 	Only while the comparison is editable (``_comparison_editable``: the Draft -> Send For
-	Approval save still copies the final Items) and only once the reconciliation has a Child Stock
-	Reconcilation: without one there is nothing to compare, and rows with nothing counted would
-	read as differences (the "Adjust Qty" Server Script would then send it for approval)."""
+	Approval save still copies the final Items), only once the reconciliation has a Child Stock
+	Reconcilation, and only once Stock Comparison has rows ("Get Child Stock Reconcilliation"
+	builds them with both sides at once). Before that, rows with nothing counted yet would read as
+	differences, and the site's "Adjust Qty" Server Script would flag the reconciliation for
+	approval (custom_apply_workflow = 1, which nothing resets, so the direct Submit is gone)."""
 	if not doc.meta.has_field("custom_stock_comparison") or not _comparison_editable(doc):
+		return
+	if not doc.get("custom_stock_comparison"):
 		return
 	if not _has_child_reconciliations(doc.get("name")):
 		return
@@ -517,11 +507,11 @@ def set_reconciliation_summaries(self, method=None):
 	Stock Comparison difference with its positive / negative totals. Each field is set only when it exists, so code
 	deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save.
 
-	Stock Comparison first takes this reconciliation's own quantities from Items
-	(``sync_comparison_from_items``); the children's side comes from "Get Child Stock
-	Reconcilliation". The positive / negative difference is also summarised per purity."""
+	Once "Get Child Stock Reconcilliation" has built Stock Comparison, each save first refreshes
+	this reconciliation's own quantities in it from Items (``sync_comparison_from_items``); the
+	children's side comes from that button. The positive / negative difference is also summarised
+	per purity."""
 	items = self.get("items") or []
-	reset_apply_workflow(self)
 	sync_comparison_from_items(self)
 	comparison = self.get("custom_stock_comparison") or []
 	purities = purity_items(

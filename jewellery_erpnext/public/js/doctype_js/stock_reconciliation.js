@@ -496,12 +496,12 @@ function sr_lock_items_for_approval(frm) {
 	frappe.after_ajax(() => setTimeout(remove_row_buttons, 0));
 }
 
-// "Get Child Stock Reconcilliation": the children's side of Stock Comparison. This reconciliation's
-// own quantities are put there on save (stock_reonciliation.sync_comparison_from_items); this
-// button adds what every Child Stock Reconcilation (not cancelled) counted, as totals, so pressing
-// it again never double-counts. It replaces the handler of the DB Client Script
-// "Stock Reconciliation Get work Order" (one child at a time, both sides at once); the rest of
-// that script is untouched.
+// "Get Child Stock Reconcilliation": builds Stock Comparison with both sides at once -- this
+// reconciliation's own quantities from Items and what every Child Stock Reconcilation (not
+// cancelled) counted, as totals, so pressing it again never double-counts. Once built, each save
+// keeps this reconciliation's side current (stock_reonciliation.sync_comparison_from_items). It
+// replaces the handler of the DB Client Script "Stock Reconciliation Get work Order" (one child at
+// a time, both sides at once); the rest of that script is untouched.
 const SR_GET_CHILD_BUTTON = "custom_get_child_stock_reconcilliation";
 
 function sr_take_over_get_child_button() {
