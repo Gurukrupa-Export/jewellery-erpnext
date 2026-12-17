@@ -26,7 +26,6 @@ def validate(self, method):
 		self.set_work_order_operations()
 
 
-@frappe.whitelist()
 def get_work_orders(self):
 	if not self.get("is_combine"):
 		return

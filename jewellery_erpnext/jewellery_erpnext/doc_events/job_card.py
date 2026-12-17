@@ -139,6 +139,8 @@ def create_new_job_card(
 	workstation,
 	employee,
 ):
+	frappe.has_permission("Job Card", "create", throw=True)
+	frappe.has_permission("Work Order", "write", work_order, throw=True)
 	doc = frappe.new_doc("Job Card")
 	doc.company = company
 	doc.posting_date = posting_date
@@ -196,6 +198,7 @@ def create_stock_entry(
 	to_job_card=None,
 	next_operation=None,
 ):
+	frappe.has_permission("Stock Entry", "submit", throw=True)
 	doc = frappe.new_doc("Stock Entry")
 	doc.stock_entry_type = "Material Transfer for Manufacture"
 	doc.company = company
@@ -221,7 +224,6 @@ def create_stock_entry(
 	)
 
 
-@frappe.whitelist()
 def create_stock_entry_material_receipt(
 	company,
 	work_order,
@@ -273,6 +275,7 @@ def create_internal_transfer(
 	next_operation=None,
 	balance_gross=None,
 ):
+	frappe.has_permission("Job Card Internal Transfer", "submit", throw=True)
 	if balance_gross < gross_wt:
 		return frappe.throw(_("Gross Weight Greater Than Balance Gross !"))
 	doc = frappe.new_doc("Job Card Internal Transfer")
@@ -1097,6 +1100,7 @@ def set_total_out_weight_fields(self):
 
 @frappe.whitelist()
 def stock_entry_detail(item):
+	frappe.has_permission("Job Card", "read", item, throw=True)
 	job_card = frappe.get_doc("Job Card", item)
 
 	JobCard = frappe.qb.DocType("Job Card")

@@ -387,6 +387,10 @@ class TestStockEntryEndpoints(_Base):
 			)
 		)
 		self.log_error = self._start(patch.object(frappe, "log_error"))
+		# The row-ownership guard reads the real Combine Job Card Detail; these rows are fakes.
+		self.check_write = self._start(
+			patch.object(cjc, "_check_combine_job_card_write")
+		)
 
 	def test_create_stock_entry_skips_cards_without_items_and_logs_failures(self):
 		made = {"JC-1": SimpleNamespace(name="SE-NEW-1", save=MagicMock())}
@@ -406,6 +410,10 @@ class TestStockEntryEndpoints(_Base):
 			"Combine Job Card Detail", "D-1", "stock_entry", "SE-NEW-1"
 		)
 		self.log_error.assert_called_once()
+		# Every row that is acted on is checked; JC-2 has no items and is skipped first.
+		self.assertEqual(
+			[c.args[0] for c in self.check_write.call_args_list], ["D-1", "D-3"]
+		)
 
 	def test_submit_stock_entry_returns_the_failures(self):
 		failed = cjc.submit_stock_entry('[["SE-1", "D-1"], ["SE-2", "D-2"]]')
@@ -415,3 +423,6 @@ class TestStockEntryEndpoints(_Base):
 			"Combine Job Card Detail", "D-1", "submitted", 1
 		)
 		self.log_error.assert_called_once()
+		self.assertEqual(
+			[c.args[0] for c in self.check_write.call_args_list], ["D-1", "D-2"]
+		)

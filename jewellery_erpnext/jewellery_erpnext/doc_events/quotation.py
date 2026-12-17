@@ -116,6 +116,8 @@ def _find_item_bom(item_code, serial_no, bom_cache):
 
 @frappe.whitelist()
 def update_status(quotation_id):
+	# The Close / Re-open buttons are only shown to users with submit on the Quotation.
+	frappe.has_permission("Quotation", "submit", quotation_id, throw=True)
 	status = frappe.db.get_value("Quotation", quotation_id, "status")
 	if status != "Closed":
 		frappe.db.set_value("Quotation", quotation_id, "status", "Closed")
@@ -346,6 +348,7 @@ def create_bom_scientifically(self):
 @frappe.whitelist()
 def generate_bom(name):
 	self = frappe.get_doc("Quotation", name)
+	self.check_permission("read")
 	validate_finished_items_stock_and_serial(self)
 	self.flags.can_be_saved = True
 	frappe.enqueue(
@@ -1605,7 +1608,6 @@ def _get_customer_pricing_context(self, customer):
 create_new_bom = create_tracking_bom_directly
 
 
-@frappe.whitelist()
 def xl_preview(docname):
 	doc = frappe.get_doc("Quotation", docname)
 	precision = frappe.get_value(

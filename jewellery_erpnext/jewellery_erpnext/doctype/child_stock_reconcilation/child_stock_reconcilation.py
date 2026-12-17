@@ -67,6 +67,7 @@ class ChildStockReconcilation(Document):
 			stock_reconciliation = frappe.get_doc(
 				"Stock Reconciliation", self.stock_reconcillation
 			)
+			stock_reconciliation.check_permission("read")
 			self.items = []
 			for item in stock_reconciliation.items:
 				self.append(

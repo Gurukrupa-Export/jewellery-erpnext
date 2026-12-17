@@ -206,6 +206,9 @@ class QC(Document):
 
 @frappe.whitelist()
 def receive_gross_wt_from_qc(doc_name, mwo, mnf_opt, eir, g_wt, r_gwt):
+	frappe.has_permission("QC", "read", doc_name, throw=True)
+	if eir:
+		frappe.has_permission("Employee IR", "read", eir, throw=True)
 	try:
 		db.begin()
 		# Set Recieving Weight same operation in QC List

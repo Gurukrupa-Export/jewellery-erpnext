@@ -648,6 +648,8 @@ def validate_copy_bom(po_doc):
 
 @frappe.whitelist()
 def make_quotation(source_name, target_doc=None):
+	frappe.has_permission("Purchase Order", "read", source_name, throw=True)
+
 	def set_missing_values(source, target):
 		from erpnext.controllers.accounts_controller import (
 			get_default_taxes_and_charges,

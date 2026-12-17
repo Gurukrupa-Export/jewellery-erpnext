@@ -771,7 +771,6 @@ def validate_gemstone_item(self):
 					)
 
 
-@frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def get_filtered_batches(doctype, txt, searchfield, start, page_len, filters):
 	data = get_batch_no(doctype, txt, searchfield, start, page_len, filters)

@@ -518,6 +518,15 @@ class CombineJobCard(Document):
 			jc_doc.save()
 
 
+def _check_combine_job_card_write(detail_row):
+	"""The client names the Combine Job Card Detail row to stamp; it must belong to a Combine
+	Job Card the user can write, or any row on the site could be stamped."""
+	parent = frappe.db.get_value("Combine Job Card Detail", detail_row, "parent")
+	if not parent:
+		frappe.throw(_("Combine Job Card row {0} not found").format(detail_row))
+	frappe.has_permission("Combine Job Card", "write", parent, throw=True)
+
+
 @frappe.whitelist()
 def create_stock_entry(job_cards):
 	job_cards = json.loads(job_cards)
@@ -526,6 +535,7 @@ def create_stock_entry(job_cards):
 		doc = frappe.get_doc("Job Card", jc[0])
 		if not doc.get("items", []):
 			continue
+		_check_combine_job_card_write(jc[1])
 		try:
 			doc = make_stock_entry(jc[0])
 			doc.save()
@@ -543,6 +553,7 @@ def submit_stock_entry(doclist):
 	doclist = json.loads(doclist)
 	failed = []
 	for name in doclist:
+		_check_combine_job_card_write(name[1])
 		try:
 			doc = frappe.get_doc("Stock Entry", name[0])
 			doc.submit()
