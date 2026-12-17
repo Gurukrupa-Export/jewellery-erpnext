@@ -183,145 +183,170 @@ frappe.ui.form.on("Employee IR", {
 					]),
 				});
 			}
-			let wo_limit = await get_employee_ir_wo_limit(frm);
-			let tree_number = await scanned_tree_number(frm, scanned);
-			if (wo_limit > 0 && frm.doc.employee_ir_operations.length >= wo_limit) {
-				frappe.throw(
-					__("Only {0} work order(s) allowed per Employee IR for department {1}.", [
-						wo_limit,
-						frm.doc.department,
-					])
-				);
+			// The check above sees only rows already in the grid, but the row is added only after
+			// the four server round trips below. A second scan of the same code inside that window
+			// -- a scanner that sends the code twice, or an operator re-scanning because nothing
+			// has appeared yet -- passed the check and added the row twice
+			// (MWO-KGJPL-MU02335-003-2-91.75-Y-01 on kggk-prod, 16 Dec 2026). Hold the code while
+			// its lookup runs and drop the repeat. The save-time guards still reject any duplicate.
+			frm._mwo_scans_in_flight = frm._mwo_scans_in_flight || new Set();
+			if (frm._mwo_scans_in_flight.has(scanned)) {
+				frappe.show_alert({
+					message: __("Manufacturing Work Order {0} is still loading.", [scanned]),
+					indicator: "orange",
+				});
+				return;
 			}
-			// One Employee IR = one casting tree. The server twin is
-			// tree_casting.validate_single_casting_tree, reached from EmployeeIR.validate on every
-			// save; this is the fail-fast copy so the scanner refuses the code at the desk instead
-			// of the operator finding out at save -- the same division of labour the
-			// duplicate-work-order check above has with validate_duplication_and_gr_wt.
-			//
-			// Self-scoping: scanned_tree_number already answers null off a Receive and off a
-			// non-casting operation, so this is inert on an Issue and on a finding repack. A work
-			// order on NO tree abstains exactly as the server does -- its casting Issue may have
-			// been cancelled underneath the operator, which is a different problem.
-			//
-			// Best-effort by nature: rows added through Get Operations carry no tree_number until
-			// the next save, so a scan onto such a form cannot see the conflict. The server guard
-			// is the enforcement point.
-			if (tree_number) {
-				let other = (frm.doc.employee_ir_operations || []).find(
-					(item) => item.tree_number && item.tree_number !== tree_number
-				);
-				if (other) {
+			frm._mwo_scans_in_flight.add(scanned);
+			try {
+				let wo_limit = await get_employee_ir_wo_limit(frm);
+				let tree_number = await scanned_tree_number(frm, scanned);
+				if (wo_limit > 0 && frm.doc.employee_ir_operations.length >= wo_limit) {
+					frappe.throw(
+						__("Only {0} work order(s) allowed per Employee IR for department {1}.", [
+							wo_limit,
+							frm.doc.department,
+						])
+					);
+				}
+				// One Employee IR = one casting tree. The server twin is
+				// tree_casting.validate_single_casting_tree, reached from EmployeeIR.validate on every
+				// save; this is the fail-fast copy so the scanner refuses the code at the desk instead
+				// of the operator finding out at save -- the same division of labour the
+				// duplicate-work-order check above has with validate_duplication_and_gr_wt.
+				//
+				// Self-scoping: scanned_tree_number already answers null off a Receive and off a
+				// non-casting operation, so this is inert on an Issue and on a finding repack. A work
+				// order on NO tree abstains exactly as the server does -- its casting Issue may have
+				// been cancelled underneath the operator, which is a different problem.
+				//
+				// Best-effort by nature: rows added through Get Operations carry no tree_number until
+				// the next save, so a scan onto such a form cannot see the conflict. The server guard
+				// is the enforcement point.
+				if (tree_number) {
+					let other = (frm.doc.employee_ir_operations || []).find(
+						(item) => item.tree_number && item.tree_number !== tree_number
+					);
+					if (other) {
+						frappe.throw({
+							title: __("Different Casting Tree"),
+							message: __(
+								"Manufacturing Work Order {0} is on casting tree {1}, but this Employee IR is already receiving tree {2}. One Employee IR can receive only ONE casting tree — finish this one and start a new Employee IR for {1}.",
+								[scanned, tree_number, other.tree_number]
+							),
+						});
+					}
+				}
+				frm.doc.employee_ir_operations.forEach(function (item) {
+					if (item.manufacturing_work_order == frm.doc.scan_mwo)
+						frappe.throw(__("{0} Manufacturing Work Order already exists", [frm.doc.scan_mwo]));
+				});
+				// if (frm.doc.employee_ir_operations.length > 30) {
+				// 	frappe.throw(__("Only 30 MOP allowed in one document"));
+				// }
+				var query_filters = {
+					department: frm.doc.department,
+					manufacturing_work_order: scanned,
+				};
+				if (frm.doc.type == "Issue") {
+					query_filters["department_ir_status"] = ["not in", ["In-Transit", "Revert"]];
+					query_filters["status"] = ["in", ["Not Started"]];
+					if (
+						!["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
+							frm.doc.department
+						)
+					)
+						query_filters["operation"] = ["is", "not set"];
+					// if (
+					// 	["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
+					// 		frm.doc.department
+					// 	)
+					// )
+					// 	query_filters["department_ir_status"] = ["=", "Received"];
+
+					if (frm.doc.subcontracting == "Yes") {
+						query_filters["employee"] = ["is", "not set"];
+					} else {
+						query_filters["subcontractor"] = ["is", "not set"];
+					}
+					add_process_filter(frm, query_filters);
+				} else {
+					// if (frm.doc.operation != "CAD Updation")
+					query_filters["status"] = ["in", ["On Hold", "WIP", "QC Completed"]];
+					query_filters["operation"] = frm.doc.operation;
+					if (frm.doc.employee && frm.doc.operation != "CAD Updation")
+						query_filters["employee"] = frm.doc.employee;
+					if (frm.doc.subcontractor && frm.doc.subcontracting == "Yes")
+						query_filters["subcontractor"] = frm.doc.subcontractor;
+				}
+
+				// Awaited, not chained, so the code stays held (see above) until its row is on the grid.
+				let values =
+					(
+						await frappe.db.get_value("Manufacturing Operation", query_filters, [
+							"name",
+							"manufacturing_work_order",
+							"status",
+							"gross_wt",
+							"diamond_wt",
+							"diamond_pcs",
+							"gemstone_wt",
+							"gemstone_pcs",
+						])
+					).message || {};
+
+				if (!values.manufacturing_work_order) {
 					frappe.throw({
-						title: __("Different Casting Tree"),
-						message: __(
-							"Manufacturing Work Order {0} is on casting tree {1}, but this Employee IR is already receiving tree {2}. One Employee IR can receive only ONE casting tree — finish this one and start a new Employee IR for {1}.",
-							[scanned, tree_number, other.tree_number]
-						),
+						title: __("Message"),
+						message: __("No Manufacturing Operation found for {0} in {1}", [
+							frappe.utils.escape_html(scanned),
+							frm.doc.department,
+						]),
 					});
 				}
-			}
-			frm.doc.employee_ir_operations.forEach(function (item) {
-				if (item.manufacturing_work_order == frm.doc.scan_mwo)
-					frappe.throw(__("{0} Manufacturing Work Order already exists", [frm.doc.scan_mwo]));
-			});
-			// if (frm.doc.employee_ir_operations.length > 30) {
-			// 	frappe.throw(__("Only 30 MOP allowed in one document"));
-			// }
-			var query_filters = {
-				department: frm.doc.department,
-				manufacturing_work_order: scanned,
-			};
-			if (frm.doc.type == "Issue") {
-				query_filters["department_ir_status"] = ["not in", ["In-Transit", "Revert"]];
-				query_filters["status"] = ["in", ["Not Started"]];
-				if (
-					!["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
-						frm.doc.department
-					)
-				)
-					query_filters["operation"] = ["is", "not set"];
-				// if (
-				// 	["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
-				// 		frm.doc.department
-				// 	)
-				// )
-				// 	query_filters["department_ir_status"] = ["=", "Received"];
+				let a =
+					(
+						await frappe.db.get_value(
+							"QC",
+							{
+								manufacturing_work_order: values.manufacturing_work_order,
+								manufacturing_operation: values.name,
+								status: ["!=", "Rejected"],
+								docstatus: 1,
+							},
+							["name", "received_gross_wt"]
+						)
+					).message || {};
 
-				if (frm.doc.subcontracting == "Yes") {
-					query_filters["employee"] = ["is", "not set"];
-				} else {
-					query_filters["subcontractor"] = ["is", "not set"];
-				}
-				add_process_filter(frm, query_filters);
-			} else {
-				// if (frm.doc.operation != "CAD Updation")
-				query_filters["status"] = ["in", ["On Hold", "WIP", "QC Completed"]];
-				query_filters["operation"] = frm.doc.operation;
-				if (frm.doc.employee && frm.doc.operation != "CAD Updation")
-					query_filters["employee"] = frm.doc.employee;
-				if (frm.doc.subcontractor && frm.doc.subcontracting == "Yes")
-					query_filters["subcontractor"] = frm.doc.subcontractor;
-			}
-
-			frappe.db
-				.get_value("Manufacturing Operation", query_filters, [
-					"name",
-					"manufacturing_work_order",
-					"status",
-					"gross_wt",
-					"diamond_wt",
-					"diamond_pcs",
-					"gemstone_wt",
-					"gemstone_pcs",
-				])
-				.then((r) => {
-					let values = r.message;
-
-					if (values.manufacturing_work_order) {
-						add_qc_row(values);
-					} else {
-						frappe.throw({
-							title: __("Message"),
-							message: __("No Manufacturing Operation found for {0} in {1}", [
-								frappe.utils.escape_html(scanned),
-								frm.doc.department,
-							]),
-						});
-					}
-					frm.set_value("scan_mwo", "");
-				});
-
-			function add_qc_row(values) {
-				frappe.db.get_value(
-					"QC",
-					{
+				// Last look before adding: the grid may have changed while the lookups ran (Get
+				// Operations, Load Full Casting Tree, or the same operation reached by another code).
+				let on_form = (frm.doc.employee_ir_operations || []).some(
+					(item) =>
+						item.manufacturing_work_order == values.manufacturing_work_order ||
+						item.manufacturing_operation == values.name
+				);
+				if (!on_form) {
+					let row = frm.add_child("employee_ir_operations", {
 						manufacturing_work_order: values.manufacturing_work_order,
 						manufacturing_operation: values.name,
-						status: ["!=", "Rejected"],
-						docstatus: 1,
-					},
-					["name", "received_gross_wt"],
-					function (a) {
-						let row = frm.add_child("employee_ir_operations", {
-							manufacturing_work_order: values.manufacturing_work_order,
-							manufacturing_operation: values.name,
-							qc: a.name,
-							received_gross_wt: a.received_gross_wt,
-							gross_wt: values.gross_wt,
-							diamond_wt: values.diamond_wt,
-							diamond_pcs: values.diamond_pcs,
-							gemstone_wt: values.gemstone_wt,
-							gemstone_pcs: values.gemstone_pcs,
-							tree_number: tree_number,
-						});
-						frm.refresh_field("employee_ir_operations");
-						fill_estimated_rpt_wt(frm, row);
-						apply_tree_header(frm);
-						load_repeat_flag(frm);
-						scroll_grid_to_last_row(frm, "employee_ir_operations");
-					}
-				);
+						qc: a.name,
+						received_gross_wt: a.received_gross_wt,
+						gross_wt: values.gross_wt,
+						diamond_wt: values.diamond_wt,
+						diamond_pcs: values.diamond_pcs,
+						gemstone_wt: values.gemstone_wt,
+						gemstone_pcs: values.gemstone_pcs,
+						tree_number: tree_number,
+					});
+					frm.refresh_field("employee_ir_operations");
+					fill_estimated_rpt_wt(frm, row);
+					apply_tree_header(frm);
+					load_repeat_flag(frm);
+					scroll_grid_to_last_row(frm, "employee_ir_operations");
+				}
+				frm.set_value("scan_mwo", "");
+			} finally {
+				frm._mwo_scans_in_flight.delete(scanned);
 			}
 		}
 	},
