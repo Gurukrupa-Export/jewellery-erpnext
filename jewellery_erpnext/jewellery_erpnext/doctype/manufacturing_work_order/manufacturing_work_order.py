@@ -1820,8 +1820,17 @@ def _split_cancel_job_id(docname):
 def _cancel_split_blocking_stock_entries(docname, requested_by, reopen=None):
 	"""The queued half of cancel_split_blocking_stock_entries."""
 	# Frappe re-runs a job that hit 1205/1213 without its user -- as Administrator, which
-	# would skip the permission checks every cancel makes.
+	# would skip the permission checks every cancel makes. The caller's user is restored
+	# afterwards so nothing run later in this process inherits the requester's session.
+	previous_user = frappe.session.user
 	frappe.set_user(requested_by)
+	try:
+		_cancel_split_blocking_stock_entries_as_user(docname, requested_by, reopen)
+	finally:
+		frappe.set_user(previous_user)
+
+
+def _cancel_split_blocking_stock_entries_as_user(docname, requested_by, reopen=None):
 	reopened, cancelled, current = [], [], docname
 	try:
 		blocking = _check_split_cancel(docname, confirmed_reopen=reopen or [])
