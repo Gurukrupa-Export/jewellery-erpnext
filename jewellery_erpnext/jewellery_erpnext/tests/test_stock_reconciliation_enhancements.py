@@ -2165,12 +2165,6 @@ class TestSyncComparisonFromItems(_Base):
 	"""On save, Stock Comparison takes this reconciliation's own quantities from Items; the
 	children's side (qty) is kept."""
 
-	def setUp(self):
-		super().setUp()
-		self.stack.enter_context(
-			patch.object(sr, "_has_child_reconciliations", return_value=True)
-		)
-
 	@staticmethod
 	def _doc(items, comparison, fields=("custom_stock_comparison",)):
 		return _Doc(meta=_Meta(fields), items=items, custom_stock_comparison=comparison)
@@ -2490,65 +2484,153 @@ class TestPurityDifferenceWiring(_Base):
 			self.assertIn("add_stock_reconciliation_purity_difference", f.read())
 
 
-class TestComparisonOnlyWithChildren(_Base):
-	def test_no_child_no_rows(self):
+class TestComparisonWithoutChildren(_Base):
+	def test_no_child_yet_rows_filled_without_a_difference(self):
 		doc = _Doc(
-			meta=_Meta(("custom_stock_comparison",)),
+			meta=_Meta(("custom_stock_comparison", "custom_apply_workflow")),
 			name="MAT-RECO-1",
-			items=[_row(item_code="A", qty=5)],
+			items=[_row(item_code="A", qty=5), _row(item_code="B", qty=2)],
 			custom_stock_comparison=[],
+			custom_apply_workflow=0,
 		)
-		self.stack.enter_context(
-			patch.object(sr, "_has_child_reconciliations", return_value=False)
-		)
-		sr.sync_comparison_from_items(doc)
-		# nothing to compare: no rows that would read as differences (and flag it for approval)
-		self.assertEqual(doc.custom_stock_comparison, [])
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		# no Child Stock Reconcilation is looked up: the siteless db stub fails on any query
+		sr.set_reconciliation_summaries(doc)
+		rows = {r.item_code: r for r in doc.custom_stock_comparison}
+		self.assertEqual({k: r.currenty_qty for k, r in rows.items()}, {"A": 5.0, "B": 2.0})
+		self.assertEqual([r.diff_qty for r in rows.values()], [0.0, 0.0])  # not counted yet
+		self.assertEqual(doc.custom_apply_workflow, 0)
 
 
-class TestComparisonWaitsForGetChild(_Base):
-	"""Save refreshes this reconciliation's side only once "Get Child Stock Reconcilliation" has
-	built Stock Comparison: rows added earlier would carry a child qty of 0, read as differences,
-	and the site's "Adjust Qty" script would flag the reconciliation for approval for good."""
+class TestNotCountedYet(_Base):
+	"""Save fills this reconciliation's side from Items; a row whose child quantity has not been
+	fetched yet shows no difference, so the site's "Adjust Qty" script (it reads diff_qty, and
+	never clears custom_apply_workflow) does not flag it."""
 
 	def setUp(self):
 		super().setUp()
-		self.has_child = self.stack.enter_context(
-			patch.object(sr, "_has_child_reconciliations", return_value=True)
-		)
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
 
 	@staticmethod
-	def _doc(comparison, apply_workflow=0):
+	def _doc(comparison, apply_workflow=0, items=None):
 		return _Doc(
 			meta=_Meta(("custom_stock_comparison", "custom_apply_workflow")),
 			name="MAT-RECO-1",
-			items=[_row(item_code="A", qty=5)],
+			items=items if items is not None else [_row(item_code="A", qty=5)],
 			custom_stock_comparison=comparison,
 			custom_apply_workflow=apply_workflow,
 		)
 
-	def test_child_exists_but_not_fetched_yet_no_rows(self):
-		doc = self._doc([])
-		sr.sync_comparison_from_items(doc)
-		self.assertEqual(doc.custom_stock_comparison, [])
-		# nothing reads as a difference, so nothing for "Adjust Qty" to flag
-		self.assertEqual(sr.difference_summary(doc.custom_stock_comparison), (0.0, 0.0))
-		self.has_child.assert_not_called()  # an empty table needs no query
+	@staticmethod
+	def _adjust_qty(doc):
+		"""The site's "Adjust Qty" Server Script, with its tolerance of 0 on kggk."""
+		for row in doc.custom_stock_comparison:
+			if abs(flt(row.diff_qty)) > 0:
+				doc.custom_apply_workflow = 1
 
-	def test_after_get_child_this_side_follows_items(self):
-		doc = self._doc([_row(item_code="A", qty=5.0, currenty_qty=2.0)])
-		sr.sync_comparison_from_items(doc)
-		self.assertEqual(doc.custom_stock_comparison[0].currenty_qty, 5.0)
-		self.assertEqual(doc.custom_stock_comparison[0].qty, 5.0)
+	def test_save_before_get_child_fills_this_side_without_a_difference(self):
+		doc = self._doc([])
+		sr.set_reconciliation_summaries(doc)
+		self._adjust_qty(doc)
+		(row,) = doc.custom_stock_comparison
+		self.assertEqual(row.currenty_qty, 5.0)  # requirement: filled on Save
+		self.assertEqual(row.qty, 0.0)
+		self.assertFalse(row.child_qty_fetched)
+		self.assertEqual(row.diff_qty, 0.0)  # not counted yet
+		self.assertEqual(doc.custom_apply_workflow, 0)  # direct Submit still possible
+
+	def test_fetched_zero_is_a_real_difference(self):
+		# Get Child found nothing for A: missing in the physical count
+		doc = self._doc([_row(item_code="A", qty=0.0, currenty_qty=0.0, child_qty_fetched=1)])
+		sr.set_reconciliation_summaries(doc)
+		self._adjust_qty(doc)
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 5.0)
+		self.assertEqual(doc.custom_apply_workflow, 1)
+
+	def test_a_typed_child_quantity_counts(self):
+		doc = self._doc([_row(item_code="A", qty=3.0, currenty_qty=5.0)])
+		sr.set_reconciliation_summaries(doc)
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 2.0)
+
+	def test_new_item_after_get_child_is_not_counted_yet(self):
+		doc = self._doc(
+			[_row(item_code="A", qty=5.0, currenty_qty=5.0, child_qty_fetched=1)],
+			items=[_row(item_code="A", qty=5), _row(item_code="B", qty=2)],
+		)
+		sr.set_reconciliation_summaries(doc)
+		rows = {r.item_code: r for r in doc.custom_stock_comparison}
+		self.assertEqual(rows["B"].currenty_qty, 2.0)
+		self.assertEqual((rows["A"].diff_qty, rows["B"].diff_qty), (0.0, 0.0))
 
 	def test_a_flag_already_set_is_kept(self):
 		# matching counts after an earlier difference: still goes through approval, as before
-		doc = self._doc([_row(item_code="A", qty=5.0, currenty_qty=2.0)], apply_workflow=1)
-		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
-		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		doc = self._doc(
+			[_row(item_code="A", qty=5.0, currenty_qty=2.0, child_qty_fetched=1)],
+			apply_workflow=1,
+		)
 		sr.set_reconciliation_summaries(doc)  # the whole validate summary step
 		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 0.0)  # counts match now
 		self.assertEqual(doc.custom_apply_workflow, 1)
+
+	def test_not_counted_yet_rows_stay_out_of_the_totals(self):
+		rows = [
+			_row(item_code="A", qty=0.0, currenty_qty=7.0),  # not counted yet
+			_row(item_code="B", qty=0.0, currenty_qty=3.0, child_qty_fetched=1),
+		]
+		self.assertEqual(sr.difference_summary(rows), (3.0, 0.0))
+
+
+class TestChildQtyFetchedWiring(_Base):
+	def test_field_on_stock_comparison(self):
+		import os
+
+		path = os.path.join(
+			os.path.dirname(hooks.__file__),
+			"jewellery_erpnext",
+			"doctype",
+			"stock_comparison",
+			"stock_comparison.json",
+		)
+		with open(path) as f:
+			meta = json.load(f)
+		field = next(f for f in meta["fields"] if f["fieldname"] == "child_qty_fetched")
+		self.assertEqual((field["fieldtype"], field["hidden"]), ("Check", 1))
+		self.assertIn("child_qty_fetched", meta["field_order"])
+
+	def test_patch_runs_before_the_purity_backfill(self):
+		import os
+
+		with open(os.path.join(os.path.dirname(hooks.__file__), "patches.txt")) as f:
+			post = f.read().split("[post_model_sync]", 1)[1]
+		marker = post.index("jewellery_erpnext.patches.set_stock_comparison_child_qty_fetched")
+		backfill = post.index(
+			"jewellery_erpnext.patches.set_stock_reconciliation_purity_difference"
+		)
+		self.assertLess(marker, backfill)
+
+	def test_patch_marks_existing_rows(self):
+		from jewellery_erpnext.patches import set_stock_comparison_child_qty_fetched as patch_
+
+		calls = []
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda name: True,
+					has_column=lambda dt, col: True,
+					set_value=lambda *a, **kw: calls.append((a, kw)),
+				),
+			)
+		)
+		patch_.execute()
+		(args, kwargs), = calls
+		self.assertEqual(args[0], "Stock Comparison")
+		self.assertEqual(args[1], {"parenttype": "Stock Reconciliation", "child_qty_fetched": 0})
+		self.assertEqual(args[2:], ("child_qty_fetched", 1))
+		self.assertFalse(kwargs["update_modified"])
 
 
 class TestAlloyNeverUnderAMetalPurity(_Base):

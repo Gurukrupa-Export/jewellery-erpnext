@@ -19,6 +19,7 @@
   "qty",
   "currenty_qty",
   "diff_qty",
+  "child_qty_fetched",
   "pure_weight",
   "qty_to_adjust",
   "valuation_rate",
@@ -263,6 +264,15 @@
    "read_only": 1
   },
   {
+   "default": "0",
+   "description": "Set by Get Child Stock Reconcilliation. Until then a row with no child quantity is not counted yet, so it shows no difference.",
+   "fieldname": "child_qty_fetched",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Child Quantity Fetched",
+   "read_only": 1
+  },
+  {
    "columns": 1,
    "description": "Pure weight of the difference: Difference x purity % / 100 (metal and finding items).",
    "fieldname": "pure_weight",
@@ -297,7 +307,7 @@
  "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-11-17 10:00:00.000000",
+ "modified": "2026-12-17 11:00:00.000000",
  "modified_by": "shubham_k@gkexport.com",
  "module": "Jewellery Erpnext",
  "name": "Stock Comparison",

@@ -140,6 +140,12 @@ function sr_pure_weight(qty, purity) {
 	return purity ? flt((flt(qty) * flt(purity)) / 100, SR_PRECISION) : 0;
 }
 
+// The child quantity is a count once Get Child fetched it, or when it is non-zero (typed in);
+// stock_reonciliation._child_qty_known.
+function sr_child_qty_known(row) {
+	return Boolean(cint(row.child_qty_fetched) || flt(row.qty));
+}
+
 async function sr_recalculate(frm) {
 	if (frm.doc.docstatus !== 0) return;
 	const items = frm.doc.items || [];
@@ -194,7 +200,11 @@ async function sr_recalculate(frm) {
 	let negative = 0;
 	const comparison_pure_weight = frappe.meta.has_field("Stock Comparison", "pure_weight");
 	comparison.forEach((row) => {
-		row.diff_qty = flt(flt(row.currenty_qty) - flt(row.qty), SR_PRECISION);
+		// A row not counted yet (Save added it before Get Child) has no difference, as on the
+		// server.
+		row.diff_qty = sr_child_qty_known(row)
+			? flt(flt(row.currenty_qty) - flt(row.qty), SR_PRECISION)
+			: 0;
 		if (row.diff_qty > 0) positive += row.diff_qty;
 		if (row.diff_qty < 0) negative -= row.diff_qty;
 		if (comparison_pure_weight) {
@@ -496,10 +506,11 @@ function sr_lock_items_for_approval(frm) {
 	frappe.after_ajax(() => setTimeout(remove_row_buttons, 0));
 }
 
-// "Get Child Stock Reconcilliation": builds Stock Comparison with both sides at once -- this
-// reconciliation's own quantities from Items and what every Child Stock Reconcilation (not
-// cancelled) counted, as totals, so pressing it again never double-counts. Once built, each save
-// keeps this reconciliation's side current (stock_reonciliation.sync_comparison_from_items). It
+// "Get Child Stock Reconcilliation": the children's side of Stock Comparison. This
+// reconciliation's own quantities are put there on save
+// (stock_reonciliation.sync_comparison_from_items), as rows "not counted yet" (child_qty_fetched
+// 0, no difference); this button adds what every Child Stock Reconcilation (not cancelled)
+// counted, as totals, so pressing it again never double-counts, and marks every row fetched. It
 // replaces the handler of the DB Client Script "Stock Reconciliation Get work Order" (one child at
 // a time, both sides at once); the rest of that script is untouched.
 const SR_GET_CHILD_BUTTON = "custom_get_child_stock_reconcilliation";
@@ -553,9 +564,11 @@ async function sr_get_child_quantities(frm) {
 		const total = totals[k];
 		if (k) seen.add(k);
 		set_own(row, k);
-		// A row the children did not count gets 0 on their side.
+		// A row the children did not count gets 0 on their side: now a count, not "not counted
+		// yet".
 		row.qty = total ? flt(total.qty) : 0;
 		row.custom_gross_weight = total ? flt(total.gross_weight) : 0;
+		row.child_qty_fetched = 1;
 		if (total) {
 			row.item_code = row.item_code || total.item_code;
 			row.warehouse = row.warehouse || total.warehouse;
@@ -571,6 +584,7 @@ async function sr_get_child_quantities(frm) {
 		if (by_work_order) row.custom_manufacturing_work_order = k;
 		row.qty = total ? flt(total.qty) : 0;
 		row.custom_gross_weight = total ? flt(total.gross_weight) : 0;
+		row.child_qty_fetched = 1;
 		set_own(row, k);
 		seen.add(k);
 	};

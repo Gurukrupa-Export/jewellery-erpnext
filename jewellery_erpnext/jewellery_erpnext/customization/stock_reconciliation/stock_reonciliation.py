@@ -203,13 +203,28 @@ def build_item_group_summary(rows, purities=None):
 	return summary, flt(grand_total, PRECISION)
 
 
+def _child_qty_known(row):
+	"""Whether a Stock Comparison row's child quantity is a count: "Get Child Stock
+	Reconcilliation" fetched it (``child_qty_fetched``), or it is non-zero (typed in). A row Save
+	added from Items before the children's quantities were fetched has 0 there, which means "not
+	counted yet"."""
+	return bool(cint(row.get("child_qty_fetched")) or flt(row.get("qty")))
+
+
 def difference_summary(rows):
 	"""Set each Stock Comparison row's signed ``diff_qty`` (Stock Reconciliation qty - Child Stock
 	Reconciliation qty) and return ``(positive_total, negative_total)``; the negative total is a
-	magnitude."""
+	magnitude. A row not counted yet (``_child_qty_known``) has no difference: it stays out of the
+	totals, the pure weight and the Purity-wise Difference, and the site's "Adjust Qty" Server
+	Script (which reads ``diff_qty``) does not flag the reconciliation for approval because of
+	it."""
 	positive = negative = 0.0
 	for row in rows:
-		diff = flt(flt(row.get("currenty_qty")) - flt(row.get("qty")), PRECISION)
+		diff = (
+			flt(flt(row.get("currenty_qty")) - flt(row.get("qty")), PRECISION)
+			if _child_qty_known(row)
+			else 0.0
+		)
 		row.diff_qty = diff
 		if diff > 0:
 			positive += diff
@@ -249,35 +264,18 @@ def _comparison_editable(doc):
 	return cint(doc.get("docstatus")) == 0 and _saved_state(doc) != APPROVAL_STATE
 
 
-def _has_child_reconciliations(name):
-	return bool(
-		name
-		and frappe.get_all(
-			CHILD_RECONCILIATION,
-			filters={"stock_reconcillation": name, "docstatus": ["!=", 2]},
-			pluck="name",
-			limit=1,
-		)
-	)
-
-
 def sync_comparison_from_items(doc):
 	"""validate: Stock Comparison takes this reconciliation's own quantities from Items (Quantity
 	in Stock Reconciliation, its gross weight). New keys get a row; a row whose key left Items
 	gets 0, and is dropped when the children counted nothing for it either. The children's side
 	(qty, custom_gross_weight) and Qty to Adjust are never touched here.
 
-	Only while the comparison is editable (``_comparison_editable``: the Draft -> Send For
-	Approval save still copies the final Items), only once the reconciliation has a Child Stock
-	Reconcilation, and only once Stock Comparison has rows ("Get Child Stock Reconcilliation"
-	builds them with both sides at once). Before that, rows with nothing counted yet would read as
-	differences, and the site's "Adjust Qty" Server Script would flag the reconciliation for
-	approval (custom_apply_workflow = 1, which nothing resets, so the direct Submit is gone)."""
+	Every save while the comparison is editable (``_comparison_editable``: the Draft -> Send For
+	Approval save still copies the final Items), whether or not a Child Stock Reconcilation exists
+	yet. A row added here has no child quantity yet (``child_qty_fetched`` 0), so it shows no
+	difference -- and gives the site's "Adjust Qty" Server Script nothing to flag -- until "Get
+	Child Stock Reconcilliation" fetches the children's quantities (``difference_summary``)."""
 	if not doc.meta.has_field("custom_stock_comparison") or not _comparison_editable(doc):
-		return
-	if not doc.get("custom_stock_comparison"):
-		return
-	if not _has_child_reconciliations(doc.get("name")):
 		return
 	items = doc.get("items") or []
 	by_work_order = _comparison_by_work_order(items)
@@ -345,6 +343,7 @@ def sync_comparison_from_items(doc):
 					entry["gross_weight"], PRECISION
 				),
 				"qty": 0.0,
+				"child_qty_fetched": 0,  # not counted yet: no difference until Get Child
 			}
 		)
 
@@ -507,10 +506,10 @@ def set_reconciliation_summaries(self, method=None):
 	Stock Comparison difference with its positive / negative totals. Each field is set only when it exists, so code
 	deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save.
 
-	Once "Get Child Stock Reconcilliation" has built Stock Comparison, each save first refreshes
-	this reconciliation's own quantities in it from Items (``sync_comparison_from_items``); the
-	children's side comes from that button. The positive / negative difference is also summarised
-	per purity."""
+	Each draft save first takes this reconciliation's own quantities into Stock Comparison from
+	Items (``sync_comparison_from_items``); the children's side comes from "Get Child Stock
+	Reconcilliation", and a row shows a difference only once that side is known. The positive /
+	negative difference is also summarised per purity."""
 	items = self.get("items") or []
 	sync_comparison_from_items(self)
 	comparison = self.get("custom_stock_comparison") or []
