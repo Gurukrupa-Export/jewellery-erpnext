@@ -2,34 +2,72 @@ frappe.ui.form.on("Delivery Note", {
 	onload_post_render(frm) {
 		filter_customer(frm);
 	},
+	refresh(frm) {
+		lock_row_inventory_dimension(frm);
+	},
 	sales_type(frm) {
 		filter_customer(frm);
+		lock_row_inventory_dimension(frm);
+		set_row_inventory_dimension(frm);
 	},
 	customer(frm) {
 		get_sales_type(frm);
+		set_row_inventory_dimension(frm);
 	},
 	// onload_post_render: function(frm) {
-    //     // or use refresh / after_save depending on your need
-    //     (frm.doc.items || []).forEach(row => {
-    //         if (row.so_detail && !row.custom_bom) {
-    //             frappe.call({
-    //                 method: "jewellery_erpnext.jewellery_erpnext.doctype.customer_approval.customer_approval.get_bom_no",
-    //                 args: {
-    //                     so_detail: row.so_detail
-    //                 },
-    //                 callback: function(r) {
-    //                     if (r.message) {
-    //                         frappe.model.set_value(row.doctype,row.name,"custom_bom",r.message.name);
+	//     // or use refresh / after_save depending on your need
+	//     (frm.doc.items || []).forEach(row => {
+	//         if (row.so_detail && !row.custom_bom) {
+	//             frappe.call({
+	//                 method: "jewellery_erpnext.jewellery_erpnext.doctype.customer_approval.customer_approval.get_bom_no",
+	//                 args: {
+	//                     so_detail: row.so_detail
+	//                 },
+	//                 callback: function(r) {
+	//                     if (r.message) {
+	//                         frappe.model.set_value(row.doctype,row.name,"custom_bom",r.message.name);
 	// 						// frappe.model.set_value(row.doctype,row.name,"weight_per_unit",r.message.gross_weight);
-    //                     }
-    //                 }
-    //             });
-    //         }
-    //     });
-    // }
+	//                     }
+	//                 }
+	//             });
+	//         }
+	//     });
+	// }
 });
 
+// Outright books Regular Stock, Outwork books Customer Goods (the customer travels only
+// with Customer Goods). Any other Sales Type is left alone. The server sets the same values
+// on save, so this only makes the form show them straight away.
+const SALES_TYPE_INVENTORY_TYPE = {
+	Outright: "Regular Stock",
+	Outwork: "Customer Goods",
+};
+
+// Locked only where the server fills the lane (Outright / Outwork). Any other Sales Type keeps
+// the fields editable, because there the lane is what the user entered on the row.
+function lock_row_inventory_dimension(frm) {
+	const grid = frm.fields_dict.items && frm.fields_dict.items.grid;
+	if (!grid) return;
+	const locked = SALES_TYPE_INVENTORY_TYPE[frm.doc.sales_type] ? 1 : 0;
+	["inventory_type", "customer"].forEach((fieldname) => {
+		grid.update_docfield_property(fieldname, "read_only", locked);
+	});
+}
+
+function set_row_inventory_dimension(frm) {
+	const inventory_type = SALES_TYPE_INVENTORY_TYPE[frm.doc.sales_type];
+	if (!inventory_type) return;
+	const customer = inventory_type === "Customer Goods" ? frm.doc.customer : "";
+	(frm.doc.items || []).forEach((row) => {
+		frappe.model.set_value(row.doctype, row.name, "inventory_type", inventory_type);
+		frappe.model.set_value(row.doctype, row.name, "customer", customer);
+	});
+}
+
 frappe.ui.form.on("Delivery Note Item", {
+	items_add(frm) {
+		set_row_inventory_dimension(frm);
+	},
 	custom_edit_bom: function (frm, cdt, cdn) {
 		var row = locals[cdt][cdn];
 		// console.log("hiii",row);
@@ -1103,12 +1141,9 @@ frappe.ui.form.on("Delivery Note Item", {
 		dialog.show();
 		dialog.$wrapper.find(".modal-dialog").css("max-width", "90%");
 	},
-	
 });
-	
+
 ///////////////////////////////////////////////////
-
-
 
 ///////////////////////////////////////////////////////////////////////////////
 let edit_bom_documents = (
@@ -1149,15 +1184,7 @@ let edit_bom_documents = (
 			},
 		});
 	} else {
-		set_edit_bom_details(
-			doc,
-			dialog,
-			metal_data,
-			diamond_data,
-			gemstone_data,
-			finding_data,
-			other_data
-		);
+		set_edit_bom_details(doc, dialog, metal_data, diamond_data, gemstone_data, finding_data, other_data);
 	}
 };
 
@@ -1345,10 +1372,7 @@ let set_edit_bom_details = (
 	dialog.set_value("diamond_weight", doc.diamond_weight || 0);
 	dialog.set_value("gemstone_weight", doc.gemstone_weight || 0);
 	if (dialog.get_value("sale_key"))
-		dialog.set_value(
-			"saleAmount",
-			dialog.get_value("sale_amount") / dialog.get_value("sale_key")
-		);
+		dialog.set_value("saleAmount", dialog.get_value("sale_amount") / dialog.get_value("sale_key"));
 };
 
 function scan_api_call(input, callback) {
@@ -1402,7 +1426,7 @@ let add_row = (serial_no, frm, row) => {
 					new_row.bom = bom.name;
 					frappe.model.set_value(new_row.doctype, new_row.name, "bom", bom.name);
 					refresh_field("items");
-					frm.trigger("item_code", new_row.doctype, new_row.name);
+					// frm.trigger() is script_manager.trigger(), so one call is enough.
 					frm.script_manager.trigger("item_code", new_row.doctype, new_row.name);
 					row = new_row;
 					resolve(new_row);

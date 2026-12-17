@@ -129,6 +129,29 @@ def customer_making_details(customer, metal_rate_gst, metal_rate, bom_doc):
 def download_cost_sheet(sales_order):
 	"""Generate and download a COST Sheet Excel file with headers only."""
 	require_doc_perm("Sales Order", sales_order)
+	# Stone code / price-list lookups repeat for every stone row of every item. Memoize
+	# them by their exact arguments for this export: same query, same result, run once.
+	lookup_cache = {}
+
+	def _freeze(value):
+		if isinstance(value, dict):
+			return tuple(sorted((k, _freeze(v)) for k, v in value.items()))
+		if isinstance(value, list | tuple):
+			return tuple(_freeze(v) for v in value)
+		return value
+
+	def cached_sql(query, values=(), **kwargs):
+		key = ("sql", query, _freeze(values), _freeze(kwargs))
+		if key not in lookup_cache:
+			lookup_cache[key] = frappe.db.sql(query, values, **kwargs)
+		return lookup_cache[key]
+
+	def cached_get_all(doctype, **kwargs):
+		key = ("get_all", doctype, _freeze(kwargs))
+		if key not in lookup_cache:
+			lookup_cache[key] = frappe.db.get_all(doctype, **kwargs)
+		return lookup_cache[key]
+
 	customer_name = frappe.db.get_value("Sales Order", sales_order, "customer_name")
 	so_doc = frappe.get_doc("Sales Order", sales_order)
 	if customer_name == "Caratlane Trading Private Limited":
@@ -1081,7 +1104,7 @@ def download_cost_sheet(sales_order):
 
 			for item in diamond_detail:
 				total_se_rate = total_se_rate + item.get("se_rate")
-				stone_code = frappe.db.sql(
+				stone_code = cached_sql(
 					"""
 					SELECT rm.customer_code
 					FROM `tabCustomer RM Code Detail` rm
@@ -1103,7 +1126,7 @@ def download_cost_sheet(sales_order):
 					),
 					as_dict=1,
 				)
-				diamond_rate = frappe.db.get_all(
+				diamond_rate = cached_get_all(
 					"Diamond Price List",
 					filters={
 						"diamond_quality": row.get("diamond_quality"),
@@ -1196,7 +1219,7 @@ def download_cost_sheet(sales_order):
 			)
 			total_se_rate = 0
 			for item in gemstone_detail:
-				stone_code = frappe.db.sql(
+				stone_code = cached_sql(
 					"""
 					SELECT rm.customer_code
 					FROM `tabCustomer RM Code Detail` rm
@@ -1218,7 +1241,7 @@ def download_cost_sheet(sales_order):
 				)
 				gemstone_rate = None
 				if stone_code:
-					gemstone_rate = frappe.db.get_all(
+					gemstone_rate = cached_get_all(
 						"Gemstone Price List",
 						filters={
 							"gemstone_quality": item.get("gemstone_quality"),
@@ -1785,7 +1808,7 @@ def download_cost_sheet(sales_order):
 
 			diamond_detail_rows = []
 			for pcs in diamond_pcs:
-				stone_code = frappe.db.sql(
+				stone_code = cached_sql(
 					"""
 					SELECT rm.customer_code
 					FROM `tabCustomer RM Code Detail` rm
@@ -1807,7 +1830,7 @@ def download_cost_sheet(sales_order):
 					),
 					as_dict=1,
 				)
-				diamond_rate = frappe.db.get_all(
+				diamond_rate = cached_get_all(
 					"Diamond Price List",
 					filters={
 						"diamond_quality": row.get("diamond_quality"),
@@ -1875,7 +1898,7 @@ def download_cost_sheet(sales_order):
 
 			gemstone_detail_rows = []
 			for gems in gemstone:
-				stone_code = frappe.db.sql(
+				stone_code = cached_sql(
 					"""
 					SELECT rm.customer_code
 					FROM `tabCustomer RM Code Detail` rm
@@ -1895,7 +1918,7 @@ def download_cost_sheet(sales_order):
 					),
 					as_dict=1,
 				)
-				gemstone_rate = frappe.db.get_all(
+				gemstone_rate = cached_get_all(
 					"Gemstone Price List",
 					filters={
 						"gemstone_quality": gems.get("gemstone_quality"),

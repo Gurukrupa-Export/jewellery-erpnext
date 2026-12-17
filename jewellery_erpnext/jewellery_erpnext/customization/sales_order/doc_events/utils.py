@@ -5,12 +5,15 @@ from frappe.query_builder import DocType
 
 def update_delivery_date(self):
 	if self.custom_updated_delivery_date:
-		pmo_list = frappe.db.get_list("Parent Manufacturing Order", {"sales_order": self.name})
+		pmo_list = frappe.db.get_list(
+			"Parent Manufacturing Order", {"sales_order": self.name}, pluck="name"
+		)
 
-		for row in pmo_list:
+		# One UPDATE for every PMO of the order instead of one per PMO (up to ~200).
+		if pmo_list:
 			frappe.db.set_value(
 				"Parent Manufacturing Order",
-				row.name,
+				{"name": ["in", pmo_list]},
 				"custom_updated_delivery_date",
 				self.custom_updated_delivery_date,
 			)

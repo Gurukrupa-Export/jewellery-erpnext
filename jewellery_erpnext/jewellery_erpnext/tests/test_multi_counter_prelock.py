@@ -405,6 +405,8 @@ class TestCreateSncPrelock(_PrelockCase):
 			log.patched(),
 			patch.object(snc, "_get_mwo", return_value=mwo),
 			patch.object(snc, "validate_button_visibility", return_value=True),
+			# The PMO-in-Tagging rule is covered by test_create_snc_last_department.
+			patch.object(snc, "_throw_unless_all_in_last_department"),
 			patch.object(snc, "_is_customer_gold", return_value=1),
 			patch.object(
 				snc,
