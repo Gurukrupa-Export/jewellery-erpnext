@@ -27,6 +27,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	create_mwo,
 	make_manufacturing_order,
 )
+from jewellery_erpnext.utils import set_value_for_names
 
 # Sales Order fieldname -> Manufacturing Plan fieldname. The names differ because the Sales Order
 # side is a mix of a standard field (order_type), an old unprefixed custom field (sales_type) and
@@ -221,14 +222,11 @@ class ManufacturingPlan(Document):
 
 	def validate_qty_with_bom_creation(self):
 		total = 0
+		tracking_boms = set()
 		for row in self.manufacturing_plan_table:
 			# Validate Qty
 			if row.custom_tracking_bom:
-				frappe.db.set_value(
-					"Tracking Bom",
-					row.custom_tracking_bom,
-					{"reference_doctype": self.doctype, "reference_docname": self.name},
-				)
+				tracking_boms.add(row.custom_tracking_bom)
 			if not row.subcontracting:
 				row.subcontracting_qty = 0
 				row.supplier = None
@@ -245,6 +243,15 @@ class ManufacturingPlan(Document):
 			if not row.manufacturing_bom:
 				row.manufacturing_bom = row.bom
 		self.total_planned_qty = total
+
+		# One UPDATE for every row's Tracking BOM instead of one per row (a plan carries
+		# up to ~200 rows); written once every row has passed the checks above.
+		if tracking_boms:
+			set_value_for_names(
+				"Tracking Bom",
+				list(tracking_boms),
+				{"reference_doctype": self.doctype, "reference_docname": self.name},
+			)
 
 	def get_manufacturing_plan_data(self):
 		so_items = set()
@@ -281,6 +288,9 @@ class ManufacturingPlan(Document):
 				"metal_touch",
 				"metal_colour",
 				"diamond_grade",
+				# Set on rows that came from a customer's Purchase Order; a repair from one
+				# is manufactured on its Copy BOM. See _resolve_repair_master_bom().
+				"custom_po_details",
 			],
 		)
 
@@ -489,10 +499,10 @@ class ManufacturingPlan(Document):
 				item_code = item_row["item_code"]
 				frappe.throw(
 					_(
-						f"Copy BOM Not Found for <b>{item_code}</b>.</br>"
+						"Copy BOM Not Found for <b>{0}</b>.</br>"
 						"Set Copy BOM on the Purchase Order the Quotation was raised against, "
 						"then recreate the Quotation and Sales Order."
-					)
+					).format(item_code)
 				)
 
 		for row in mwo_data:
@@ -653,6 +663,20 @@ def fetch_doc_map(doctype, names, fields, key_field="name"):
 	return {d[key_field]: d for d in data}
 
 
+def _resolve_repair_master_bom(row, so_det):
+	"""Pick the BOM a Repair PMO must be created against.
+
+	A repair is created against its ``serial_id_bom``. A repair that came from a customer's
+	Purchase Order (``custom_po_details`` on the Sales Order Item) is different: the PO sends
+	two BOMs. Its Copy BOM (``row.manufacturing_bom`` / ``row.bom``) is what the repair is
+	manufactured on, so it is the master BOM; the serial's own BOM stays on ``serial_id_bom``,
+	which is what Unpack Serial No books.
+	"""
+	if so_det.get("custom_po_details") and (row.manufacturing_bom or row.bom):
+		return row.manufacturing_bom or row.bom
+	return row.serial_id_bom
+
+
 def create_manufacturing_order(doc, row, cache_data=None):
 	"""Create one Parent Manufacturing Order per unit of the row. Returns the number created."""
 	if cache_data is None:
@@ -688,6 +712,8 @@ def create_manufacturing_order(doc, row, cache_data=None):
 		fields = ["metal_type", "metal_touch", "metal_colour"]
 		if row.mwo:
 			fields.append("master_bom")
+		else:
+			fields.append("custom_po_details")
 
 		fetched_val = frappe.get_value(doc_type, docname, fields, as_dict=1)
 		if fetched_val:
@@ -697,7 +723,7 @@ def create_manufacturing_order(doc, row, cache_data=None):
 	if doc.select_manufacture_order == "Manufacturing":
 		master_bom = row.manufacturing_bom
 	elif doc.select_manufacture_order == "Repair":
-		master_bom = row.serial_id_bom
+		master_bom = _resolve_repair_master_bom(row, so_det)
 
 	if master_bom:
 		# caching check

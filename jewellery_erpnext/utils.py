@@ -497,6 +497,31 @@ def set_values_in_bulk(doctype, doclist, values):
 	query = query.run()
 
 
+def set_value_for_names(doctype, names, values, update_modified=True):
+	"""Write ``values`` to every ``names`` row of ``doctype`` in one UPDATE.
+
+	Like ``frappe.db.set_value`` (raw write, no document hooks, ``modified`` /
+	``modified_by`` stamped unless ``update_modified`` is False), but clears only these
+	documents' cache. ``frappe.db.set_value`` with a ``{"name": ["in", ...]}`` filter
+	clears the whole doctype's document cache instead: a Redis ``KEYS`` scan over the
+	entire cache now and again after commit, which stalls Redis for every request.
+	"""
+	names = [name for name in dict.fromkeys(names) if name]
+	if not names:
+		return
+	updates = dict(values)
+	if update_modified:
+		updates["modified"] = frappe.utils.now()
+		updates["modified_by"] = frappe.session.user
+	Doc = frappe.qb.DocType(doctype)
+	query = frappe.qb.update(Doc)
+	for field, value in updates.items():
+		query = query.set(Doc[field], value)
+	query.where(Doc.name.isin(names)).run()
+	for name in names:
+		frappe.clear_document_cache(doctype, name)
+
+
 def get_value(doctype, filters, fields, default=None, debug=0):
 	Doc = frappe.qb.DocType(doctype)
 
@@ -629,9 +654,25 @@ def get_sales_invoice_items(sales_invoices):
 	return {"items": items, "gold_rates": gold_rate_map}
 
 
+def get_doc_values(doctype, name, fields):
+	"""Read a few header fields of one document without loading the whole document
+	(``frappe.get_doc`` also loads every child table).
+
+	Keeps ``frappe.get_doc``'s not-found behaviour: raises ``frappe.DoesNotExistError``
+	with the same message, so callers that relied on it are unchanged.
+	"""
+	values = frappe.db.get_value(doctype, name, fields, as_dict=True)
+	if not values:
+		frappe.throw(
+			_("{0} {1} not found").format(_(doctype), name),
+			frappe.DoesNotExistError(doctype=doctype),
+		)
+	return values
+
+
 @frappe.whitelist()
 def get_sales_order_items(customer_approval_name):
-	doc = frappe.get_doc("Customer Approval", customer_approval_name)
+	doc = get_doc_values("Customer Approval", customer_approval_name, ["docstatus"])
 
 	if doc.docstatus != 1:
 		frappe.throw(_("This Customer Approval is not submitted."))
@@ -811,7 +852,7 @@ def finalize_grouped(grouped, concat_keys):
 
 
 def group_aggregate_with_concat(
-	items, group_keys, sum_keys, concat_keys, exclude_keys=[]
+	items, group_keys, sum_keys, concat_keys, exclude_keys=None
 ):
 	"""
 	Group items based on specified keys, sum numerical fields, and concatenate values.
@@ -826,6 +867,7 @@ def group_aggregate_with_concat(
 	Returns:
 	        list[dict]: Aggregated and grouped items, with inconsistent items separated.
 	"""
+	exclude_keys = exclude_keys or []
 	grouped = defaultdict(lambda: {sk: 0 for sk in sum_keys})
 	non_grouped = []
 
@@ -881,7 +923,49 @@ def get_serial_bom(serial_no):
 	"""
 	if not serial_no:
 		return None
-	return frappe.db.get_value("Serial No", serial_no, "custom_bom_no") or frappe.db.exists(
+	return frappe.db.get_value(
+		"Serial No", serial_no, "custom_bom_no"
+	) or frappe.db.exists(
 		"BOM", {"tag_no": serial_no, "bom_type": "Finish Goods", "docstatus": 1}
 	)
 
+
+def get_repair_order_design_bom(order_form_type, order_form_id):
+	"""Return the Repair Order's design BOM, or None when this row is not a repair.
+
+	A repair carries three DIFFERENT BOM identities and they must never be collapsed
+	into one another:
+
+	* ``serial_id_bom``      -- the historical BOM the incoming finished serial was
+	                            originally built against. Evidence of what the piece
+	                            *is* today.
+	* design BOM (this one)  -- ``Repair Order.bom``. The composition the repair is
+	                            manufactured against, and the one Unpack Serial No
+	                            disassembles the finished serial into. Lands on
+	                            ``master_bom``.
+	* ``custom_tracking_bom``-- the Tracking Bom driving the jewellery manufacturing
+	                            flow (it is what fans the PMO out into MWOs).
+
+	Returns None rather than throwing so creation-time callers (Manufacturing Plan ->
+	PMO) can fall back to the row's own BOM for repairs raised without a Repair Order
+	link. The unpack path uses it only to refresh ``master_bom`` and never requires it:
+	what is unpacked is the serial's own BOM.
+	"""
+	if order_form_type != "Repair Order" or not order_form_id:
+		return None
+	return frappe.db.get_value("Repair Order", order_form_id, "bom")
+
+
+def is_purchase_order_repair(sales_order_item):
+	"""True when the Sales Order Item was raised from a customer's Purchase Order.
+
+	Such a repair carries its own two BOMs down from that PO: the Copy BOM it is manufactured on
+	(PMO / MWO ``master_bom``) and the serial's own BOM (``serial_id_bom``) that Unpack Serial No
+	books. It has no Repair Order on this site.
+	"""
+	return bool(
+		sales_order_item
+		and frappe.db.get_value(
+			"Sales Order Item", sales_order_item, "custom_po_details"
+		)
+	)

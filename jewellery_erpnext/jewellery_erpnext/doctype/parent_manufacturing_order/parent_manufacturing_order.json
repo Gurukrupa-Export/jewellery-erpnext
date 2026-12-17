@@ -15,6 +15,9 @@
   "column_break_gkjvw",
   "branch",
   "department",
+  "hold_snapshot",
+  "status_reasons_section",
+  "status_reasons",
   "section_break_ahpbp",
   "sales_order_item",
   "new_item",
@@ -24,6 +27,8 @@
   "customer",
   "item_code",
   "mould_id",
+  "stylebio",
+  "product_size",
   "serial_no",
   "rowname",
   "amended_from",
@@ -185,6 +190,20 @@
    "fieldtype": "Data",
    "label": "Mould List ID",
    "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fetch_from": "item_code.stylebio",
+   "fieldname": "stylebio",
+   "fieldtype": "Data",
+   "label": "StyleBio",
+   "read_only": 1
+  },
+  {
+   "description": "The design Item's Product Size attribute.",
+   "fieldname": "product_size",
+   "fieldtype": "Data",
+   "label": "Product Size",
    "read_only": 1
   },
   {
@@ -543,6 +562,29 @@
    "ignore_user_permissions": 1,
    "label": "Department",
    "options": "Department"
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "hold_snapshot",
+   "fieldtype": "JSON",
+   "hidden": 1,
+   "label": "Hold Snapshot",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "status_reasons_section",
+   "fieldtype": "Section Break",
+   "label": "Hold / Open / Close Reasons"
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "status_reasons",
+   "fieldtype": "Table",
+   "label": "Reasons",
+   "no_copy": 1,
+   "options": "PMO Status Reason",
+   "read_only": 1
   },
   {
    "collapsible": 1,
@@ -951,7 +993,7 @@
    "link_fieldname": "manufacturing_order"
   }
  ],
- "modified": "2026-08-13 10:07:44.936967",
+ "modified": "2026-12-02 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Parent Manufacturing Order",
@@ -975,5 +1017,6 @@
  "row_format": "Dynamic",
  "sort_field": "modified",
  "sort_order": "DESC",
- "states": []
+ "states": [],
+ "track_changes": 1
 }
