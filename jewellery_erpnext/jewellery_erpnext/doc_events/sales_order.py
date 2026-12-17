@@ -8,12 +8,17 @@ from frappe import _
 from frappe.utils import flt
 from frappe.utils.background_jobs import is_job_enqueued
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	zero_bom_values,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	set_bom_item_details,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
+from jewellery_erpnext.utils import set_value_for_names
 
 # Companies allowed to use Sales Type "Hybrid" (3% on company-owned material +
 # 5% on customer-supplied material within the same BOM). Extend this tuple to
@@ -56,6 +61,7 @@ def before_validate(self, method):
 	set_company_address_from_branch(self)
 	validate_sales_type(self)
 	validate_quotation_item(self)
+	validate_tracking_bom_not_shared(self)
 	set_repair_serial_bom(self)
 	if should_create_boms_in_background(self):
 		enqueue_bom_creation(self)
@@ -1013,9 +1019,12 @@ def _get_making_charge(self, doc, touch, ctx, cctx):
 			except requests.exceptions.RequestException as e:
 				frappe.throw(f"Failed to fetch Making Charge: {e}")
 			if not response or not response.get("message"):
-				frappe.throw(
-					f"Unable to fetch Making Charge for Customer: {effective_customer}"
-				)
+				if not is_demo_customer(effective_customer):
+					frappe.throw(
+						f"Unable to fetch Making Charge for Customer: {effective_customer}"
+					)
+				# Demo/zero-price customer: no making charge.
+				response = {"message": frappe._dict()}
 			sub_info = response["message"]
 			mc_name = sub_info.get("parent")
 			threshold = sub_info.get("rate_per_gm_threshold") or 2
@@ -1033,10 +1042,14 @@ def _get_making_charge(self, doc, touch, ctx, cctx):
 				"Making Charge Price", filters=filters, fields=["name"], limit=1
 			)
 			if not mc:
-				frappe.throw(
-					f"Create a valid Making Charge Price for Customer: {effective_customer}, "
-					f"Metal Type: {touch}, Setting Type: {doc.setting_type}"
-				)
+				if not is_demo_customer(effective_customer):
+					frappe.throw(
+						f"Create a valid Making Charge Price for Customer: {effective_customer}, "
+						f"Metal Type: {touch}, Setting Type: {doc.setting_type}"
+					)
+				# Demo/zero-price customer: no Making Charge Price, so every making rate is 0.
+				_making_charge_cache[cache_key] = (None, frappe._dict(), 2)
+				return _making_charge_cache[cache_key]
 
 			mc_name = mc[0]["name"]
 
@@ -1063,6 +1076,10 @@ def _get_making_charge(self, doc, touch, ctx, cctx):
 			sub_rows = [
 				r for r in all_sub_rows if r.subcategory == doc.item_subcategory
 			]
+
+			if not sub_rows and is_demo_customer(effective_customer):
+				# Demo/zero-price customer: no row for this subcategory, so no making charge.
+				sub_rows = [frappe._dict()]
 
 			if not sub_rows:
 				frappe.throw(
@@ -1102,9 +1119,13 @@ def _get_calculated_gold_rate(
 	key = (customer, metal_type, metal_touch, gold_rate_with_gst, gold_gst_rate)
 	if key not in _gold_rate_cache:
 		purity = _get_metal_purity(customer, metal_type, metal_touch)
-		_gold_rate_cache[key] = (float(purity) * gold_rate_with_gst) / (
-			100 + int(gold_gst_rate)
-		)
+		if not purity and is_demo_customer(customer):
+			# Demo customer without Metal Criteria: the piece carries no value anyway.
+			_gold_rate_cache[key] = 0
+		else:
+			_gold_rate_cache[key] = (float(purity) * gold_rate_with_gst) / (
+				100 + int(gold_gst_rate)
+			)
 	return _gold_rate_cache[key]
 
 
@@ -1318,6 +1339,11 @@ def _get_finding_sub_info(mc_name, finding_type, doc):
 	fetch-all cache. Falls back to item_subcategory rows
 	(also from cache) if no direct match.
 	"""
+	if not mc_name:
+		# Only a demo/zero-price customer gets here without a Making Charge Price
+		# (see _get_making_charge): no finding making charge either.
+		return frappe._dict()
+
 	_dmk = _get_data_migration_settings()
 	from_site = _dmk.from_site_1
 	api_key = _dmk.api_key
@@ -1459,7 +1485,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 			if f.is_customer_item:
 				f.rate = 0
 				f.amount = 0
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				if self.sales_type == "Outwork":
 					f.making_rate = _outwork_finding_making_rate(f, mc_name, sub_info)
 				if self.sales_type == "Hybrid" and f.finding_category == "Chains":
@@ -1473,7 +1499,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 				f.amount = round(f.rate * f.quantity, 2)
 				# f.making_rate    = 550 if f.finding_category != 'Chains' else 200
 				# f.making_rate = operational_cost / total_weight
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				f.wastage_rate = 0
 				f.wastage_amount = 0
 				f.making_amount = round(f.making_rate * f.quantity, 2)
@@ -1497,7 +1523,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 				f.rate = 0
 				f.amount = 0
 				# f.making_rate=operational_cost/total_weight
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				if self.sales_type == "Outwork":
 					f.making_rate = _outwork_finding_making_rate(f, mc_name, sub_info)
 				if self.sales_type == "Hybrid" and f.finding_category == "Chains":
@@ -1553,7 +1579,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 			if f.is_customer_item:
 				f.rate = 0
 				f.amount = 0
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				if self.sales_type == "Outwork":
 					f.making_rate = _outwork_finding_making_rate(f, mc_name, sub_info)
 				if self.sales_type == "Hybrid" and f.finding_category == "Chains":
@@ -1719,10 +1745,13 @@ def _process_gemstone_detail(self, doc, ctx, cctx):
 					"outwork_handling_charges_rate",
 				],
 			)
-			if not gpc:
+			if not gpc and not is_demo_customer(self.customer):
 				frappe.throw("No Retail Gemstone Price List found")
+			# Demo customer without a price list: rate 0 (the BOM is zeroed afterwards anyway).
 			rate = (
-				gpc[0]["outwork_handling_charges_rate"]
+				0
+				if not gpc
+				else gpc[0]["outwork_handling_charges_rate"]
 				if gem.is_customer_item
 				else gpc[0]["rate"] or 0
 			)
@@ -2156,6 +2185,15 @@ def _process_diamond_detail(self, doc, ctx, row, cctx):
 				latest = None
 
 		# -------- no rate found --------
+		if (
+			not latest
+			and ctx.customer_group != "Internal"
+			and is_demo_customer(self.customer)
+		):
+			# Demo customer without a Diamond Price List row: no value, no message.
+			d.total_diamond_rate = 0
+			d.diamond_rate_for_specified_quantity = 0
+			continue
 		if not (
 			self.company == "KG GK Jewellers Private Limited"
 			or ctx.customer_group == "Internal"
@@ -2945,6 +2983,8 @@ def _process_single_row(self, row, ctx):
 		_process_finding_detail1(self, doc, ctx, cctx)
 		_process_diamond_detail(self, doc, ctx, row, cctx)
 		_update_bom_totals(self, doc, row, ctx, item_code, serial_no, cctx=cctx)
+		if is_demo_customer(self.customer):
+			_zero_demo_row(doc, row)
 
 		# _update_bom_totals already set this row's customer weights.
 		doc.flags.skip_customer_weight_sync = True
@@ -2971,6 +3011,30 @@ def _process_single_row(self, row, ctx):
 		# (see keep_po_rate); amount follows from it in calculate_taxes_and_totals.
 		if not keep_po_rate(self, row):
 			row.rate = doc.total_bom_amount
+
+
+# Sales Order Item value fields set from the BOM by _update_bom_totals.
+_DEMO_ROW_VALUE_FIELDS = (
+	"rate",
+	"amount",
+	"gold_bom_rate",
+	"diamond_bom_rate",
+	"gemstone_bom_rate",
+	"other_bom_rate",
+	"making_charge",
+	"custom_company_owned_amount",
+	"custom_customer_supplied_amount",
+)
+
+
+def _zero_demo_row(doc, row):
+	"""Demo customer: the Sales Order BOM and its row carry no value.
+
+	Weights, purity and quantities computed by the pricing pass are kept.
+	"""
+	zero_bom_values(doc)
+	for fieldname in _DEMO_ROW_VALUE_FIELDS:
+		setattr(row, fieldname, 0)
 
 
 _TRACKING_BOM_AMOUNT_FIELDS = (
@@ -3013,6 +3077,59 @@ def _tracking_bom_exists(name, ctx):
 	if name and name in ctx.tracking_bom_data:
 		return True
 	return frappe.db.exists("Tracking Bom", name)
+
+
+def validate_tracking_bom_not_shared(self):
+	"""Refuse a row whose Tracking BOM a submitted Sales Order already uses.
+
+	Every save re-points the rows' Tracking BOMs at this Sales Order
+	(_link_tracking_boms_to_sales_order). When two orders share one, the later order takes it
+	over, and cancelling that order leaves the first order's PMOs linked to a cancelled Sales
+	Order: their submit fails with "Cannot link cancelled document". Rows of this same order
+	may share one. Only submitted orders count: a draft made from the same Quotation and left
+	behind must not block the order that replaces it.
+	"""
+	names = list(
+		{
+			row.custom_tracking_bom
+			for row in self.items
+			if row.get("custom_tracking_bom")
+		}
+	)
+	if not names:
+		return
+
+	used_by = {}
+	for other in frappe.get_all(
+		"Sales Order Item",
+		filters={
+			"parenttype": "Sales Order",
+			"parent": ["!=", self.name or ""],
+			"custom_tracking_bom": ["in", names],
+			"docstatus": 1,
+		},
+		fields=["parent", "custom_tracking_bom"],
+		order_by="creation asc",
+	):
+		used_by.setdefault(other.custom_tracking_bom, other.parent)
+
+	messages = [
+		_(
+			"Row #{0}: Tracking BOM {1} is already used by submitted Sales Order {2}"
+		).format(row.idx, row.custom_tracking_bom, used_by[row.custom_tracking_bom])
+		for row in self.items
+		if row.get("custom_tracking_bom") in used_by
+	]
+	if messages:
+		frappe.throw(
+			"<br>".join(messages)
+			+ "<br><br>"
+			+ _(
+				"Each Tracking BOM belongs to one order. Make this Sales Order from a Quotation "
+				"with its own Tracking BOMs."
+			),
+			title=_("Tracking BOM used by another Sales Order"),
+		)
 
 
 def _link_tracking_boms_to_sales_order(self, tracking_bom_names):
@@ -3485,12 +3602,13 @@ def create_sales_order_bom(self, row, diamond_grade_data):
 
 
 def validate_snc(self):
-	for row in self.items:
-		if row.serial_no:
-			if self.docstatus == 2:
-				frappe.db.set_value("Serial No", row.serial_no, "status", "Active")
-			else:
-				frappe.db.set_value("Serial No", row.serial_no, "status", "Reserved")
+	# One UPDATE for every serial on the order instead of one per row (an order carries
+	# up to ~360). Still a raw write like before: no Serial No hooks run.
+	serial_nos = list({row.serial_no for row in self.items if row.serial_no})
+	if not serial_nos:
+		return
+	status = "Active" if self.docstatus == 2 else "Reserved"
+	set_value_for_names("Serial No", serial_nos, {"status": status})
 
 
 def submit_bom(self):
@@ -3509,10 +3627,11 @@ def submit_bom(self):
 
 
 def cancel_bom(self):
+	# The BOM is NOT deactivated: the old code loaded it and set is_active = 0 but never
+	# saved, so the load was wasted. Whether a cancel should deactivate the BOM is a
+	# business decision, not made here.
 	for row in self.items:
 		if row.bom:
-			bom = frappe.get_doc("BOM", row.bom)
-			bom.is_active = 0
 			row.bom = ""
 
 
@@ -4031,8 +4150,17 @@ def validate_item_dharm(self):
 				)
 			)
 
-		customer_payment_term_doc = frappe.get_doc(
+		customer_payment_term_name = frappe.db.get_value(
 			"Customer Payment Terms", {"customer": self.customer}
+		)
+		if not customer_payment_term_name and is_demo_customer(self.customer):
+			# Demo customer without Customer Payment Terms: no invoice lines to build.
+			self.set("custom_invoice_item", [])
+			return
+
+		customer_payment_term_doc = frappe.get_doc(
+			"Customer Payment Terms",
+			customer_payment_term_name or {"customer": self.customer},
 		)
 
 		e_invoice_items = []
@@ -5312,51 +5440,90 @@ def make_sales_order_batch(sales_orders, target_doc=None):
 			if stock_entry:
 				stock_entries.append(stock_entry)
 
-		for it in items:
-			available_serials = []
-			for stock_entry in stock_entries:
-				serial_no = frappe.db.sql(
-					"""
-					SELECT sed.serial_no, sed.item_code
-					FROM `tabStock Entry Detail` sed
-					WHERE sed.parent = %(stock_entry)s
-					AND sed.item_code = %(item_code)s
-					ORDER BY sed.idx DESC
-					LIMIT 1
+		# The last Stock Entry Detail row (highest idx) per (stock entry, item), read in
+		# ONE parameterized query for the whole order instead of one f-string query per
+		# item per stock entry. Keyed case-insensitively, as the database compared the
+		# item_code; the exact-match check below is unchanged.
+		last_sed_rows = {}
+		item_codes = {it.item_code for it in items if it.item_code}
+		if stock_entries and item_codes:
+			for sed in frappe.db.sql(
+				"""
+				SELECT sed.parent, sed.serial_no, sed.item_code
+				FROM `tabStock Entry Detail` sed
+				WHERE sed.parent IN %(parents)s
+				AND sed.item_code IN %(item_codes)s
+				ORDER BY sed.idx DESC
 				""",
-					{"stock_entry": stock_entry, "item_code": it.item_code},
-					as_dict=1,
+				{"parents": tuple(set(stock_entries)), "item_codes": tuple(item_codes)},
+				as_dict=1,
+			):
+				last_sed_rows.setdefault(
+					(sed.parent, (sed.item_code or "").casefold()), sed
 				)
 
-				if serial_no and serial_no[0]["item_code"] == it.item_code:
-					available_serials.append(serial_no[0]["serial_no"])
+		item_serials = []
+		for it in items:
+			available_serials = []
+			if it.item_code:
+				for stock_entry in stock_entries:
+					serial_no = last_sed_rows.get(
+						(stock_entry, it.item_code.casefold())
+					)
+					if serial_no and serial_no["item_code"] == it.item_code:
+						available_serials.append(serial_no["serial_no"])
 
 			if not available_serials:
 				continue
 
-			serial_count = 0
+			serials_to_add = []
 			for s_no in available_serials:
-				if serial_count < it.qty:
-					target_doc.append(
-						"items",
-						{
-							"item_code": it.item_code,
-							"item_name": it.item_name,
-							"serial_no": s_no,
-							"bom": frappe.db.get_value(
-								"Serial No", s_no, "custom_bom_no"
-							),
-							"diamond_quality": so.custom_diamond_quality,
-							"description": it.description,
-							"qty": 1,
-							"rate": it.rate,
-							"warehouse": it.warehouse,
-							"against_sales_order": so_name,
-							"uom": it.uom,
-						},
-					)
-					serial_count += 1
+				if len(serials_to_add) < it.qty:
+					serials_to_add.append(s_no)
 				else:
 					break
+			item_serials.append((it, serials_to_add))
+
+		# Serial No -> BOM for every serial being added, in one query.
+		serial_names = {
+			s_no for _it, serials in item_serials for s_no in serials if s_no
+		}
+		serial_boms = (
+			dict(
+				frappe.get_all(
+					"Serial No",
+					filters={"name": ["in", list(serial_names)]},
+					fields=["name", "custom_bom_no"],
+					as_list=True,
+				)
+			)
+			if serial_names
+			else {}
+		)
+
+		for it, serials_to_add in item_serials:
+			for s_no in serials_to_add:
+				if s_no in serial_boms:
+					bom = serial_boms[s_no]
+				else:
+					# Not returned by the bulk query (missing, or matched only by the
+					# database's case-insensitive collation): look it up as before.
+					bom = frappe.db.get_value("Serial No", s_no, "custom_bom_no")
+				target_doc.append(
+					"items",
+					{
+						"item_code": it.item_code,
+						"item_name": it.item_name,
+						"serial_no": s_no,
+						"bom": bom,
+						"diamond_quality": so.custom_diamond_quality,
+						"description": it.description,
+						"qty": 1,
+						"rate": it.rate,
+						"warehouse": it.warehouse,
+						"against_sales_order": so_name,
+						"uom": it.uom,
+					},
+				)
 
 	return target_doc

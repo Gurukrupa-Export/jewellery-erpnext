@@ -21,7 +21,7 @@ echo "::group::Get Apps"
 
 bench get-app erpnext --branch version-16
 bench get-app hrms --branch version-16
-bench get-app payments --branch develop
+bench get-app payments --branch version-16
 bench get-app lending --branch version-16-beta
 bench get-app wiki --branch version-3
 bench get-app helpdesk --branch main

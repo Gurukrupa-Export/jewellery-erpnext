@@ -3013,6 +3013,24 @@ def create_test_data():
 
 			_ensure_supplier_metal_weight_limit_field()
 
+			from jewellery_erpnext.patches.add_stock_reconciliation_summary_fields import (
+				execute as _ensure_stock_reconciliation_summary_fields,
+			)
+
+			_ensure_stock_reconciliation_summary_fields()
+
+			from jewellery_erpnext.patches.stock_reconciliation_employee_raw_material import (
+				execute as _stock_reconciliation_employee_raw_material,
+			)
+
+			_stock_reconciliation_employee_raw_material()
+
+			from jewellery_erpnext.patches.stock_reconciliation_item_code_optional_for_work_orders import (
+				execute as _stock_reconciliation_item_code_optional_for_work_orders,
+			)
+
+			_stock_reconciliation_item_code_optional_for_work_orders()
+
 			from jewellery_erpnext.patches.add_mr_is_free_item_field import (
 				execute as _ensure_mr_is_free_item_field,
 			)
@@ -3126,6 +3144,12 @@ def create_test_data():
 			)
 
 			refinery_flow_fields()
+
+			from jewellery_erpnext.patches.add_gk_refining_receipt_fields import (
+				execute as gk_refining_receipt_fields,
+			)
+
+			gk_refining_receipt_fields()
 
 			# Serial No.custom_order_type is NOT in the git_action_v16 fixtures, so — like
 			# the other custom-field patches above — it must be provisioned here for
@@ -3259,6 +3283,44 @@ def create_test_data():
 			)
 
 			_ensure_stock_entry_jwelex_tag_field()
+			# The Customer Gold rate snapshot fields on Stock Entry are declared only by
+			# their patch (custom_fields/*.json is inert -- after_migrate is disabled), so
+			# they must be provisioned here for test_site too, else
+			# set_customer_gold_rate_snapshot silently drops every value it writes.
+			from jewellery_erpnext.patches.add_customer_gold_rate_snapshot_fields import (
+				execute as _ensure_customer_gold_rate_fields,
+			)
+
+			_ensure_customer_gold_rate_fields()
+			# Same for the rate CHECK fields and the approver role (F1).
+			from jewellery_erpnext.patches.add_customer_gold_rate_check_fields import (
+				execute as _ensure_customer_gold_rate_check_fields,
+			)
+
+			_ensure_customer_gold_rate_check_fields()
+			# And the SNC design-tolerance override fields and role (F6).
+			from jewellery_erpnext.patches.add_snc_tolerance_override_fields import (
+				execute as _ensure_snc_tolerance_override_fields,
+			)
+
+			_ensure_snc_tolerance_override_fields()
+			# And the Material Request diamond-substitution fields and role (F11).
+			from jewellery_erpnext.patches.add_mr_diamond_substitution_fields import (
+				execute as _ensure_mr_diamond_substitution_fields,
+			)
+
+			_ensure_mr_diamond_substitution_fields()
+
+			# Sales Order Item ownership-split amounts (custom_company_owned_amount /
+			# custom_customer_supplied_amount) and the Hybrid charge-row flag
+			# (custom_is_subcontracting_charge_row). Declared only in the inert
+			# custom_fields/sales_order_item.json, so provision them here for test_site too,
+			# else _update_bom_totals silently drops every value it writes.
+			from jewellery_erpnext.patches.add_sales_order_item_ownership_amount_fields import (
+				execute as _ensure_so_item_ownership_amount_fields,
+			)
+
+			_ensure_so_item_ownership_amount_fields()
 
 			# Stock Entry.ref_customer / Batch.custom_ref_customer (customer-batch-only
 			# Hybrid findings). Patch-only like the fields above, so provision them here

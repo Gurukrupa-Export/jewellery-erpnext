@@ -497,6 +497,31 @@ def set_values_in_bulk(doctype, doclist, values):
 	query = query.run()
 
 
+def set_value_for_names(doctype, names, values, update_modified=True):
+	"""Write ``values`` to every ``names`` row of ``doctype`` in one UPDATE.
+
+	Like ``frappe.db.set_value`` (raw write, no document hooks, ``modified`` /
+	``modified_by`` stamped unless ``update_modified`` is False), but clears only these
+	documents' cache. ``frappe.db.set_value`` with a ``{"name": ["in", ...]}`` filter
+	clears the whole doctype's document cache instead: a Redis ``KEYS`` scan over the
+	entire cache now and again after commit, which stalls Redis for every request.
+	"""
+	names = [name for name in dict.fromkeys(names) if name]
+	if not names:
+		return
+	updates = dict(values)
+	if update_modified:
+		updates["modified"] = frappe.utils.now()
+		updates["modified_by"] = frappe.session.user
+	Doc = frappe.qb.DocType(doctype)
+	query = frappe.qb.update(Doc)
+	for field, value in updates.items():
+		query = query.set(Doc[field], value)
+	query.where(Doc.name.isin(names)).run()
+	for name in names:
+		frappe.clear_document_cache(doctype, name)
+
+
 def get_value(doctype, filters, fields, default=None, debug=0):
 	Doc = frappe.qb.DocType(doctype)
 
@@ -629,9 +654,25 @@ def get_sales_invoice_items(sales_invoices):
 	return {"items": items, "gold_rates": gold_rate_map}
 
 
+def get_doc_values(doctype, name, fields):
+	"""Read a few header fields of one document without loading the whole document
+	(``frappe.get_doc`` also loads every child table).
+
+	Keeps ``frappe.get_doc``'s not-found behaviour: raises ``frappe.DoesNotExistError``
+	with the same message, so callers that relied on it are unchanged.
+	"""
+	values = frappe.db.get_value(doctype, name, fields, as_dict=True)
+	if not values:
+		frappe.throw(
+			_("{0} {1} not found").format(_(doctype), name),
+			frappe.DoesNotExistError(doctype=doctype),
+		)
+	return values
+
+
 @frappe.whitelist()
 def get_sales_order_items(customer_approval_name):
-	doc = frappe.get_doc("Customer Approval", customer_approval_name)
+	doc = get_doc_values("Customer Approval", customer_approval_name, ["docstatus"])
 
 	if doc.docstatus != 1:
 		frappe.throw(_("This Customer Approval is not submitted."))
@@ -811,7 +852,7 @@ def finalize_grouped(grouped, concat_keys):
 
 
 def group_aggregate_with_concat(
-	items, group_keys, sum_keys, concat_keys, exclude_keys=[]
+	items, group_keys, sum_keys, concat_keys, exclude_keys=None
 ):
 	"""
 	Group items based on specified keys, sum numerical fields, and concatenate values.
@@ -826,6 +867,7 @@ def group_aggregate_with_concat(
 	Returns:
 	        list[dict]: Aggregated and grouped items, with inconsistent items separated.
 	"""
+	exclude_keys = exclude_keys or []
 	grouped = defaultdict(lambda: {sk: 0 for sk in sum_keys})
 	non_grouped = []
 
@@ -881,7 +923,8 @@ def get_serial_bom(serial_no):
 	"""
 	if not serial_no:
 		return None
-	return frappe.db.get_value("Serial No", serial_no, "custom_bom_no") or frappe.db.exists(
+	return frappe.db.get_value(
+		"Serial No", serial_no, "custom_bom_no"
+	) or frappe.db.exists(
 		"BOM", {"tag_no": serial_no, "bom_type": "Finish Goods", "docstatus": 1}
 	)
-

@@ -31,8 +31,16 @@ frappe.ui.form.on("Employee IR", {
 		load_process_control(frm);
 		frm.fields_dict["employee_ir_operations"].grid.add_new_row = false;
 		$(frm.fields_dict["employee_ir_operations"].grid.wrapper).find(".grid-add-row").hide();
+		if (frm.is_new()) fill_eir_default_manufacturer(frm);
+	},
+	manufacturer(frm) {
+		// Site Client Scripts set it from the user's Employee record on Company change, which
+		// blanks it when that Employee has none.
+		fill_eir_default_manufacturer(frm);
 	},
 	async validate(frm) {
+		// Before the form's mandatory check, which would otherwise stop a blank Manufacturer.
+		await fill_eir_default_manufacturer(frm);
 		await validate_employee_ir_wo_limit(frm);
 	},
 	setup(frm) {
@@ -215,16 +223,14 @@ frappe.ui.form.on("Employee IR", {
 			}
 			frm.doc.employee_ir_operations.forEach(function (item) {
 				if (item.manufacturing_work_order == frm.doc.scan_mwo)
-					frappe.throw(
-						__("{0} Manufacturing Work Order already exists", [frm.doc.scan_mwo])
-					);
+					frappe.throw(__("{0} Manufacturing Work Order already exists", [frm.doc.scan_mwo]));
 			});
 			// if (frm.doc.employee_ir_operations.length > 30) {
 			// 	frappe.throw(__("Only 30 MOP allowed in one document"));
 			// }
 			var query_filters = {
 				department: frm.doc.department,
-				manufacturing_work_order: frm.doc.scan_mwo,
+				manufacturing_work_order: scanned,
 			};
 			if (frm.doc.type == "Issue") {
 				query_filters["department_ir_status"] = ["not in", ["In-Transit", "Revert"]];
@@ -235,12 +241,12 @@ frappe.ui.form.on("Employee IR", {
 					)
 				)
 					query_filters["operation"] = ["is", "not set"];
-				if (
-					!["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
-						frm.doc.department
-					)
-				)
-					query_filters["department_ir_status"] = ["=", "Received"];
+				// if (
+				// 	["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
+				// 		frm.doc.department
+				// 	)
+				// )
+				// 	query_filters["department_ir_status"] = ["=", "Received"];
 
 				if (frm.doc.subcontracting == "Yes") {
 					query_filters["employee"] = ["is", "not set"];
@@ -271,54 +277,51 @@ frappe.ui.form.on("Employee IR", {
 				])
 				.then((r) => {
 					let values = r.message;
-					// console.log("scan_mwo debug", { query_filters, result: values });
 
 					if (values.manufacturing_work_order) {
-						
 						add_qc_row(values);
 					} else {
 						frappe.throw({
 							title: __("Message"),
-							message:
-								__("No Manufacturing Operation Found") +
-								"<br><br><b>Debug filters:</b><pre>" +
-								JSON.stringify(query_filters, null, 2) +
-								"</pre>",
+							message: __("No Manufacturing Operation found for {0} in {1}", [
+								frappe.utils.escape_html(scanned),
+								frm.doc.department,
+							]),
 						});
 					}
 					frm.set_value("scan_mwo", "");
 				});
 
 			function add_qc_row(values) {
-						frappe.db.get_value(
-							"QC",
-							{
-								manufacturing_work_order: values.manufacturing_work_order,
-								manufacturing_operation: values.name,
-								status: ["!=", "Rejected"],
-								docstatus: 1,
-							},
-							["name", "received_gross_wt"],
-							function (a) {
-								let row = frm.add_child("employee_ir_operations", {
-									manufacturing_work_order: values.manufacturing_work_order,
-									manufacturing_operation: values.name,
-									qc: a.name,
-									received_gross_wt: a.received_gross_wt,
-									gross_wt: values.gross_wt,
-									diamond_wt: values.diamond_wt,
-									diamond_pcs: values.diamond_pcs,
-									gemstone_wt: values.gemstone_wt,
-									gemstone_pcs: values.gemstone_pcs,
-									tree_number: tree_number,
-								});
-								frm.refresh_field("employee_ir_operations");
-								fill_estimated_rpt_wt(frm, row);
-								apply_tree_header(frm);
-								load_repeat_flag(frm);
-								scroll_grid_to_last_row(frm, "employee_ir_operations");
-							}
-						);
+				frappe.db.get_value(
+					"QC",
+					{
+						manufacturing_work_order: values.manufacturing_work_order,
+						manufacturing_operation: values.name,
+						status: ["!=", "Rejected"],
+						docstatus: 1,
+					},
+					["name", "received_gross_wt"],
+					function (a) {
+						let row = frm.add_child("employee_ir_operations", {
+							manufacturing_work_order: values.manufacturing_work_order,
+							manufacturing_operation: values.name,
+							qc: a.name,
+							received_gross_wt: a.received_gross_wt,
+							gross_wt: values.gross_wt,
+							diamond_wt: values.diamond_wt,
+							diamond_pcs: values.diamond_pcs,
+							gemstone_wt: values.gemstone_wt,
+							gemstone_pcs: values.gemstone_pcs,
+							tree_number: tree_number,
+						});
+						frm.refresh_field("employee_ir_operations");
+						fill_estimated_rpt_wt(frm, row);
+						apply_tree_header(frm);
+						load_repeat_flag(frm);
+						scroll_grid_to_last_row(frm, "employee_ir_operations");
+					}
+				);
 			}
 		}
 	},
@@ -1102,5 +1105,17 @@ function add_process_filter(frm, filters) {
 	const pc = frm.__process_control;
 	if (pc && pc.controlled && frm.doc.type == "Issue" && frm.doc.department_process) {
 		filters["department_process"] = frm.doc.department_process;
+	}
+}
+
+// Manufacturer is mandatory and names the document. Fill a blank one on a draft from the user's
+// session default, else the site's only Manufacturer (same rule as the server's before_insert).
+async function fill_eir_default_manufacturer(frm) {
+	if (frm.doc.docstatus !== 0 || frm.doc.manufacturer) return;
+	const manufacturer = await frappe.xcall(
+		"jewellery_erpnext.jewellery_erpnext.customization.utils.default_manufacturer.get_default_manufacturer"
+	);
+	if (manufacturer && !frm.doc.manufacturer) {
+		await frm.set_value("manufacturer", manufacturer);
 	}
 }

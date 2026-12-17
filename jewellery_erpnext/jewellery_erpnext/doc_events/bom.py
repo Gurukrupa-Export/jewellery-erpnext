@@ -11,6 +11,10 @@ from jewellery_erpnext.jewellery_erpnext.customization.bom.doc_events.utils impo
 	product_ratio,
 	update_specifications,
 )
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	zero_bom_values,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	set_bom_rate,
 	update_serial_details,
@@ -70,7 +74,11 @@ def before_validate(self, method):
 			self.diamond_pricision = 3
 			self.gemstone_pricision = 3
 
-		if self.customer and not gemstone_price_list_type:
+		if (
+			self.customer
+			and not gemstone_price_list_type
+			and not is_demo_customer(self.customer)
+		):
 			frappe.throw(
 				_("Gemstone Price list type not mentioned into customer {0}").format(
 					self.customer
@@ -98,6 +106,9 @@ def validate(self, method):
 	product_ratio(self)
 	# set_sepecifications(self)
 	calculate_rates(self)
+	if is_demo_customer(self.customer):
+		# Demo customer: the piece carries no value.
+		zero_bom_values(self)
 	if frappe.db.exists("BOM", self.name):
 		update_serial_details(self)
 
@@ -136,6 +147,11 @@ def on_update_after_submit(self, method):
 			for field, customer_field in precision_fields.items()
 		}
 	)
+
+	if is_demo_customer(self.customer):
+		# Demo customer: keep the BOM at the zero values it was created with instead of
+		# re-pricing it from the price lists.
+		return
 
 	set_bom_rate(self)
 	calculate_total(self)
