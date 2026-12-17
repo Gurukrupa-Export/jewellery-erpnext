@@ -103,10 +103,6 @@ UNWHITELISTED = [
 		"jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.metal_conversions",
 		"MetalConversions.set_attribute_value",
 	),
-	(
-		"jewellery_erpnext.jewellery_erpnext.doctype.tracking_bom.tracking_bom",
-		"update_tracking_bom_detail",
-	),
 	("jewellery_erpnext.query", "set_metal_purity"),
 	("jewellery_erpnext.query", "get_production_item"),
 	("jewellery_erpnext.query", "set_warehouses"),
@@ -420,9 +416,13 @@ class TestDocumentChecks(_DBFree):
 		doc.add_comment.assert_not_called()
 
 	def test_customer_approval_items_need_read(self):
-		with patch.object(frappe, "get_doc", return_value=_denying_doc(docstatus=1)):
+		with (
+			patch.object(frappe, "has_permission", side_effect=_denied),
+			patch.object(frappe.db, "get_value") as get_value,
+		):
 			with self.assertRaises(frappe.PermissionError):
 				app_utils.get_sales_order_items("CA-1")
+		get_value.assert_not_called()
 
 	def test_child_reconciliation_needs_read_on_source(self):
 		doc = MagicMock(
@@ -492,20 +492,24 @@ class TestRowOwnership(_DBFree):
 		parent = MagicMock(doctype="BOM")
 		parent.name = "BOM-1"
 		foreign = _Row("BOM-2", "BOM")
-		with patch.object(frappe, "get_doc", return_value=foreign):
-			with self.assertRaises(frappe.PermissionError):
-				quotation.update_table(
-					parent,
-					"BOM Metal Detail",
-					"metal_detail",
-					{"docname": "row-x", "rate": 1},
-				)
+		foreign.name = "row-x"
+		# row-x is not in BOM-1's own table, so it is refused without a global lookup.
+		parent.get.return_value = []
+		with self.assertRaises(frappe.PermissionError):
+			quotation.update_table(
+				parent,
+				"BOM Metal Detail",
+				"metal_detail",
+				{"docname": "row-x", "rate": 1},
+			)
 		foreign.save.assert_not_called()
 
 	def test_own_bom_row_is_updated_without_reparenting(self):
 		parent = MagicMock(doctype="BOM")
 		parent.name = "BOM-1"
 		own = _Row("BOM-1", "BOM")
+		own.name = "row-1"
+		parent.get.return_value = [own]
 		payload = {
 			"docname": "row-1",
 			"rate": 5,
@@ -513,8 +517,7 @@ class TestRowOwnership(_DBFree):
 			"parenttype": "Item",
 			"parentfield": "x",
 		}
-		with patch.object(frappe, "get_doc", return_value=own):
-			quotation.update_table(parent, "BOM Metal Detail", "metal_detail", payload)
+		quotation.update_table(parent, "BOM Metal Detail", "metal_detail", payload)
 		own.update.assert_called_once_with({"rate": 5})
 		own.save.assert_called_once()
 
