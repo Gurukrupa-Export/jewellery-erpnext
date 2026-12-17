@@ -38,6 +38,21 @@ class CustomStockReservationEntry(StockReservationEntry):
 			)
 		return super().is_row_of_voucher()
 
+	def get_sales_order_row_pending_qty(self) -> float:
+		"""A work-order reservation is not capped at its Sales Order line's pending qty.
+
+		ERPNext 16.63 (frappe/erpnext 28c6537e) limits a Sales Order reservation made from a Stock
+		Entry to the line's undelivered, unreserved stock qty. A Manufacturing Work Order reserves
+		the RAW MATERIAL for the line's finished piece -- grams of metal, carats of diamonds against
+		a line of 1 Nos -- so that ceiling is in the wrong unit and refused every transfer above 1
+		("Cannot reserve more than Allowed Qty 1.0"). Its own ceiling is ``voucher_qty``, the PMO's
+		Material Request total set by ``stock_reservation_entry_for_mwo``, which ERPNext still
+		applies. Every other reservation keeps ERPNext's rule.
+		"""
+		if self.get("manufacturing_work_order") and self.voucher_type == "Sales Order":
+			return float("inf")
+		return super().get_sales_order_row_pending_qty()
+
 	def validate_work_order_owns_operation(self) -> None:
 		"""A work-order reservation must be keyed to the work order that OWNS its operation.
 

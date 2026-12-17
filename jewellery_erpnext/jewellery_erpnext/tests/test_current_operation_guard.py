@@ -381,22 +381,69 @@ class TestOutstandingDraftBlocks(_GuardHarness):
 		self.assertEqual(fx.snapshot(mwo), before)
 		self.assertEqual(fx.pointer(mwo), mop)
 
-	def test_a_department_issue_saved_before_the_draft_is_rejected_at_submit(self):
+	def test_an_employee_issue_draft_after_a_department_issue_draft_is_rejected(self):
+		"""2026-12-08 on kggk: Department-IR-Labh-2026-08872 (Issue, draft) then, 17 s later,
+		EMP-IR-Labh-2026-55556 (Issue, draft) for the same work order. A Department Issue
+		draft holds its work order like an Employee Issue draft does (decision of 2026-12-09)."""
 		w = self.world
 		mwo, mop = fx.make_work_order(w, "MM")
 		transfer = fx.insert_ir(
 			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
 		)
-		# Department IR drafts never block, so the Employee Issue draft can still be created.
-		draft = fx.insert_ir(fx.employee_ir(w, "Issue", [mwo]))
+		before = fx.snapshot(mwo)
+
+		draft = fx.employee_ir(w, "Issue", [mwo])
+		message = self.assertGuard(OutstandingDraftError, fx.insert_ir, draft)
+
+		self.assertIn(transfer.name, message)
+		self.assertIn("Department Issue", message)
+		self.assertIn(mwo, message)
+		self.assertFalse(frappe.db.exists("Employee IR", draft.flags.fixture_name))
+		self.assertEqual(fx.snapshot(mwo), before)
+		self.assertEqual(fx.pointer(mwo), mop)
+
+	def test_a_second_department_issue_draft_is_rejected(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		first = fx.insert_ir(fx.department_ir(w, "Issue", [mwo], current="MM", to="PP"))
+
+		second = fx.department_ir(w, "Issue", [mwo], current="MM", to="FP")
+		message = self.assertGuard(OutstandingDraftError, fx.insert_ir, second)
+
+		self.assertIn(first.name, message)
+		self.assertIn("Department Issue", message)
+		self.assertFalse(frappe.db.exists("Department IR", second.flags.fixture_name))
+		self.assertEqual(fx.pointer(mwo), mop)
+
+	def test_legacy_department_and_employee_issue_drafts_refuse_each_others_submit(
+		self,
+	):
+		"""Both drafts saved before the 2026-12-09 rule (emulated with ``fixtures.hidden``):
+		neither may be submitted while the other is open; discarding one frees the other."""
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		transfer = fx.insert_ir(
+			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
+		)
+		with fx.hidden("Department IR", transfer.name):
+			draft = fx.insert_ir(fx.employee_ir(w, "Issue", [mwo]))
 		before = fx.snapshot(mwo)
 
 		message = self.assertGuard(OutstandingDraftError, fx.submit_ir, transfer)
-
 		self.assertIn(draft.name, message)
+		self.assertIn("Employee Issue", message)
+		message = self.assertGuard(OutstandingDraftError, fx.submit_ir, draft)
+		self.assertIn(transfer.name, message)
+		self.assertIn("Department Issue", message)
 		self.assertEqual(self.docstatus("Department IR", transfer.name), 0)
+		self.assertEqual(self.docstatus("Employee IR", draft.name), 0)
 		self.assertEqual(fx.snapshot(mwo), before)
 		self.assertEqual(fx.pointer(mwo), mop)
+
+		fx.reload(transfer).discard()
+		fx.submit_ir(draft)
+		self.assertEqual(self.docstatus("Employee IR", draft.name), 1)
+		self.assertEqual(fx.operation(mop).status, "WIP")
 
 	def test_a_department_issue_draft_edited_onto_a_held_work_order_is_rejected(self):
 		w = self.world
@@ -436,15 +483,52 @@ class TestOutstandingDraftBlocks(_GuardHarness):
 		self.assertEqual(fx.operation(other_mop).status, "WIP")
 		self.assertEqual(self.docstatus("Department IR", dir_issue.name), 1)
 
-	def test_department_ir_drafts_never_block(self):
+	def test_a_department_issue_draft_blocks_only_its_own_work_orders(self):
 		w = self.world
 		mwo, mop = fx.make_work_order(w, "MM")
-		fx.insert_ir(fx.department_ir(w, "Issue", [mwo], current="MM", to="PP"))
+		other, other_mop = fx.make_work_order(w, "MM")
+		transfer = fx.insert_ir(
+			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
+		)
 
-		issue = fx.issue(w, mwo, employee="MM1")
+		message = self.assertGuard(
+			OutstandingDraftError, fx.issue, w, mwo, employee="MM1"
+		)
+		self.assertIn(transfer.name, message)
+		self.assertEqual(fx.operation(mop).status, "Not Started")
 
+		issue = fx.issue(w, other, employee="MM1")
 		self.assertEqual(self.docstatus("Employee IR", issue.name), 1)
-		self.assertEqual(fx.operation(mop).status, "WIP")
+		self.assertEqual(fx.operation(other_mop).status, "WIP")
+
+	def test_a_department_receive_draft_does_not_hold_the_issue_rule(self):
+		"""Only Issue drafts hold a work order: a Department Receive draft of an in-transit
+		work order is no reason to refuse its own receive path, and Employee transactions on
+		an in-transit operation are refused by the state rule, not the draft rule."""
+		w = self.world
+		mwo, _mop = fx.make_work_order(w, "MM")
+		dir_issue, _ = fx.transfer(w, mwo, current="MM", to="PP", receive=False)
+		in_transit = fx.pointer(mwo)
+		receive = fx.insert_ir(
+			fx.department_ir(
+				w,
+				"Receive",
+				[mwo],
+				current="PP",
+				previous="MM",
+				receive_against=dir_issue.name,
+			)
+		)
+
+		self.assertGuard(
+			CurrentOperationError,
+			fx.insert_ir,
+			fx.employee_ir(
+				w, "Issue", [(in_transit, mwo)], department="PP", employee="PP1"
+			),
+		)
+		fx.submit_ir(receive)
+		self.assertEqual(self.docstatus("Department IR", receive.name), 1)
 
 
 # ==============================================================================================
@@ -726,14 +810,16 @@ class TestIncident(_GuardHarness):
 
 	def test_a_stale_department_issue_draft_cannot_submit(self):
 		"""The Department IR analogue. A transfer drafted on the current operation; the work order
-		is then worked on (Department IR drafts never block). Submitting the old transfer would
-		mint a second successor from the finished operation and leave the real one orphaned."""
+		is then worked on (a legacy draft from before the 2026-12-09 rule, which now blocks that
+		work: emulated with ``fixtures.hidden``). Submitting the old transfer would mint a second
+		successor from the finished operation and leave the real one orphaned."""
 		w = self.world
 		mwo, stale = fx.make_work_order(w, "MM")
 		transfer = fx.insert_ir(
 			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
 		)
-		fx.work_cycle(w, mwo, department="MM", employee="MM1")
+		with fx.hidden("Department IR", transfer.name):
+			fx.work_cycle(w, mwo, department="MM", employee="MM1")
 		before = fx.snapshot(mwo)
 
 		message = self.assertGuard(StaleOperationError, fx.submit_ir, transfer)
@@ -756,7 +842,11 @@ class TestIncident(_GuardHarness):
 			second = fx.insert_ir(
 				fx.department_ir(w, "Issue", [mwo], current="MM", to="FP")
 			)
-		fx.submit_ir(first)
+		# While the second draft is open the first cannot be submitted either (2026-12-09).
+		message = self.assertGuard(OutstandingDraftError, fx.submit_ir, first)
+		self.assertIn(second.name, message)
+		with fx.hidden("Department IR", second.name):
+			fx.submit_ir(first)
 		before = fx.snapshot(mwo)
 
 		message = self.assertGuard(StaleOperationError, fx.submit_ir, second)

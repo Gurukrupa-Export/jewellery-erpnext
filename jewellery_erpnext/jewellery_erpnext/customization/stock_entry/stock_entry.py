@@ -6,6 +6,10 @@ from erpnext.stock.doctype.stock_entry.stock_entry import StockEntry
 from frappe import _
 from frappe.utils import cint, flt
 
+from jewellery_erpnext.jewellery_erpnext.customization.stock_entry import (
+	reserved_batches,
+)
+
 # from jewellery_erpnext.jewellery_erpnext.customization.stock.batch_valuation_ledger import (
 # 	BatchValuationLedger,
 # )
@@ -462,6 +466,12 @@ class CustomStockEntry(StockEntry):
 		set_process_loss_produce_rates(self)
 		# After the lane pricer, so the flag follows the rate the row will actually carry.
 		settle_derived_outputs(released)
+
+	def validate_reserved_batches(self):
+		"""ERPNext's reserved-batch check with one batch-qty read per submit (see ``reserved_batches``)."""
+		if reserved_batches.fast_path_enabled():
+			return reserved_batches.validate_reserved_batches(self)
+		return super().validate_reserved_batches()
 
 
 @frappe.whitelist()
