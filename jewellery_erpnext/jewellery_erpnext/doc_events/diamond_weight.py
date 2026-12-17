@@ -9,9 +9,13 @@ def validate(self, method):
 
 
 def update_item_uom_conversion_from_diamond():
-	data = frappe.get_all("Diamond Weight")
-	for row in data:
-		diamond_weight_doc = frappe.get_doc("Diamond Weight", row.name)
+	# One query for every Diamond Weight row and the fields used below, not a full
+	# document load per row.
+	data = frappe.get_all(
+		"Diamond Weight",
+		fields=["name", "diamond_type", "stone_shape", "diamond_sieve_size", "weight"],
+	)
+	for diamond_weight_doc in data:
 		attribute_filters = {
 			"Diamond Type": diamond_weight_doc.diamond_type,
 			"Stone Shape": diamond_weight_doc.stone_shape,
@@ -24,10 +28,15 @@ def update_item_uom_conversion_from_diamond():
 				to_remove = [d for d in doc.uoms if d.uom == "Pcs"]
 				for d in to_remove:
 					doc.remove(d)
-				doc.append("uoms", {"uom": "Pcs", "conversion_factor": diamond_weight_doc.weight})
+				doc.append(
+					"uoms",
+					{"uom": "Pcs", "conversion_factor": diamond_weight_doc.weight},
+				)
 				doc.save(ignore_permissions=True)
 				frappe.msgprint(
-					_("Item {0} conversion factor updated.").format(get_link_to_form("Item", doc.name))
+					_("Item {0} conversion factor updated.").format(
+						get_link_to_form("Item", doc.name)
+					)
 				)
 
 
@@ -80,11 +89,11 @@ def get_item_codes_by_attributes(attribute_filters, template_item_code=None):
 				t1.parent
 			ORDER BY
 				NULL
-		""".format(
-			attribute_query=attribute_query, variant_of_query=variant_of_query
-		)
+		""".format(attribute_query=attribute_query, variant_of_query=variant_of_query)
 
-		item_codes = set([r[0] for r in frappe.db.sql(query, query_values)])  # nosemgrep
+		item_codes = set(
+			[r[0] for r in frappe.db.sql(query, query_values)]
+		)  # nosemgrep
 		items.append(item_codes)
 
 	res = list(set.intersection(*items))

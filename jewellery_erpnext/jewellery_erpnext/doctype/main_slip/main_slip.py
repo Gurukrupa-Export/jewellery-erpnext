@@ -10,7 +10,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority 
 	stamp_produce_rows_from_consumes,
 )
 from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
-from jewellery_erpnext.utils import _get_item_from_attribute
+from jewellery_erpnext.utils import _get_item_from_attribute, get_doc_values
 
 
 class MainSlip(Document):
@@ -31,6 +31,13 @@ class MainSlip(Document):
 			self.color_abbr = None
 
 	def validate(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+			refuse_refinery_rows,
+		)
+
+		# A Main Slip is an employee's or subcontractor's; a Refinery Work Order never goes to one.
+		refuse_refinery_rows(self, "main_slip_operation", _("Main Slip"))
+
 		dynamic_field = "subcontractor"
 		dynamic_value = self.subcontractor
 		if not self.for_subcontracting:
@@ -587,7 +594,19 @@ def create_process_loss(
 	qty = flt(qty, 3)
 	metal_loss = flt(metal_loss, 3)
 
-	doc = frappe.get_doc("Main Slip", main_slip)
+	doc = get_doc_values(
+		"Main Slip",
+		main_slip,
+		[
+			"name",
+			"company",
+			"department",
+			"employee",
+			"manufacturer",
+			"raw_material_warehouse",
+			"subcontractor",
+		],
+	)
 
 	se_doc = frappe.new_doc("Stock Entry")
 	se_doc.stock_entry_type = "Process Loss"
