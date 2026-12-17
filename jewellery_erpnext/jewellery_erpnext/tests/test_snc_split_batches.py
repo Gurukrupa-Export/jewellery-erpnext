@@ -642,6 +642,8 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			"create_material_transfer_work_order": {"return_value": "MT-1"},
 			# The no-stock message reads the DB; its text is tested elsewhere.
 			"_no_owner_stock_message": {"return_value": "not available"},
+			# Covered by test_create_snc_last_department; the MWO here is a mock.
+			"_throw_unless_all_in_last_department": {},
 		}.items():
 			calls[name] = self.stack.enter_context(patch.object(snc, name, **kwargs))
 		self.stack.enter_context(patch.object(frappe.db, "set_value"))
