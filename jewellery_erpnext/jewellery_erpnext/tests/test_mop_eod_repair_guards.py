@@ -65,7 +65,9 @@ class TestRepairEndpointGuards(IntegrationTestCase):
 		for name in REPAIRS:
 			fn = getattr(eod, name)
 			self.assertEqual(
-				frappe.allowed_http_methods_for_whitelisted_func.get(fn), ["POST"], name
+				list(frappe.allowed_http_methods_for_whitelisted_func.get(fn) or []),
+				["POST"],
+				name,
 			)
 
 	def test_non_manager_is_refused_before_any_work(self):

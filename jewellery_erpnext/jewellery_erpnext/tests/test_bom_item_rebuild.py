@@ -78,6 +78,9 @@ class TestBOMItemRebuild(TestCase):
 			patch.object(bom_events.frappe, "get_all", self.get_all),
 			patch.object(bom_events, "_", lambda text: text),
 			patch.object(bom_events.frappe, "throw", side_effect=throw),
+			# Not a demo customer: reading the flag loads the Customer meta, which would go
+			# through the stubbed frappe.db (test_demo_customer covers the demo path).
+			patch.object(bom_events, "is_demo_customer", return_value=False),
 		]
 		for patched in self.patches:
 			patched.start()

@@ -187,7 +187,8 @@
   {
    "fieldname": "start_datetime",
    "fieldtype": "Datetime",
-   "label": "Start Time"
+   "label": "Start Time",
+   "no_copy": 1
   },
   {
    "fetch_from": "manufacturing_order.qty",
@@ -580,6 +581,7 @@
    "fieldname": "manufacturing_operation",
    "fieldtype": "Link",
    "label": "Manufacturing Operation",
+   "no_copy": 1,
    "options": "Manufacturing Operation",
    "read_only": 1
   },
@@ -795,7 +797,7 @@
    "link_fieldname": "manufacturing_work_order"
   }
  ],
- "modified": "2026-11-11 12:00:03.000000",
+ "modified": "2026-12-07 12:00:00.000000",
  "modified_by": "manikandan_ext@gkexport.com",
  "module": "Jewellery Erpnext",
  "name": "Manufacturing Work Order",

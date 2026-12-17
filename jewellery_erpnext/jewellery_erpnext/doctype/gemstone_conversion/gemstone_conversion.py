@@ -695,19 +695,33 @@ def _get_gemstone_pr_neighbours(source_pr):
 	return neighbours
 
 
+def _variant_attributes(item_code):
+	"""{attribute: attribute_value} for ``item_code``'s variant attributes.
+
+	JSON_OBJECTAGG without GROUP BY always returns exactly one row, but its value is
+	NULL for an item with no variant attributes, which json.loads(None) used to turn
+	into a bare TypeError.
+	"""
+	final_dict = frappe.db.sql(
+		"""
+		SELECT
+			JSON_OBJECTAGG(attribute, attribute_value) AS final_dict
+		FROM `tabItem Variant Attribute`
+		WHERE parent = %s
+		""",
+		(item_code,),
+		as_dict=True,
+	)[0]["final_dict"]
+	if not final_dict:
+		frappe.throw(
+			_("Item {0} has no variant attributes to compare.").format(item_code),
+			title=_("Variant Attributes Missing"),
+		)
+	return json.loads(final_dict)
+
+
 def validate_gemstone_item(self):
-	src_item = json.loads(
-		frappe.db.sql(
-			"""
-			SELECT
-				JSON_OBJECTAGG(attribute, attribute_value) AS final_dict
-			FROM `tabItem Variant Attribute`
-			WHERE parent = %s
-			""",
-			(self.g_source_item,),
-			as_dict=True,
-		)[0]["final_dict"]
-	)
+	src_item = _variant_attributes(self.g_source_item)
 	s_gemstone_size = src_item.get("Gemstone Size")
 	s_gemstone_size = eval("*".join(s_gemstone_size.replace(" MM", "").split("*")))
 	src_pr = flt(src_item.get("Gemstone PR"))
@@ -720,18 +734,7 @@ def validate_gemstone_item(self):
 		if target_row.item_code == self.g_loss_item:
 			continue
 
-		item = json.loads(
-			frappe.db.sql(
-				"""
-			SELECT
-				JSON_OBJECTAGG(attribute, attribute_value) AS final_dict
-			FROM `tabItem Variant Attribute`
-			WHERE parent = %s
-			""",
-				(target_row.item_code,),
-				as_dict=True,
-			)[0]["final_dict"]
-		)
+		item = _variant_attributes(target_row.item_code)
 
 		if len(src_item) != len(item):
 			frappe.throw(f"Item Missmatch {target_row.item_code}")

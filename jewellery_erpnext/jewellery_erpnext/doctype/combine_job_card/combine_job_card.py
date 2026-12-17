@@ -57,11 +57,14 @@ class CombineJobCard(Document):
 	def before_save(self):
 		# Link Docname to Individual Job Card
 		for job_card in self.details:
+			# Both fields in one write per Job Card instead of two.
 			frappe.db.set_value(
-				"Job Card", job_card.job_card, "in_combined_job_card", True
-			)
-			frappe.db.set_value(
-				"Job Card", job_card.job_card, "workstation_type", self.workstation_type
+				"Job Card",
+				job_card.job_card,
+				{
+					"in_combined_job_card": True,
+					"workstation_type": self.workstation_type,
+				},
 			)
 			# frappe.db.set_value('Job Card', job_card.job_card, 'workstation', self.workstation)
 

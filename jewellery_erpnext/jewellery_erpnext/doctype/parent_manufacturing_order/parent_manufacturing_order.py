@@ -52,7 +52,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.utils import (
 	update_parent_details,
 )
-from jewellery_erpnext.utils import get_serial_bom, update_existing
+from jewellery_erpnext.utils import get_doc_values, get_serial_bom, update_existing
 
 _VARIANT_TO_ITEM_TYPE = {
 	"M": "metal_item",
@@ -131,6 +131,17 @@ def _get_raw_material_warehouse(department):
 		"Warehouse",
 		{"disabled": 0, "department": department, "warehouse_type": "Raw Material"},
 		"name",
+	)
+
+
+def get_item_product_size(item_code):
+	"""The Item's "Product Size" attribute (its Item Variant Attribute row), or None."""
+	if not item_code:
+		return None
+	return frappe.db.get_value(
+		"Item Variant Attribute",
+		{"parent": item_code, "parenttype": "Item", "attribute": "Product Size"},
+		"attribute_value",
 	)
 
 
@@ -522,6 +533,13 @@ class ParentManufacturingOrder(Document):
 		# Kept ABOVE the is_new/ignore_validations early-return so the Mould List ID
 		# is populated on insert (independent re-derivation from this PMO's own item_code).
 		self.mould_id = get_current_mould_id(self.item_code)
+		# The design Item's StyleBio and Product Size, shown on the PMO.
+		self.stylebio = (
+			frappe.db.get_value("Item", self.item_code, "stylebio")
+			if self.item_code
+			else None
+		)
+		self.product_size = get_item_product_size(self.item_code)
 		# Also above it: the grade a PMO carries has to be legitimate from the moment it is
 		# created, and validate is the only hook frappe runs on both save and submit.
 		self._validate_diamond_grade_policy()
@@ -1508,7 +1526,9 @@ def set_metal_tolerance_table(self):
 	bom = self.custom_tracking_bom
 	if not bom:
 		frappe.throw(_("BOM is missing"))
-	bom_doc = frappe.get_doc("Tracking Bom", bom)
+	bom_doc = get_doc_values(
+		"Tracking Bom", bom, ["gross_weight", "metal_and_finding_weight"]
+	)
 
 	# Rebuilt from scratch on every run. The table carries no no_copy, so an amended PMO
 	# arrives holding the previous document's rows and would otherwise accumulate a

@@ -313,33 +313,31 @@ def create_material_request(docname):
 			mr_doc.schedule_date = doc.planned_start_date
 			mr_doc.work_order = doc.name
 			# mr_doc.to_job_card = frappe.db.get_value('Job Card', {'work_order': docname, 'operation': row.operation}, 'name')
+			# Every row of this group shares its operation (the group key), so the Job Card and
+			# the Operation Warehouse are read once per group, not once per row.
+			operation = values[0].operation
+			job_card = frappe.db.get_value(
+				"Job Card", {"work_order": docname, "operation": operation}, "name"
+			)
+			warehouse = frappe.db.get_value(
+				"Operation Warehouse",
+				{"parent": operation, "company": doc.company},
+				"warehouse",
+			)
+			mr_doc.to_job_card = job_card
+			mr_doc.job_card = job_card
 			for row in values:
-				mr_doc.to_job_card = frappe.db.get_value(
-					"Job Card",
-					{"work_order": docname, "operation": row.operation},
-					"name",
-				)
-				mr_doc.job_card = frappe.db.get_value(
-					"Job Card",
-					{"work_order": docname, "operation": row.operation},
-					"name",
-				)
+				stock_uom = frappe.get_cached_value("Item", row.item_code, "stock_uom")
 				mr_doc.append(
 					"items",
 					{
 						"item_code": row.item_code,
 						"qty": row.required_qty,
 						"from_warehouse": row.source_warehouse,
-						"warehouse": frappe.db.get_value(
-							"Operation Warehouse",
-							{"parent": row.operation, "company": doc.company},
-							"warehouse",
-						),
-						"uom": frappe.db.get_value("Item", row.item_code, "stock_uom"),
+						"warehouse": warehouse,
+						"uom": stock_uom,
 						"conversion_factor": 1,
-						"stock_uom": frappe.db.get_value(
-							"Item", row.item_code, "stock_uom"
-						),
+						"stock_uom": stock_uom,
 					},
 				)
 			mr_doc.save()
