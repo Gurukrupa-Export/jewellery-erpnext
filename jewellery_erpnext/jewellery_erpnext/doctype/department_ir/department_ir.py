@@ -381,6 +381,8 @@ class DepartmentIR(Document):
 
 			doc = frappe.get_doc("Manufacturing Operation", row.manufacturing_operation)
 			doc.set("department_time_logs", [])
+			if "Computer Aided Designing - GEPL" in (self.previous_department, self.current_department):
+					doc.flags.ignore_links = True
 			doc.save()
 
 			time_values = copy.deepcopy(values)
