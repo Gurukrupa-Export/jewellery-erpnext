@@ -558,7 +558,7 @@ class TestHelpers(_Base):
 				lambda *a, **k: "22KT" if a[:1] == ("Attribute Value",) else _PASS,
 			),
 		), patch.object(
-			rf, "get_item_from_attribute", return_value=None
+			rf, "_get_item_from_attribute", return_value=None
 		) as lookup, patch(
 			"frappe.db.set_value",
 			side_effect=_forwarding(

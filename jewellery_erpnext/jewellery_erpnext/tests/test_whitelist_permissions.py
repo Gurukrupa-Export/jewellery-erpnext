@@ -86,6 +86,9 @@ CHECK_AFTER_LOAD = {
 	f"{_J}.customization.material_request.material_request.get_pmo_data": "get_mapped_doc",
 	f"{_J}.customization.stock_entry.doc_events.update_utils.make_stock_in_entry": "get_mapped_doc",
 	f"{_J}.customization.stock_reconciliation.stock_reonciliation.get_warehouse_items": "Warehouse read",
+	f"{_J}.customization.stock_reconciliation.stock_reonciliation.get_child_reconciliation_totals": (
+		"Stock Reconciliation read on the doc"
+	),
 	f"{_J}.doc_events.data_export.download_template": "get_meta, then doctype read (mirrors core)",
 	f"{_J}.doc_events.material_request.retry_transfer_se": "mr.check_permission('write')",
 	f"{_J}.doc_events.purchase_order.get_po_ref_customer": "None for unknown names, else Purchase Order read",
