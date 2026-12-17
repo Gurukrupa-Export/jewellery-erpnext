@@ -66,6 +66,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.submission_queue.submissi
 	CustomSubmissionQueue,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events import current_operation_guard
+from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
+	receive_naming,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard import (
 	EIR_OPERATION_MWO_COLUMN,
 	EIR_OPERATION_TABLE,
@@ -98,6 +101,24 @@ EOD_MESSAGE = "EOD sync is in progress"
 # A locking statement of any kind (row locks, share locks, the non-waiting variants).
 LOCKING_SQL = ("FOR UPDATE", "LOCK IN SHARE MODE", "NOWAIT", "SKIP LOCKED")
 
+
+
+def _planned_like_before_c01():
+	"""Force the Receive's C-01 plan to the three types every Receive pre-locked before C-01
+	(Material Transfer (WORK ORDER), Repack, Process Loss), for the lock-order tests."""
+	return patch.object(
+		receive_naming,
+		"receive_mint_types",
+		return_value=tuple(
+			sorted(
+				(
+					receive_naming.MATERIAL_TRANSFER_STOCK_ENTRY_TYPE,
+					receive_naming.REPACK_STOCK_ENTRY_TYPE,
+					receive_naming.PROCESS_LOSS_SE_TYPE,
+				)
+			)
+		),
+	)
 
 class _RecordingQueue:
 	"""Stands in for an RQ queue: the bench workers run the unpatched code."""
@@ -360,22 +381,69 @@ class TestOutstandingDraftBlocks(_GuardHarness):
 		self.assertEqual(fx.snapshot(mwo), before)
 		self.assertEqual(fx.pointer(mwo), mop)
 
-	def test_a_department_issue_saved_before_the_draft_is_rejected_at_submit(self):
+	def test_an_employee_issue_draft_after_a_department_issue_draft_is_rejected(self):
+		"""2026-12-08 on kggk: Department-IR-Labh-2026-08872 (Issue, draft) then, 17 s later,
+		EMP-IR-Labh-2026-55556 (Issue, draft) for the same work order. A Department Issue
+		draft holds its work order like an Employee Issue draft does (decision of 2026-12-09)."""
 		w = self.world
 		mwo, mop = fx.make_work_order(w, "MM")
 		transfer = fx.insert_ir(
 			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
 		)
-		# Department IR drafts never block, so the Employee Issue draft can still be created.
-		draft = fx.insert_ir(fx.employee_ir(w, "Issue", [mwo]))
+		before = fx.snapshot(mwo)
+
+		draft = fx.employee_ir(w, "Issue", [mwo])
+		message = self.assertGuard(OutstandingDraftError, fx.insert_ir, draft)
+
+		self.assertIn(transfer.name, message)
+		self.assertIn("Department Issue", message)
+		self.assertIn(mwo, message)
+		self.assertFalse(frappe.db.exists("Employee IR", draft.flags.fixture_name))
+		self.assertEqual(fx.snapshot(mwo), before)
+		self.assertEqual(fx.pointer(mwo), mop)
+
+	def test_a_second_department_issue_draft_is_rejected(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		first = fx.insert_ir(fx.department_ir(w, "Issue", [mwo], current="MM", to="PP"))
+
+		second = fx.department_ir(w, "Issue", [mwo], current="MM", to="FP")
+		message = self.assertGuard(OutstandingDraftError, fx.insert_ir, second)
+
+		self.assertIn(first.name, message)
+		self.assertIn("Department Issue", message)
+		self.assertFalse(frappe.db.exists("Department IR", second.flags.fixture_name))
+		self.assertEqual(fx.pointer(mwo), mop)
+
+	def test_legacy_department_and_employee_issue_drafts_refuse_each_others_submit(
+		self,
+	):
+		"""Both drafts saved before the 2026-12-09 rule (emulated with ``fixtures.hidden``):
+		neither may be submitted while the other is open; discarding one frees the other."""
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		transfer = fx.insert_ir(
+			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
+		)
+		with fx.hidden("Department IR", transfer.name):
+			draft = fx.insert_ir(fx.employee_ir(w, "Issue", [mwo]))
 		before = fx.snapshot(mwo)
 
 		message = self.assertGuard(OutstandingDraftError, fx.submit_ir, transfer)
-
 		self.assertIn(draft.name, message)
+		self.assertIn("Employee Issue", message)
+		message = self.assertGuard(OutstandingDraftError, fx.submit_ir, draft)
+		self.assertIn(transfer.name, message)
+		self.assertIn("Department Issue", message)
 		self.assertEqual(self.docstatus("Department IR", transfer.name), 0)
+		self.assertEqual(self.docstatus("Employee IR", draft.name), 0)
 		self.assertEqual(fx.snapshot(mwo), before)
 		self.assertEqual(fx.pointer(mwo), mop)
+
+		fx.reload(transfer).discard()
+		fx.submit_ir(draft)
+		self.assertEqual(self.docstatus("Employee IR", draft.name), 1)
+		self.assertEqual(fx.operation(mop).status, "WIP")
 
 	def test_a_department_issue_draft_edited_onto_a_held_work_order_is_rejected(self):
 		w = self.world
@@ -415,15 +483,52 @@ class TestOutstandingDraftBlocks(_GuardHarness):
 		self.assertEqual(fx.operation(other_mop).status, "WIP")
 		self.assertEqual(self.docstatus("Department IR", dir_issue.name), 1)
 
-	def test_department_ir_drafts_never_block(self):
+	def test_a_department_issue_draft_blocks_only_its_own_work_orders(self):
 		w = self.world
 		mwo, mop = fx.make_work_order(w, "MM")
-		fx.insert_ir(fx.department_ir(w, "Issue", [mwo], current="MM", to="PP"))
+		other, other_mop = fx.make_work_order(w, "MM")
+		transfer = fx.insert_ir(
+			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
+		)
 
-		issue = fx.issue(w, mwo, employee="MM1")
+		message = self.assertGuard(
+			OutstandingDraftError, fx.issue, w, mwo, employee="MM1"
+		)
+		self.assertIn(transfer.name, message)
+		self.assertEqual(fx.operation(mop).status, "Not Started")
 
+		issue = fx.issue(w, other, employee="MM1")
 		self.assertEqual(self.docstatus("Employee IR", issue.name), 1)
-		self.assertEqual(fx.operation(mop).status, "WIP")
+		self.assertEqual(fx.operation(other_mop).status, "WIP")
+
+	def test_a_department_receive_draft_does_not_hold_the_issue_rule(self):
+		"""Only Issue drafts hold a work order: a Department Receive draft of an in-transit
+		work order is no reason to refuse its own receive path, and Employee transactions on
+		an in-transit operation are refused by the state rule, not the draft rule."""
+		w = self.world
+		mwo, _mop = fx.make_work_order(w, "MM")
+		dir_issue, _ = fx.transfer(w, mwo, current="MM", to="PP", receive=False)
+		in_transit = fx.pointer(mwo)
+		receive = fx.insert_ir(
+			fx.department_ir(
+				w,
+				"Receive",
+				[mwo],
+				current="PP",
+				previous="MM",
+				receive_against=dir_issue.name,
+			)
+		)
+
+		self.assertGuard(
+			CurrentOperationError,
+			fx.insert_ir,
+			fx.employee_ir(
+				w, "Issue", [(in_transit, mwo)], department="PP", employee="PP1"
+			),
+		)
+		fx.submit_ir(receive)
+		self.assertEqual(self.docstatus("Department IR", receive.name), 1)
 
 
 # ==============================================================================================
@@ -705,14 +810,16 @@ class TestIncident(_GuardHarness):
 
 	def test_a_stale_department_issue_draft_cannot_submit(self):
 		"""The Department IR analogue. A transfer drafted on the current operation; the work order
-		is then worked on (Department IR drafts never block). Submitting the old transfer would
-		mint a second successor from the finished operation and leave the real one orphaned."""
+		is then worked on (a legacy draft from before the 2026-12-09 rule, which now blocks that
+		work: emulated with ``fixtures.hidden``). Submitting the old transfer would mint a second
+		successor from the finished operation and leave the real one orphaned."""
 		w = self.world
 		mwo, stale = fx.make_work_order(w, "MM")
 		transfer = fx.insert_ir(
 			fx.department_ir(w, "Issue", [mwo], current="MM", to="PP")
 		)
-		fx.work_cycle(w, mwo, department="MM", employee="MM1")
+		with fx.hidden("Department IR", transfer.name):
+			fx.work_cycle(w, mwo, department="MM", employee="MM1")
 		before = fx.snapshot(mwo)
 
 		message = self.assertGuard(StaleOperationError, fx.submit_ir, transfer)
@@ -735,7 +842,11 @@ class TestIncident(_GuardHarness):
 			second = fx.insert_ir(
 				fx.department_ir(w, "Issue", [mwo], current="MM", to="FP")
 			)
-		fx.submit_ir(first)
+		# While the second draft is open the first cannot be submitted either (2026-12-09).
+		message = self.assertGuard(OutstandingDraftError, fx.submit_ir, first)
+		self.assertIn(second.name, message)
+		with fx.hidden("Department IR", second.name):
+			fx.submit_ir(first)
 		before = fx.snapshot(mwo)
 
 		message = self.assertGuard(StaleOperationError, fx.submit_ir, second)
@@ -2759,7 +2870,11 @@ class TestLockingReads(_GuardHarness):
 		receive = fx.reload(receive)
 		statements, patcher = self._record_sql()
 
-		receive.submit()
+		# C-01: a flat Receive mints nothing and takes no Stock Entry counter (see
+		# test_a_flat_receive_takes_no_stock_entry_counter). Plan what every Receive pinned
+		# before C-01 so the pre-locks are taken and their position against the block checked.
+		with _planned_like_before_c01():
+			receive.submit()
 		patcher.stop()
 		own_rows = next(
 			(
@@ -2835,7 +2950,7 @@ class TestLockingReads(_GuardHarness):
 
 		with self.production_eir_naming(), patch.object(
 			frappe.db, "sql", recording_sql
-		):
+		), _planned_like_before_c01():  # C-01: see the test above
 			receive = frappe.client.insert(
 				{
 					"doctype": "Employee IR",
@@ -2890,6 +3005,47 @@ class TestLockingReads(_GuardHarness):
 		self.assertLess(mop_lock, mwo_lock)
 		self.assertLess(mwo_lock, naming)
 		self.assertLess(naming, insert)
+
+	def test_a_flat_receive_takes_no_stock_entry_counter(self):
+		"""C-01: a Receive that mints no Stock Entry takes no Stock Entry naming counter (no
+		tabSeries / Document Naming Rule row), so it never queues behind a long MAT-STE-
+		holder; it still takes its block before writing anything."""
+		w = self.world
+		mwo, _mop = fx.make_work_order(w, "MM")
+		fx.issue(w, mwo, employee="MM1")
+		receive = fx.insert_ir(fx.employee_ir(w, "Receive", [mwo], employee="MM1"))
+		receive = fx.reload(receive)
+		self.assertEqual(receive_naming.receive_mint_types(receive), ())
+		statements, patcher = self._record_sql()
+		receive.submit()
+		patcher.stop()
+		counters = [
+			s
+			for s in statements
+			if "FOR UPDATE" in s
+			and ("FROM `tabSeries`" in s or "FROM `tabDocument Naming Rule`" in s)
+		]
+		self.assertEqual(counters, [])
+		mwo_lock = next(
+			i
+			for i, s in enumerate(statements)
+			if "FOR UPDATE" in s and "FROM `tabManufacturing Work Order`" in s
+		)
+		first_write = next(
+			(
+				i
+				for i, s in enumerate(statements)
+				if s.startswith(
+					(
+						"UPDATE `tabManufacturing Operation`",
+						"INSERT INTO `tabManufacturing Operation`",
+						"INSERT INTO `tabMOP Log`",
+					)
+				)
+			),
+			len(statements),
+		)
+		self.assertLess(mwo_lock, first_write)
 
 	def test_operations_are_locked_before_work_orders(self):
 		w = self.world
@@ -3207,3 +3363,114 @@ class TestCancelWritesLockOnlyTheirRows(_GuardHarness):
 			{r.is_cancelled for r in fx.mop_logs(voucher_no=dir_receive.name)} or {1},
 			{1},
 		)
+
+
+# ==============================================================================================
+# a work order closed with its Parent Manufacturing Order (PR #1491)
+# ==============================================================================================
+
+
+class TestClosedWorkOrder(_GuardHarness):
+	"""A Closed or held work order takes no new Employee IR / Department IR work, saved or
+	submitted, and nothing done on it is cancelled.
+
+	The PMO Hold / Close writes the status without touching ``modified``, as here, so a draft
+	saved before it is still the latest version at submit time."""
+
+	def close(self, mwo, status="Closed"):
+		frappe.db.set_value(
+			"Manufacturing Work Order", mwo, "status", status, update_modified=False
+		)
+
+	def test_a_draft_saved_while_open_is_refused_at_submit_once_closed(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		draft = fx.issue(w, mwo, submit=False)
+		self.close(mwo)
+
+		message = self.assertGuard(CurrentOperationError, fx.submit_ir, draft)
+
+		self.assertIn("is Closed", message)
+		self.assertEqual(self.docstatus("Employee IR", draft.name), 0)
+		self.assertEqual(fx.operation(mop).status, "Not Started")
+
+	def test_warn_mode_still_refuses_the_submit(self):
+		"""The kill switch turns the guard's rules into warnings; the Closed rule of
+		mwo_closed_guard (validate) still runs at submit, where docstatus is already 1."""
+		w = self.world
+		self.addCleanup(self._delete_warn_logs)
+		mwo, mop = fx.make_work_order(w, "MM")
+		draft = fx.issue(w, mwo, submit=False)
+		self.close(mwo)
+
+		with patch.dict(frappe.local.conf, {"current_operation_guard": "warn"}):
+			with self.assertRaisesRegex(frappe.ValidationError, "is Closed"):
+				fx.submit_ir(draft)
+
+		self.assertEqual(self.docstatus("Employee IR", draft.name), 0)
+		self.assertEqual(fx.operation(mop).status, "Not Started")
+
+	def _delete_warn_logs(self):
+		# tabError Log is MyISAM: its rows survive the rollback.
+		for name in frappe.get_all(
+			"Error Log",
+			filters={
+				"method": ["like", f"{WARN_LOG_TITLE}%"],
+				"error": ["like", f"%{self.world.prefix}%"],
+			},
+			pluck="name",
+		):
+			frappe.db.delete("Error Log", {"name": name})
+
+	def test_a_new_draft_on_a_closed_work_order_is_refused(self):
+		w = self.world
+		mwo, _mop = fx.make_work_order(w, "MM")
+		self.close(mwo)
+
+		message = self.assertGuard(
+			CurrentOperationError, fx.insert_ir, fx.employee_ir(w, "Issue", [mwo])
+		)
+
+		self.assertIn("is Closed", message)
+
+	def test_a_held_work_order_is_refused_at_submit_and_on_a_new_draft(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		draft = fx.issue(w, mwo, submit=False)
+		self.close(mwo, "Hold")
+
+		message = self.assertGuard(CurrentOperationError, fx.submit_ir, draft)
+		self.assertIn("is on Hold", message)
+		self.assertEqual(fx.operation(mop).status, "Not Started")
+
+		# A work order of its own: an outstanding Issue draft would add the (more severe)
+		# OutstandingDraftError of the draft rule to the refusal.
+		other, _other_mop = fx.make_work_order(w, "MM")
+		self.close(other, "Hold")
+		message = self.assertGuard(
+			CurrentOperationError, fx.insert_ir, fx.employee_ir(w, "Issue", [other])
+		)
+		self.assertIn("is on Hold", message)
+
+	def test_nothing_done_on_a_closed_or_held_work_order_is_cancelled(self):
+		for status, text, employee in (
+			("Closed", "is Closed", "MM1"),
+			("Hold", "is on Hold", "MM2"),
+		):
+			with self.subTest(status=status):
+				w = self.world
+				mwo, mop = fx.make_work_order(w, "MM")
+				issue = fx.issue(w, mwo, employee=employee)
+				self.close(mwo, status)
+
+				# As TestCancelGuards._cancel_refused: Frappe writes docstatus 2 before the
+				# guard raises, and the refusal rolls the whole request back.
+				before = fx.snapshot(mwo)
+				frappe.db.savepoint("cog_closed_cancel")
+				message = self.assertGuard(HistoryRewriteError, fx.reload(issue).cancel)
+				self.assertEqual(fx.snapshot(mwo), before)
+				frappe.db.rollback(save_point="cog_closed_cancel")
+
+				self.assertIn(text, message)
+				self.assertEqual(self.docstatus("Employee IR", issue.name), 1)
+				self.assertEqual(fx.operation(mop).status, "WIP")

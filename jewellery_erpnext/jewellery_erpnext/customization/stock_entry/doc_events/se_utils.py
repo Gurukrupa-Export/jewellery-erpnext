@@ -18,6 +18,7 @@ from frappe import _
 # from frappe.query_builder.functions import CombineDatetime, Locate, Sum
 from frappe.utils import flt
 
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
 	batch_is_eligible,
 	get_batch_ownership_map,
@@ -46,7 +47,21 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.sample_goods import
 	SAMPLE_ALLOWED_SE_TYPES,
 	is_customer_sample_batch,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
+	refuse_customer_grade_diamond,
+)
 from jewellery_erpnext.utils import bulk_map
+
+#: Stock Entry types that consume a stone into work, where the customer-diamond-grade guard
+#: (OR06/OR07/HY06) applies. Returns (Material Receive (WORK ORDER)), issue-backs, repair and
+#: refining entries only move a stone already drawn, so they are never refused for its grade.
+GRADE_GUARDED_SE_TYPES = frozenset(
+	(
+		"Material Transfer (WORK ORDER)",
+		"Manufacture",
+		"Material Transfer For Manufacture",
+	)
+)
 
 # from jewellery_erpnext.utils import get_item_from_attribute
 
@@ -146,6 +161,12 @@ def validate_inventory_dimention(self, method=None):
 		["custom_inventory_type", "custom_customer"],
 	)
 
+	# PMO -> its hand-chosen diamond rows, checked for a customer-quality grade below. Only on
+	# entries that consume stone INTO work; a return, issue-back, repair or refining entry
+	# only moves a stone the order already holds, and refusing it would strand that stone.
+	grade_rows = {}
+	grade_guarded = self.get("stock_entry_type") in GRADE_GUARDED_SE_TYPES
+
 	for row in rows:
 		pmo_list = row.get("custom_parent_manufacturing_order") or header_pmo
 		inventory_type, customer = resolve_batch_ownership(
@@ -169,11 +190,20 @@ def validate_inventory_dimention(self, method=None):
 						"is_customer_material",
 						"customer",
 						"manufacturer",
+						"sales_type",
+						"diamond_grade",
 					],
 					as_dict=1,
 				)
 
 			pmo_data = pmo_cache[pmo]
+			if (
+				pmo_data
+				and chosen_here
+				and grade_guarded
+				and row_variant_of(row, item_map) == "D"
+			):
+				grade_rows.setdefault(pmo, []).append(row)
 			# A deleted or mistyped order is not this guard's business to report, and the
 			# original raised TypeError here by subscripting the None straight away.
 			if not pmo_data:
@@ -246,6 +276,12 @@ def validate_inventory_dimention(self, method=None):
 					soft=allow_substitution,
 					hard=strict,
 				)
+
+	# OR06/OR07/HY06: a company-diamond Outright or Hybrid order never draws a Customer Diamond
+	# Quality grade, whoever owns the batch (a Regular Stock stone of that grade passes every
+	# ownership check above). Hand-built entries only, like the diamond ownership refusals.
+	for pmo, diamond_rows in grade_rows.items():
+		refuse_customer_grade_diamond(pmo_cache[pmo], diamond_rows, pmo_name=pmo)
 
 
 def row_variant_of(row, item_map=None):
@@ -339,19 +375,22 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 	if pmo:
 		# ``or frappe._dict()``: a row pointing at a deleted order returns None here, and every
 		# ``.get`` below would then raise AttributeError instead of simply finding no flags.
-		customer_item_data = frappe.db.get_value(
-			"Parent Manufacturing Order",
-			pmo,
-			[
-				"is_customer_gold",
-				"is_customer_diamond",
-				"is_customer_gemstone",
-				"is_customer_material",
-				"customer",
-				"manufacturer",
-			],
-			as_dict=1,
-		) or frappe._dict()
+		customer_item_data = (
+			frappe.db.get_value(
+				"Parent Manufacturing Order",
+				pmo,
+				[
+					"is_customer_gold",
+					"is_customer_diamond",
+					"is_customer_gemstone",
+					"is_customer_material",
+					"customer",
+					"manufacturer",
+				],
+				as_dict=1,
+			)
+			or frappe._dict()
+		)
 	if not manufacturer_data.get(customer_item_data.get("manufacturer")):
 		manufacturer_data[customer_item_data.get("manufacturer")] = frappe.db.get_value(
 			"Manufacturer",
@@ -590,8 +629,8 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 				row.item_code,
 				frappe.bold(pmo),
 				frappe.bold(expected_customer or _("the customer")),
-				flt(flt(row_qty) - total_qty, 3),
-				flt(row_qty, 3),
+				fmt3(flt(row_qty) - total_qty),
+				fmt3(row_qty),
 				frappe.bold(warehouse),
 			),
 			title=_("Customer Goods Not Available"),
@@ -608,8 +647,8 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 				row.get("idx"),
 				row.item_code,
 				frappe.bold(pmo),
-				flt(flt(row_qty) - total_qty, 3),
-				flt(row_qty, 3),
+				fmt3(flt(row_qty) - total_qty),
+				fmt3(row_qty),
 				frappe.bold(warehouse),
 			),
 			title=_("Company Stock Not Available"),
@@ -617,7 +656,7 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 
 	if round(total_qty, 3) > 0:
 		message = _("For <b>{0}</b> {1} is missing in <b>{2}</b>").format(
-			row.item_code, flt(total_qty, 2), warehouse
+			row.item_code, fmt3(total_qty), warehouse
 		)
 		if row.get("manufacturing_operation"):
 			message += _("<br><b>Ref : {0}</b>").format(row.manufacturing_operation)

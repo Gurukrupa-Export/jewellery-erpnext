@@ -13,9 +13,20 @@ def validate(self, method):
 
 
 def update_item_uom_conversion_from_gemstone():
-	data = frappe.get_all("Gemstone Weight")
-	for row in data:
-		gemstone_weight_doc = frappe.get_doc("Gemstone Weight", row.name)
+	# One query for every Gemstone Weight row and the fields used below, not a full
+	# document load per row.
+	data = frappe.get_all(
+		"Gemstone Weight",
+		fields=[
+			"name",
+			"gemstone_type",
+			"stone_shape",
+			"gemstone_grade",
+			"gemstone_size",
+			"weight",
+		],
+	)
+	for gemstone_weight_doc in data:
 		attribute_filters = {
 			"Gemstone Type": gemstone_weight_doc.gemstone_type,
 			"Stone Shape": gemstone_weight_doc.stone_shape,
@@ -29,8 +40,13 @@ def update_item_uom_conversion_from_gemstone():
 				to_remove = [d for d in doc.uoms if d.uom == "Pcs"]
 				for d in to_remove:
 					doc.remove(d)
-				doc.append("uoms", {"uom": "Pcs", "conversion_factor": gemstone_weight_doc.weight})
+				doc.append(
+					"uoms",
+					{"uom": "Pcs", "conversion_factor": gemstone_weight_doc.weight},
+				)
 				doc.save(ignore_permissions=True)
 				frappe.msgprint(
-					_("Item {0} conversion factor updated.").format(get_link_to_form("Item", doc.name))
+					_("Item {0} conversion factor updated.").format(
+						get_link_to_form("Item", doc.name)
+					)
 				)

@@ -49,6 +49,16 @@ ORDER_DIMENSION_MAP = {
 # Order or existing Manufacturing Work Order behind them.
 FINDING_WITHOUT_SO = "Finding Manufacturing - Without SO"
 
+# Select Manufacture Order option -> the Manufacturing Setting Table MultiSelect holding the
+# roles allowed to pick it. All four share the Manufacture Order Role child doctype, so a row
+# tells which option it belongs to only by its parentfield.
+MANUFACTURE_ORDER_ROLE_FIELDS = {
+	"Manufacturing": "manufacturing_roles",
+	"Repair": "repair_roles",
+	"Finding Manufacturing": "finding_manufacturing_roles",
+	FINDING_WITHOUT_SO: "finding_without_so_roles",
+}
+
 
 def is_subcontracting_selected(value):
 	"""True only when the plan is actually flagged for subcontracting.
@@ -61,6 +71,14 @@ def is_subcontracting_selected(value):
 
 
 class ManufacturingPlan(Document):
+	def before_insert(self):
+		# A Without-SO plan has no Manufacturing Plan Table; its rows are in Finding Details.
+		if (
+			self.select_manufacture_order != FINDING_WITHOUT_SO
+			and not self.manufacturing_plan_table
+		):
+			frappe.throw(_("Select atleast one Item"))
+
 	def on_cancel(self):
 		if self.select_manufacture_order == FINDING_WITHOUT_SO:
 			delete_without_so_drafts(
@@ -165,6 +183,8 @@ class ManufacturingPlan(Document):
 
 	def validate(self):
 		self.clear_references_for_finding_without_so()
+		self.validate_manufacture_order_permission()
+		self.set_department()
 		self.validate_finding_details()
 		self.validate_qty_with_bom_creation()
 		self.refresh_mould_ids()
@@ -188,6 +208,54 @@ class ManufacturingPlan(Document):
 		self.estimated_date = None
 		self.purchase_type = None
 
+	def validate_manufacture_order_permission(self):
+		"""Refuse a mode the user's roles do not allow (Manufacturing Setting > Manufacturing
+		Plan role fields); a mode with no roles set is closed to everyone. The form only offers
+		the allowed modes, but a REST write or a stale form reaches save without passing
+		through it. Checked only when the mode is set or changed, so a draft someone else
+		submits later is not re-judged against the submitter's roles."""
+		if not self.select_manufacture_order or not self.has_value_changed(
+			"select_manufacture_order"
+		):
+			return
+		roles = get_manufacture_order_roles().get(self.select_manufacture_order)
+		if not roles:
+			frappe.throw(
+				get_manufacture_order_setup_gap()
+				or _(
+					"No role may create a {0} plan yet. Ask a System Manager to set its roles in Manufacturing Setting."
+				).format(frappe.bold(self.select_manufacture_order)),
+				frappe.PermissionError,
+			)
+		if roles & set(frappe.get_roles()):
+			return
+		frappe.throw(
+			_("You are not permitted to create a {0} plan. Allowed roles: {1}").format(
+				frappe.bold(self.select_manufacture_order), ", ".join(sorted(roles))
+			),
+			frappe.PermissionError,
+		)
+
+	def set_department(self):
+		"""Department belongs to the Without-SO mode only: its PMOs, their Work Orders and the
+		first Manufacturing Operation start there instead of in the Manufacturing Setting
+		defaults. It defaults to the creator's Employee department and is filled only while
+		blank, so a department picked by a user with no Employee department is kept, and a
+		later editor or submitter does not move the plan into their own department."""
+		if self.select_manufacture_order != FINDING_WITHOUT_SO:
+			self.department = None
+			return
+		if not self.department:
+			self.department = get_user_department()
+		if not self.department:
+			frappe.throw(
+				_(
+					"Set the Department, or link an active Employee with a Department to user {0}, to create a {1} plan."
+				).format(
+					frappe.bold(frappe.session.user), frappe.bold(FINDING_WITHOUT_SO)
+				)
+			)
+
 	def validate_finding_details(self):
 		"""Each Finding Details row raises one Parent Manufacturing Order per unit of Qty, so
 		Qty must be a whole number of at least 1.
@@ -197,6 +265,12 @@ class ManufacturingPlan(Document):
 		match no ``F`` variant should fail while the plan is still a draft, naming the row.
 		``F`` variants carry exactly the seven attributes the row asks for, so the match is
 		unique."""
+		# mandatory_depends_on is enforced only in the browser, so the server checks it here.
+		if (
+			self.select_manufacture_order == FINDING_WITHOUT_SO
+			and not self.finding_details
+		):
+			frappe.throw(_("Add at least one row in Finding Details"))
 		for row in self.finding_details:
 			if cint(row.qty) < 1:
 				frappe.throw(
@@ -297,14 +371,11 @@ class ManufacturingPlan(Document):
 
 	def validate_qty_with_bom_creation(self):
 		total = 0
+		tracking_boms = set()
 		for row in self.manufacturing_plan_table:
 			# Validate Qty
 			if row.custom_tracking_bom:
-				frappe.db.set_value(
-					"Tracking Bom",
-					row.custom_tracking_bom,
-					{"reference_doctype": self.doctype, "reference_docname": self.name},
-				)
+				tracking_boms.add(row.custom_tracking_bom)
 			if not row.subcontracting:
 				row.subcontracting_qty = 0
 				row.supplier = None
@@ -321,6 +392,15 @@ class ManufacturingPlan(Document):
 			if not row.manufacturing_bom:
 				row.manufacturing_bom = row.bom
 		self.total_planned_qty = total
+
+		# One UPDATE for every row's Tracking BOM instead of one per row (a plan carries
+		# up to ~200 rows); written once every row has passed the checks above.
+		if tracking_boms:
+			frappe.db.set_value(
+				"Tracking Bom",
+				{"name": ["in", list(tracking_boms)]},
+				{"reference_doctype": self.doctype, "reference_docname": self.name},
+			)
 
 	def get_manufacturing_plan_data(self):
 		so_items = set()
@@ -363,6 +443,9 @@ class ManufacturingPlan(Document):
 				# per-row query. See create_manufacturing_order().
 				"order_form_type",
 				"order_form_id",
+				# Set on rows that came from a customer's Purchase Order; a repair from one
+				# is manufactured on its Copy BOM. See _resolve_repair_master_bom().
+				"custom_po_details",
 			],
 		)
 
@@ -559,10 +642,10 @@ class ManufacturingPlan(Document):
 				item_code = item_row["item_code"]
 				frappe.throw(
 					_(
-						f"Copy BOM Not Found for <b>{item_code}</b>.</br>"
+						"Copy BOM Not Found for <b>{0}</b>.</br>"
 						"Set Copy BOM on the Purchase Order the Quotation was raised against, "
 						"then recreate the Quotation and Sales Order."
-					)
+					).format(item_code)
 				)
 
 		for row in mwo_data:
@@ -786,18 +869,84 @@ def finding_attribute_query(doctype, txt, searchfield, start, page_len, filters)
 
 
 def validate_finding_without_so_context(mp_context):
-	"""A Without-SO plan raises PMOs that need a manufacturer and its default department to
-	make their work order, so stop the submit before any PMO is made without them."""
+	"""A Without-SO plan raises PMOs that need a manufacturer to make their work order, so stop
+	the submit before any PMO is made without one. Their department is the plan's own
+	(ManufacturingPlan.set_department), not the Manufacturing Setting default."""
 	if not mp_context.get("manufacturer"):
 		frappe.throw(
 			_("Set a default Manufacturer for your user before submitting this plan.")
 		)
-	if not mp_context.get("finding_default_department"):
-		frappe.throw(
-			_(
-				"Set Default Department in Manufacturing Setting for Manufacturer {0}."
-			).format(frappe.bold(mp_context.get("manufacturer")))
+
+
+def get_manufacture_order_roles():
+	"""{Select Manufacture Order option: roles allowed to pick it}, from the per-option role
+	fields (MANUFACTURE_ORDER_ROLE_FIELDS) of the user's manufacturer's Manufacturing Setting.
+	An option whose field is empty is absent from the map, i.e. closed to everyone."""
+	manufacturer = frappe.defaults.get_user_default("manufacturer")
+	if not manufacturer:
+		return {}
+	setting = frappe.db.get_value(
+		"Manufacturing Setting", {"manufacturer": manufacturer}, "name"
+	)
+	if not setting:
+		return {}
+
+	option_by_field = {
+		fieldname: option for option, fieldname in MANUFACTURE_ORDER_ROLE_FIELDS.items()
+	}
+	option_roles = {}
+	for row in frappe.get_all(
+		"Manufacture Order Role",
+		filters={
+			"parenttype": "Manufacturing Setting",
+			"parent": setting,
+			"parentfield": ["in", list(option_by_field)],
+		},
+		fields=["parentfield", "role"],
+	):
+		option_roles.setdefault(option_by_field[row.parentfield], set()).add(row.role)
+	return option_roles
+
+
+def get_manufacture_order_setup_gap():
+	"""Why get_manufacture_order_roles() found no roles before reaching the role fields: the user
+	has no Default Manufacturer, or that manufacturer has no Manufacturing Setting. None when
+	both are in place, i.e. the roles themselves are what is missing."""
+	manufacturer = frappe.defaults.get_user_default("manufacturer")
+	if not manufacturer:
+		return _(
+			"Set a Default Manufacturer in Session Defaults (avatar menu) before choosing Select Manufacture Order."
 		)
+	if not frappe.db.exists("Manufacturing Setting", {"manufacturer": manufacturer}):
+		return _("No Manufacturing Setting exists for Manufacturer {0}.").format(
+			frappe.bold(manufacturer)
+		)
+	return None
+
+
+@frappe.whitelist()
+def get_allowed_manufacture_orders():
+	"""The Select Manufacture Order options the session user may pick: those whose roles in
+	Manufacturing Setting include one of the user's. Manufacturing Setting is readable by
+	System Manager only, so the form asks here instead of reading the table."""
+	option_roles = get_manufacture_order_roles()
+	user_roles = set(frappe.get_roles())
+	options = frappe.get_meta("Manufacturing Plan").get_options(
+		"select_manufacture_order"
+	)
+	return [
+		option
+		for option in options.split("\n")
+		if option and option_roles.get(option, set()) & user_roles
+	]
+
+
+@frappe.whitelist()
+def get_user_department():
+	"""Department of the session user's active Employee: where a Without-SO plan's orders start."""
+	return frappe.db.get_value(
+		"Employee", {"user_id": frappe.session.user, "status": "Active"}, "department"
+	)
 
 
 def get_mp_context():
@@ -851,7 +1000,15 @@ def _resolve_repair_master_bom(row, so_det):
 	   (Copy BOM, else serial_id_bom). Previously a repair row that had a Copy BOM but no
 	   serial_id_bom produced master_bom=None, i.e. a PMO -- and every MWO under it --
 	   with no BOM at all. This last fallback closes that hole.
+
+	A repair that came from a customer's Purchase Order (``custom_po_details`` on the Sales
+	Order Item) is different: the PO sends two BOMs. Its Copy BOM (``row.bom`` /
+	``row.manufacturing_bom``) is what the repair is manufactured on, so it is the master BOM;
+	the serial's own BOM stays on ``serial_id_bom``, which is what Unpack Serial No books.
 	"""
+	if so_det.get("custom_po_details") and (row.manufacturing_bom or row.bom):
+		return row.manufacturing_bom or row.bom
+
 	return (
 		get_repair_order_design_bom(
 			so_det.get("order_form_type"), so_det.get("order_form_id")
@@ -897,7 +1054,7 @@ def create_manufacturing_order(doc, row, cache_data=None):
 		if row.mwo:
 			fields.append("master_bom")
 		else:
-			fields += ["order_form_type", "order_form_id"]
+			fields += ["order_form_type", "order_form_id", "custom_po_details"]
 
 		fetched_val = frappe.get_value(doc_type, docname, fields, as_dict=1)
 		if fetched_val:
@@ -923,7 +1080,7 @@ def create_manufacturing_order(doc, row, cache_data=None):
 		if bom_details:
 			# Update dictionary values using subscript notation
 			so_det["metal_type"] = bom_details.get("metal_type_") or so_det.get(
-				"metal_type_"
+				"metal_type"
 			)
 			so_det["metal_colour"] = bom_details.get("metal_colour") or so_det.get(
 				"metal_colour"

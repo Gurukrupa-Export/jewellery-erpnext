@@ -53,9 +53,12 @@ land, this check tightens rather than changes shape.
 import frappe
 from frappe.utils import flt
 
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment import (
 	EVENT_RECEIPT,
 	EVENT_RETURN,
+	EVENT_REVALUATION,
+	EVENT_REVERSAL,
 	LEDGER_DOCTYPE,
 	STAGE_RM,
 	_write_event,
@@ -112,6 +115,38 @@ def get_booked_rate(company, customer, batch_no):
 		return 0.0 if any(r.cg_currency for r in rows) else None
 
 	return value / qty
+
+
+def has_live_revaluation(company, customer, batch_no):
+	"""Whether this batch has a Revaluation still in force: written, and not since reversed.
+
+	Revalued metal stays with the company and carries the restated rate by design (the SOP's
+	Example E, ``customer_gold_revaluation``), so the booked rate is no longer the yardstick for
+	it. Neither Settle's conversions nor the receipt drift check in ``_check_plans`` hold such a
+	batch to that rate.
+	"""
+	revaluations = frappe.get_all(
+		LEDGER_DOCTYPE,
+		filters={
+			"company": company,
+			"customer": customer,
+			"batch_no": batch_no,
+			"cg_event_kind": EVENT_REVALUATION,
+		},
+		pluck="name",
+	)
+	if not revaluations:
+		return False
+
+	reversed_ = frappe.get_all(
+		LEDGER_DOCTYPE,
+		filters={
+			"cg_event_kind": EVENT_REVERSAL,
+			"cg_reversal_of": ["in", revaluations],
+		},
+		pluck="cg_reversal_of",
+	)
+	return bool(set(revaluations) - set(reversed_))
 
 
 def get_returnable_qty(company, customer, batch_no, warehouse, item_code):
@@ -198,10 +233,10 @@ def make_customer_gold_return(
 				"Only {0} of batch {1} is free to return -- the rest is either already "
 				"delivered or has left {2} for manufacturing. Requested {3}."
 			).format(
-				frappe.bold(available),
+				frappe.bold(fmt3(available)),
 				frappe.bold(batch_no),
 				frappe.bold(warehouse),
-				frappe.bold(qty),
+				frappe.bold(fmt3(qty)),
 			),
 			title=frappe._("Insufficient Free Customer Gold"),
 		)
@@ -324,12 +359,16 @@ def _receipt_names(receipts):
 def _build_return_entry(
 	company, customer, batch_no, qty, warehouse, item_code, booked_rate, posting_date
 ):
-	"""The outgoing Stock Entry, valued at the booked rate.
+	"""The outgoing Stock Entry, with the booked rate stamped on its row.
 
-	``set_basic_rate_manually`` is what makes the booked rate survive: erpnext's loop at
-	``stock_entry.py:1615-1619`` takes ``continue`` for such a row, so the rate is not
-	recalculated from the batch's current valuation. Same mechanism the nominal receipt relies on,
-	used in the opposite direction.
+	The stamp is the intent, not a guarantee. ``set_basic_rate_manually`` keeps a rate on an
+	INCOMING row, which is how the nominal receipt books it; it does nothing for an outgoing one.
+	``set_rate_for_outgoing_items`` (``stock_entry.py``) re-prices every row with a source warehouse
+	from the batch's own valuation, so what leaves -- and what the liability leg posts -- is the
+	batch's carrying rate. That is the booked rate only while the batch still carries it: Settle
+	prices its conversions into the receipt's batch at it, and ``_check_plans`` holds a return
+	whose batch has drifted. The stored row shows it: ``set_basic_rate_manually = 1`` beside the
+	batch's rate, not the booked one.
 	"""
 	settings = get_customer_gold_settings()
 	entry_type = settings.get("customer_gold_return_stock_entry_type")
@@ -402,6 +441,14 @@ def _build_return_entry(
 #: percents. 0.05% separates the two with room to spare, and anything beyond it is a valuation
 #: question (decision D08) rather than a return.
 DESCENDANT_RATE_TOLERANCE = 0.0005
+
+#: How far, in rupees released, a receipt's OWN batch may sit from the rate its receipt booked. The
+#: batch is priced from that receipt, so honest drift is rounding alone: the receipt's value is held
+#: to the paisa, a half-paisa either side. Anything beyond a paisa is value carried into the batch
+#: from elsewhere -- company alloy, another receipt's rate -- which is a valuation question
+#: (decision D08) rather than a return. Absolute, not relative: a relative band lets 0.05% through,
+#: which on a 3 g return at Rs.14,622.50 is about Rs.22.
+RECEIPT_VALUE_TOLERANCE = 0.01
 
 
 def _applies(doc):
@@ -626,6 +673,16 @@ def _batch_rate(batch_no, warehouse):
 	return (flt(value) / flt(qty)) if flt(qty) > 0 else None
 
 
+def _qty_precision():
+	"""Decimals a return row's quantity posts at: the Stock Entry row's ``transfer_qty``, by the
+	same rule Metal Conversions builds its rows to."""
+	from jewellery_erpnext.jewellery_erpnext.doctype.metal_conversions.metal_conversions import (
+		_qty_precision,
+	)
+
+	return _qty_precision()
+
+
 def _check_plans(doc, plans, for_update):
 	"""Quantity, entitlement and valuation checks. Called twice: at validate for an early,
 	readable answer, and again at before_submit under a lock for the one that counts."""
@@ -652,18 +709,36 @@ def _check_plans(doc, plans, for_update):
 					"Only {0} of the selected batch is free in {1} -- the rest is reserved, "
 					"on the shop floor or already delivered. This return asks for {2}."
 				).format(
-					frappe.bold(flt(free, 3)), frappe.bold(warehouse), frappe.bold(qty)
+					frappe.bold(fmt3(free)),
+					frappe.bold(warehouse),
+					frappe.bold(fmt3(qty)),
 				),
 				title=frappe._("Insufficient Free Customer Gold"),
 			)
 
 	for plan in plans:
-		if plan.kind != "descendant" or plan.booked_rate is None:
+		if plan.booked_rate is None:
 			continue
 		actual = _batch_rate(plan.batch_no, plan.warehouse)
-		if actual is None or abs(actual - plan.booked_rate) > abs(
-			plan.booked_rate * DESCENDANT_RATE_TOLERANCE
-		):
+		if plan.kind == "descendant":
+			drifted = actual is None or abs(actual - plan.booked_rate) > abs(
+				plan.booked_rate * DESCENDANT_RATE_TOLERANCE
+			)
+		else:
+			# The receipt's own batch is held to the booked rate too, in rupees released. The stock
+			# credit posts the batch's carrying rate against the liability (erpnext re-prices an
+			# outgoing row from its batch), so a batch that has drifted -- Settle once converted scrap
+			# back into it at the scrap's value, alloy and rounding included -- releases more or less
+			# than the receipt booked. Not judged: a batch booked at zero, one with no balance to read
+			# a rate from, or one revalued on purpose. A batch fed by receipts at different rates is
+			# ``_check_shared_batch_rates``'s, below.
+			drifted = (
+				bool(plan.booked_rate)
+				and actual is not None
+				and abs(actual - plan.booked_rate) * plan.qty > RECEIPT_VALUE_TOLERANCE
+				and not has_live_revaluation(doc.company, plan.customer, plan.batch_no)
+			)
+		if drifted:
 			frappe.throw(
 				frappe._(
 					"Row {0}: the batch is carried at {1} per unit, but receipt {2} booked "
@@ -672,9 +747,9 @@ def _check_plans(doc, plans, for_update):
 					"open accounting decision (D08); the return is held until it is made."
 				).format(
 					plan.row.idx,
-					frappe.bold(flt(actual or 0, 2)),
+					frappe.bold(fmt3(actual or 0)),
 					frappe.bold(plan.receipt.reference_docname),
-					frappe.bold(flt(plan.booked_rate, 2)),
+					frappe.bold(fmt3(plan.booked_rate)),
 				),
 				title=frappe._("Customer Gold Return: Valuation Differs"),
 			)
@@ -695,9 +770,15 @@ def _check_plans(doc, plans, for_update):
 		for_update=for_update,
 		replay=replay,
 	)
+	precision = _qty_precision()
 	for name, (receipt, qty) in by_receipt.items():
 		left = remaining.get(name, 0.0)
-		if qty > left + 1e-6:
+		# ``left`` is traced in fine gold and divided back by the receipt's fine per unit, so it
+		# carries digits a stock quantity cannot have -- 5.137766 owed for a batch Settle filled to
+		# 5.138 (KGJPL-SE-CGR-26-00055). Quantities are kept, offered (Create > Issue) and shown at
+		# ``precision``, so the entitlement is judged there too: a difference below the last kept
+		# decimal never blocks.
+		if flt(qty, precision) > flt(left, precision):
 			frappe.throw(
 				frappe._(
 					"Receipt {0} row {1} has {2} left to return; this entry returns {3}. The "
@@ -705,8 +786,8 @@ def _check_plans(doc, plans, for_update):
 				).format(
 					frappe.bold(receipt.reference_docname),
 					receipt.cg_source_row,
-					frappe.bold(flt(max(left, 0), 3)),
-					frappe.bold(flt(qty, 3)),
+					frappe.bold(fmt3(max(left, 0))),
+					frappe.bold(fmt3(qty)),
 				),
 				title=frappe._("Customer Gold Return Exceeds Receipt"),
 			)
@@ -743,8 +824,8 @@ def _check_shared_batch_rates(doc, plans):
 				).format(
 					plan.row.idx,
 					len(rates),
-					frappe.bold(flt(min(rates), 2)),
-					frappe.bold(flt(max(rates), 2)),
+					frappe.bold(fmt3(min(rates))),
+					frappe.bold(fmt3(max(rates))),
 					frappe.bold(plan.receipt.reference_docname),
 				),
 				title=frappe._("Customer Gold Return: Valuation Differs"),
@@ -788,10 +869,10 @@ def _check_receipt_share(plans, replay):
 					"to other receipts of the same customer. This return asks for {4}."
 				).format(
 					plan.row.idx,
-					frappe.bold(flt(own, 3)),
+					frappe.bold(fmt3(own)),
 					frappe.bold(warehouse),
 					frappe.bold(plan.receipt.reference_docname),
-					frappe.bold(flt(qty, 3)),
+					frappe.bold(fmt3(qty)),
 				),
 				title=frappe._("Customer Gold Return Exceeds Receipt"),
 			)
@@ -895,6 +976,9 @@ def prepare_return_entry(doc, method=None):
 			# receipt row -- erpnext picks by FIFO at submit, whichever customer's metal is oldest.
 			row.use_serial_batch_fields = 1
 		if nominal and plan.booked_rate:
+			# Intent only: erpnext re-prices an outgoing row from its batch at validate (see
+			# ``_build_return_entry``). The contra account below is what takes effect; the amount
+			# is the batch's rate, which ``_check_plans`` holds to this one.
 			row.basic_rate = plan.booked_rate
 			row.set_basic_rate_manually = 1
 			row.allow_zero_valuation_rate = 0
@@ -1003,6 +1087,10 @@ def _released_per_row(doc, plans):
 	other side of a half-paisa often enough to leave the ledger, the allocation and the GL a paisa
 	apart (0.5 g at Rs.7,164.83: GL 3,582.41, recomputed 3,582.42). Any residual against the GL
 	debit on the liability account lands on the largest row, so the rows sum to the GL exactly.
+
+	The posted value is the batch's carrying rate times the quantity, so it is the booked value
+	only while the batch carries the booked rate. ``_check_plans`` holds every tracked batch to
+	it before submit -- the receipt's own to a paisa, a descendant to ``DESCENDANT_RATE_TOLERANCE``.
 	"""
 	from jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment import (
 		_row_carrying_value,
@@ -1025,12 +1113,12 @@ def _released_per_row(doc, plans):
 	)
 	gl_total = flt(debit[0][0]) if debit and debit[0][0] is not None else None
 
-	rounded = {name: flt(value, 2) for name, value in values.items()}
+	rounded = {name: flt(value, 3) for name, value in values.items()}
 	if gl_total is not None and rounded:
-		residual = flt(gl_total - sum(rounded.values()), 2)
+		residual = flt(gl_total - sum(rounded.values()), 3)
 		if residual and abs(residual) <= 0.01 * len(rounded):
 			largest = max(rounded, key=lambda name: rounded[name])
-			rounded[largest] = flt(rounded[largest] + residual, 2)
+			rounded[largest] = flt(rounded[largest] + residual, 3)
 	return rounded
 
 
@@ -1290,6 +1378,6 @@ def _choose_route(event, holdings, requested, custody_warehouse):
 		"Shortfall",
 		"Free metal traceable to this receipt covers only {0} of the {1} requested; the rest "
 		"is reserved, in work or already dispatched.".format(
-			flt(same_item + converted, 3), flt(requested, 3)
+			fmt3(same_item + converted), fmt3(requested)
 		),
 	)

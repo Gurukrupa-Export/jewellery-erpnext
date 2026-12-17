@@ -25,6 +25,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_plan.manufacturin
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_plan.test_manufacturing_plan import (
 	create_repair_sales_order,
+	open_manufacture_orders,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.manufacturing_work_order import (
 	ManufacturingWorkOrder,
@@ -222,6 +223,8 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 			custom_tracking_bom=None,
 			serial_no=serial_no,
 			serial_id_bom=serial_id_bom,
+			# Not a repair raised from a customer's Purchase Order.
+			sales_order_item=None,
 			db_set=lambda field, value: written.__setitem__(field, value),
 		)
 		mock_db = MagicMock()
@@ -243,7 +246,10 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 
 	def test_the_serials_own_bom_no_wins_over_a_tagged_bom(self):
 		written = self._run(
-			"SN-1", "BOM-DESIGN-FROM-ROW", "BOM-FROM-TAG", serial_custom_bom="BOM-AS-BUILT"
+			"SN-1",
+			"BOM-DESIGN-FROM-ROW",
+			"BOM-FROM-TAG",
+			serial_custom_bom="BOM-AS-BUILT",
 		)
 		self.assertEqual(written.get("serial_id_bom"), "BOM-AS-BUILT")
 
@@ -268,25 +274,71 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 
 
 class TestUnpackSerialItemGuard(IntegrationTestCase):
-	def _assert_item(self, serial_item, mwo_item="MU00128-001"):
+	"""The serial must be the item its Serial No BOM makes; the MWO item is not compared."""
+
+	def _assert_item(self, serial_item, bom_item, mwo_item="MU00128-002"):
+		def gv(doctype, name, fieldname):
+			if doctype == "Serial No":
+				return serial_item
+			if doctype == "BOM":
+				return bom_item
+			return None
+
 		mock_db = MagicMock()
-		mock_db.get_value.return_value = serial_item
+		mock_db.get_value.side_effect = gv
 		fake = SimpleNamespace(serial_no="SN-1", item_code=mwo_item)
 		with patch(f"{MWO_MOD}.frappe.db", mock_db):
-			ManufacturingWorkOrder._assert_serial_matches_item(fake)
+			return ManufacturingWorkOrder._assert_serial_matches_bom(fake, "BOM-SN")
 
 	def test_matching_item_is_allowed(self):
-		self._assert_item("MU00128-001")
+		self.assertEqual(self._assert_item("MU00128-001", "MU00128-001"), "MU00128-001")
 
-	def test_unrelated_serial_is_refused(self):
-		"""Both fields are hand-settable, so a pasted serial can point at another
-		customer's piece -- unpacking it would consume their jewellery."""
+	def test_design_change_repair_is_allowed(self):
+		"""Attribute change: the MWO makes -002 but the serial and its BOM are -001."""
+		self.assertEqual(
+			self._assert_item("MU00128-001", "MU00128-001", mwo_item="MU00128-002"),
+			"MU00128-001",
+		)
+
+	def test_serial_bom_of_another_item_is_refused(self):
 		with self.assertRaises(frappe.ValidationError):
-			self._assert_item("XX99999-001")
+			self._assert_item("MU00128-001", "XX99999-001")
 
 	def test_missing_serial_is_refused(self):
 		with self.assertRaises(frappe.ValidationError):
-			self._assert_item(None)
+			self._assert_item(None, "MU00128-001")
+
+
+class TestUnpackSerialRepairOrderGuard(IntegrationTestCase):
+	"""With a Repair Order, its serial must be the work order's serial."""
+
+	def _check(self, pmo_link, order_serial, mwo_serial="SN-1"):
+		def gv(doctype, name, fieldname):
+			if doctype == "Parent Manufacturing Order":
+				return pmo_link
+			if doctype == "Repair Order":
+				return order_serial
+			return None
+
+		mock_db = MagicMock()
+		mock_db.get_value.side_effect = gv
+		fake = SimpleNamespace(manufacturing_order="PMO-1", serial_no=mwo_serial)
+		with patch(f"{MWO_MOD}.frappe.db", mock_db):
+			ManufacturingWorkOrder._assert_serial_matches_repair_order(fake)
+
+	def test_same_serial_is_allowed(self):
+		self._check(("Repair Order", "RO-1"), "SN-1")
+
+	def test_another_serial_is_refused(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._check(("Repair Order", "RO-1"), "SN-OTHER")
+
+	def test_repair_order_without_serial_is_not_checked(self):
+		self._check(("Repair Order", "RO-1"), None)
+
+	def test_no_repair_order_is_not_checked(self):
+		self._check(("", None), "SN-OTHER")
+		self._check(None, "SN-OTHER")
 
 
 class TestFindExistingUnpackEntry(IntegrationTestCase):
@@ -323,12 +375,23 @@ class TestUnpackIdempotency(IntegrationTestCase):
 	"""A second click must never post a second Stock Entry: that would consume the serial
 	twice, mint a second set of Customer Goods batches and double every MOP weight."""
 
+	def setUp(self):
+		super().setUp()
+		# None of these work orders is a Refinery Work Order. The tests patch frappe.db
+		# wholesale, so the real refinery check would read the mocked value and refuse
+		# every one of them before the unpack checks under test are reached.
+		refinery_guard = patch(f"{MWO_MOD}.refuse_refinery_mwo")
+		refinery_guard.start()
+		self.addCleanup(refinery_guard.stop)
+
 	def test_second_call_is_blocked_before_anything_is_created(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no="SN-1",
 			item_code="MU00128-001",
 			docstatus=1,
+			is_finding_mwo=0,
 			find_existing_unpack_entry=lambda: "STE-0001",
 		)
 		mock_db = MagicMock()
@@ -343,8 +406,31 @@ class TestUnpackIdempotency(IntegrationTestCase):
 		new_doc.assert_not_called()
 		mock_db.set_value.assert_not_called()
 
+	def test_finding_work_order_is_refused_before_anything_is_created(self):
+		fake = SimpleNamespace(
+			name="MWO-F-1",
+			manufacturing_order="PMO-1",
+			serial_no="SN-1",
+			item_code="F-CHAIN",
+			docstatus=1,
+			is_finding_mwo=1,
+			find_existing_unpack_entry=lambda: None,
+		)
+		mock_db = MagicMock()
+		mock_db.get_value.return_value = "Repair"
+		new_doc = MagicMock()
+		with patch(f"{MWO_MOD}.frappe.db", mock_db), patch(
+			f"{MWO_MOD}.frappe.new_doc", new_doc
+		):
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				ManufacturingWorkOrder.create_unpack_serial_no_stock_entry(fake)
+		self.assertIn("finding work order", str(ctx.exception))
+		new_doc.assert_not_called()
+		mock_db.set_value.assert_not_called()
+
 	def test_draft_work_order_is_refused(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no="SN-1",
 			item_code="MU00128-001",
@@ -359,10 +445,12 @@ class TestUnpackIdempotency(IntegrationTestCase):
 
 	def test_non_repair_work_order_is_refused(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no="SN-1",
 			item_code="MU00128-001",
 			docstatus=1,
+			is_finding_mwo=0,
 			find_existing_unpack_entry=lambda: None,
 		)
 		mock_db = MagicMock()
@@ -373,10 +461,12 @@ class TestUnpackIdempotency(IntegrationTestCase):
 
 	def test_repair_without_serial_is_refused(self):
 		fake = SimpleNamespace(
+			name="MWO-1",
 			manufacturing_order="PMO-1",
 			serial_no=None,
 			item_code="MU00128-001",
 			docstatus=1,
+			is_finding_mwo=0,
 			find_existing_unpack_entry=lambda: None,
 		)
 		mock_db = MagicMock()
@@ -392,7 +482,7 @@ class TestUnpackIdempotency(IntegrationTestCase):
 
 
 class TestUnpackEligibility(IntegrationTestCase):
-	def _eligibility(self, pmo_type, docstatus, serial_no, existing):
+	def _eligibility(self, pmo_type, docstatus, serial_no, existing, is_finding_mwo=0):
 		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order import (
 			manufacturing_work_order as mwo_module,
 		)
@@ -401,6 +491,7 @@ class TestUnpackEligibility(IntegrationTestCase):
 			manufacturing_order="PMO-1",
 			docstatus=docstatus,
 			serial_no=serial_no,
+			is_finding_mwo=is_finding_mwo,
 			check_permission=lambda perm: None,
 			find_existing_unpack_entry=lambda: existing,
 		)
@@ -425,6 +516,13 @@ class TestUnpackEligibility(IntegrationTestCase):
 		self.assertFalse(
 			self._eligibility("Finding Manufacturing", 1, "SN-1", None)["eligible"]
 		)
+
+	def test_finding_work_order_of_a_repair_hides_it_and_says_why(self):
+		# It carries the repair's serial, but unpacking there books the whole piece onto
+		# the finding's operation.
+		result = self._eligibility("Repair", 1, "SN-1", None, is_finding_mwo=1)
+		self.assertFalse(result["eligible"])
+		self.assertIn("Finding work order", result["reason"])
 
 	def test_draft_repair_hides_it(self):
 		self.assertFalse(self._eligibility("Repair", 0, "SN-1", None)["eligible"])
@@ -452,8 +550,12 @@ class TestUnpackEligibility(IntegrationTestCase):
 class TestRepairLineageReachesPMO(IntegrationTestCase):
 	@classmethod
 	def setUpClass(cls):
-		super().setUpClass()
 		cls.branch = frappe.get_value("Branch", {"branch_name": "Test Branch"}, "name")
+		cls.department = frappe.get_value(
+			"Department",
+			{"department_name": "Test_Department", "company": "Test_Company"},
+			"name",
+		)
 		cls.warehouse = frappe.get_value(
 			"Warehouse", {"warehouse_name": "Test_Warehouse"}, "name"
 		)
@@ -476,7 +578,8 @@ class TestRepairLineageReachesPMO(IntegrationTestCase):
 			man_plan.setting_type = "Nova Glow"
 		man_plan.is_subcontracting = "No"
 		self.assertTrue(man_plan.manufacturing_plan_table)
-		man_plan.save()
+		with open_manufacture_orders():
+			man_plan.save()
 		man_plan.submit()
 
 		pmos = frappe.get_all(
@@ -537,4 +640,3 @@ class TestGetSerialBom(IntegrationTestCase):
 
 		self.assertIsNone(get_serial_bom(None))
 		self.assertIsNone(self._bom(None, None)[0])
-

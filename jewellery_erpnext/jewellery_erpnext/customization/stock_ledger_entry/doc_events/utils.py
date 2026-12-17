@@ -13,6 +13,12 @@ def custom_on_submit(self):
 	if frappe.flags.in_test and frappe.flags.ignore_serial_batch_bundle_validation:
 		return
 
+	# Mirrors ERPNext's StockLedgerEntry.on_submit (#60059): a write-off leg of an Adjustment
+	# Entry moves no serial no or batch. This function is a fork of that on_submit, so it
+	# has to follow upstream changes to it.
+	if self.get("is_adjustment_entry") and not self.serial_and_batch_bundle:
+		return
+
 	if not self.get("via_landed_cost_voucher"):
 		CustomSerialBatchBundle(
 			sle=self,

@@ -30,6 +30,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate, now_datetime, nowdate
 
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.customer_gold_rate import (
 	OUTLIER_BAND,
 	is_outlier,
@@ -212,9 +213,9 @@ def check_customer_gold_rate(doc, settings, rate):
 		"Rates outside {4}x-{5}x of the reference are refused: a rate quoted per 10 grams but "
 		"read as per gram is exactly ten times too high."
 	).format(
-		frappe.bold(flt(rate.per_gram_rate, 2)),
-		frappe.bold(flt(ratio, 2)),
-		frappe.bold(flt(reference.rate, 2)),
+		frappe.bold(fmt3(rate.per_gram_rate)),
+		frappe.bold(fmt3(ratio)),
+		frappe.bold(fmt3(reference.rate)),
 		reference.source,
 		OUTLIER_BAND[0],
 		OUTLIER_BAND[1],
@@ -634,6 +635,25 @@ def validate_customer_gold_batches(doc, method=None):
 
 	customer = doc.get("_customer")
 
+	# Every row's batch in one query instead of one per row. The fields are only read
+	# when some row has a batch: a row without one throws below before any lookup.
+	batch_names = {
+		row.batch_no for row in doc.get("items") or [] if row.get("batch_no")
+	}
+	batch_fields = _batch_fields() if batch_names else None
+	batch_map = (
+		{
+			b.name: b
+			for b in frappe.get_all(
+				"Batch",
+				filters={"name": ["in", list(batch_names)]},
+				fields=["name", *batch_fields],
+			)
+		}
+		if batch_names
+		else {}
+	)
+
 	for row in doc.get("items") or []:
 		if not row.get("batch_no"):
 			frappe.throw(
@@ -643,9 +663,13 @@ def validate_customer_gold_batches(doc, method=None):
 				title=_("Batch Missing"),
 			)
 
-		batch = frappe.db.get_value(
-			"Batch", row.batch_no, _batch_fields(), as_dict=True
-		)
+		batch = batch_map.get(row.batch_no)
+		if batch is None:
+			# Not returned by the bulk query (missing, or matched only by the database's
+			# case-insensitive collation): look it up exactly as before.
+			batch = frappe.db.get_value(
+				"Batch", row.batch_no, batch_fields, as_dict=True
+			)
 		if not batch:
 			frappe.throw(
 				_("Row #{0}: Batch {1} does not exist.").format(

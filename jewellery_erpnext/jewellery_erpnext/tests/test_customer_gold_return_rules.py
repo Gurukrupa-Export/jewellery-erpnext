@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import frappe
+from frappe.utils import flt
 
 from jewellery_erpnext.customer_subcontracting import customer_gold_return as cgr
 
@@ -166,7 +167,7 @@ class TestRoutesCountOnlyThisReceipt(unittest.TestCase):
 		]
 		route, limit = cgr._choose_route(self.event, holdings, 10.0, "CUSTODY")
 		self.assertEqual(route, "Shortfall")
-		self.assertIn("covers only 0", limit)
+		self.assertIn("covers only 0.000 of the 10.000 requested", limit)
 
 
 class TestSharedBatchGuards(unittest.TestCase):
@@ -269,9 +270,12 @@ class TestSettlementReconciliation(unittest.TestCase):
 			side_effect=_owning(
 				{cga.ALLOCATION_DOCTYPE}, lambda *a, **k: rows, _REAL_GET_ALL
 			),
-		), patch.object(cga.frappe.db, "set_value") as set_value:
+		), patch.object(cga.frappe.db, "set_value") as set_value, patch.object(
+			cga.frappe, "log_error"
+		) as log_error:
 			cga.reconcile_to_settlement(["EV-1", "EV-2"], {"CUST": 7164.83})
 		set_value.assert_called_once()
+		log_error.assert_not_called()
 		name, field, value = set_value.call_args.args[1:4]
 		self.assertEqual(field, "amount")
 		self.assertAlmostEqual(value, 3582.41, places=2)
@@ -290,9 +294,14 @@ class TestSettlementReconciliation(unittest.TestCase):
 			side_effect=_owning(
 				{cga.ALLOCATION_DOCTYPE}, lambda *a, **k: rows, _REAL_GET_ALL
 			),
-		), patch.object(cga.frappe.db, "set_value") as set_value:
+		), patch.object(cga.frappe.db, "set_value") as set_value, patch.object(
+			cga.frappe, "log_error"
+		) as log_error:
 			cga.reconcile_to_settlement(["EV-1"], {"CUST": 150.00})
 		set_value.assert_not_called()
+		# Review A2 (8d3267e2): left alone, but never silently -- the gap is logged.
+		log_error.assert_called_once()
+		self.assertIn("50.0", log_error.call_args.kwargs["message"])
 
 
 class TestCreateIssueMapsOnlyWhatIsOwed(unittest.TestCase):
@@ -790,3 +799,232 @@ class TestConvertedMetalRevaluationIsRefusedByName(unittest.TestCase):
 
 		self.assertEqual(titles[-1], "Partial Revaluation Not Supported")
 		reject_partial.assert_called_once()
+
+
+class TestHasLiveRevaluation(unittest.TestCase):
+	"""A Revaluation restates the batch's rate on purpose, so a batch carrying one in force is
+	not held to the booked rate. One that was reversed no longer counts."""
+
+	def _live(self, revaluations, reversed_originals=()):
+		def ledger(doctype, *args, filters=None, **kwargs):
+			if filters["cg_event_kind"] == cgr.EVENT_REVALUATION:
+				return list(revaluations)
+			self.assertEqual(filters["cg_event_kind"], cgr.EVENT_REVERSAL)
+			asked = filters["cg_reversal_of"][1]
+			return [name for name in reversed_originals if name in asked]
+
+		with patch.object(
+			cgr.frappe,
+			"get_all",
+			side_effect=_owning({cgr.LEDGER_DOCTYPE}, ledger, _REAL_GET_ALL),
+		):
+			return cgr.has_live_revaluation("C", "CUST", "B1")
+
+	def test_a_batch_never_revalued_has_none(self):
+		self.assertFalse(self._live([]))
+
+	def test_a_revaluation_in_force_counts(self):
+		self.assertTrue(self._live(["EV-1"]))
+
+	def test_a_reversed_revaluation_no_longer_counts(self):
+		self.assertFalse(self._live(["EV-1"], reversed_originals=["EV-1"]))
+
+	def test_one_reversed_of_two_still_leaves_one_in_force(self):
+		self.assertTrue(self._live(["EV-1", "EV-2"], reversed_originals=["EV-1"]))
+
+
+class TestReceiptBatchDriftIsHeld(unittest.TestCase):
+	"""The return releases the batch's carrying rate from the Customer Gold Liability, so a
+	receipt's own batch that no longer carries the rate its receipt booked is held.
+
+	Shaped on KGJPL-SE-CGI-26-00029: 2.706 g of batch -46, booked at 14,622.50 and carried at
+	14,625.206 after Settle converted 0.225 g of metal-loss scrap back into it at the scrap's
+	value -- Rs.7.32 more released from the liability than the receipt booked."""
+
+	BOOKED = 14622.5
+	CARRIED = 14625.206208426
+
+	class _Passed(Exception):
+		"""Raised by the stage after the drift check: the check let the return through."""
+
+	def _run(
+		self, kind="receipt", booked=BOOKED, actual=CARRIED, qty=2.706, revalued=False
+	):
+		receipt = frappe._dict(
+			name="EV-A",
+			reference_docname="KGJPL-SE-CGR-26-00052",
+			cg_source_row="R1",
+			batch_no="B1",
+		)
+		plan = frappe._dict(
+			row=_row(idx=1),
+			batch_no="B1",
+			warehouse="W",
+			customer="CUST",
+			receipt=receipt,
+			kind=kind,
+			booked_rate=booked,
+			qty=qty,
+		)
+		with patch(
+			"erpnext.stock.doctype.batch.batch.get_batch_qty", return_value=100.0
+		), patch.object(
+			cgr, "_batch_rate", return_value=actual
+		) as batch_rate, patch.object(
+			cgr, "has_live_revaluation", return_value=revalued
+		) as live, patch.object(
+			cgr, "_check_shared_batch_rates", side_effect=self._Passed
+		):
+			self.batch_rate, self.live = batch_rate, live
+			cgr._check_plans(_doc(), [plan], for_update=False)
+
+	def _held(self, **kwargs):
+		with self.assertRaises(frappe.ValidationError) as caught:
+			self._run(**kwargs)
+		return str(caught.exception)
+
+	def _passes(self, **kwargs):
+		with self.assertRaises(self._Passed):
+			self._run(**kwargs)
+
+	def test_a_receipt_batch_carried_above_its_booked_rate_is_held(self):
+		message = self._held()
+
+		for fragment in ("D08", "KGJPL-SE-CGR-26-00052", "14,625.206", "14,622.500"):
+			self.assertIn(fragment, message)
+
+	def test_a_receipt_batch_carried_below_its_booked_rate_is_held(self):
+		self._held(actual=self.BOOKED - 2.706208426)
+
+	def test_rounding_inside_a_paisa_passes(self):
+		# 0.003 a gram over 2.706 g is Rs.0.008 released.
+		self._passes(actual=self.BOOKED + 0.003)
+
+	def test_just_over_a_paisa_is_held(self):
+		# 0.005 a gram over 2.706 g is Rs.0.0135 released.
+		self._held(actual=self.BOOKED + 0.005)
+
+	def test_the_paisa_is_in_rupees_released_not_in_rate(self):
+		# The same drift on a milligram misreleases Rs.0.0027.
+		self._passes(qty=0.001)
+
+	def test_a_batch_on_its_booked_rate_passes_without_a_revaluation_lookup(self):
+		self._passes(actual=self.BOOKED)
+
+		self.live.assert_not_called()
+
+	def test_a_batch_revalued_on_purpose_is_not_held(self):
+		self._passes(revalued=True)
+
+		self.live.assert_called_once()
+
+	def test_a_batch_booked_at_zero_is_not_judged(self):
+		self._passes(booked=0.0, actual=5.0)
+
+	def test_a_batch_with_no_balance_to_read_a_rate_from_is_not_judged(self):
+		self._passes(actual=None)
+
+	def test_without_a_booked_value_no_rate_is_read(self):
+		# Zero Value policy: the plan carries no booked rate at all.
+		self._passes(booked=None)
+
+		self.batch_rate.assert_not_called()
+
+	def test_a_descendant_keeps_its_relative_band(self):
+		self._passes(kind="descendant", actual=self.BOOKED * 1.0004)
+		self._held(kind="descendant", actual=self.BOOKED * 1.0006)
+
+	def test_a_descendant_with_no_rate_to_read_is_still_held(self):
+		self._held(kind="descendant", actual=None)
+
+	def test_a_descendant_is_not_excused_by_a_revaluation(self):
+		self._held(kind="descendant", actual=self.BOOKED * 1.001, revalued=True)
+
+		self.live.assert_not_called()
+
+	def test_the_descendant_band_would_not_have_caught_the_receipt_case(self):
+		# 2.706 a gram is 0.019%: inside the descendant's 0.05% band, which is why the receipt's
+		# own batch needs the absolute paisa check.
+		self._passes(kind="descendant")
+		self._held(kind="receipt")
+
+
+class TestEntitlementIsJudgedAtQtyPrecision(unittest.TestCase):
+	"""What a receipt has left is traced in fine gold, so it carries digits no stock quantity has.
+	It is judged at the precision quantities post at -- the one Create > Issue offers it in.
+
+	Shaped on KGJPL-SE-CGR-26-00055: Settle converted 0.15 g of 22KT scrap back into the receipt's
+	batch as 0.138 g of 24KT (0.137763 exactly), so the batch held 5.138 g against 5.137766 owed,
+	and returning it whole was refused as "5.138 left to return; this entry returns 5.138"."""
+
+	class _Passed(Exception):
+		"""Raised by the stage after the entitlement check: the check let the return through."""
+
+	def _run(self, left, qty):
+		receipt = frappe._dict(
+			name="EV-A",
+			reference_docname="KGJPL-SE-CGR-26-00055",
+			cg_source_row="af9cuffpoc",
+			batch_no="B1",
+		)
+		plan = frappe._dict(
+			row=_row(idx=1),
+			batch_no="B1",
+			warehouse="W",
+			customer="CUST",
+			receipt=receipt,
+			kind="receipt",
+			booked_rate=None,
+			qty=qty,
+		)
+		with patch(
+			"erpnext.stock.doctype.batch.batch.get_batch_qty", return_value=100.0
+		), patch(
+			"jewellery_erpnext.customer_subcontracting.customer_gold_trace.trace",
+			return_value=(None, None, None),
+		), patch.object(cgr, "_check_shared_batch_rates"), patch.object(
+			cgr, "receipt_remaining", return_value={"EV-A": left}
+		), patch.object(cgr, "_qty_precision", return_value=3), patch.object(
+			cgr, "_check_receipt_share", side_effect=self._Passed
+		):
+			cgr._check_plans(_doc(), [plan], for_update=False)
+
+	def _refused(self, left, qty):
+		with self.assertRaises(frappe.ValidationError) as caught:
+			self._run(left, qty)
+		return str(caught.exception)
+
+	def _passes(self, left, qty):
+		with self.assertRaises(self._Passed):
+			self._run(left, qty)
+
+	def test_the_whole_batch_is_returned_against_what_rounds_to_it(self):
+		self._passes(left=5.137766, qty=5.138)
+
+	def test_a_thousandth_more_than_is_left_is_refused(self):
+		message = self._refused(left=5.137766, qty=5.139)
+
+		for fragment in ("left to return", "KGJPL-SE-CGR-26-00055", "5.138", "5.139"):
+			self.assertIn(fragment, message)
+
+	def test_the_last_thousandth_can_still_be_returned(self):
+		# Returning 5.137 of the batch above leaves 0.001 g against 0.000766 owed.
+		self._passes(left=0.000766, qty=0.001)
+
+	def test_under_half_a_thousandth_left_is_not_a_thousandth_to_return(self):
+		self._refused(left=0.0004, qty=0.001)
+
+	def test_whole_grams_beyond_the_entitlement_are_still_refused(self):
+		self._refused(left=2.0, qty=3.0)
+
+	def test_what_create_issue_offers_is_accepted(self):
+		# ``_customer_gold_issue_plan`` maps ``flt(left, _qty_precision())``.
+		for left in (5.137766, 2.0005, 0.9996):
+			with self.subTest(left=left):
+				self._passes(left=left, qty=flt(left, 3))
+
+	def test_the_precision_is_the_stock_entry_rows_transfer_qty(self):
+		with patch("frappe.get_precision", return_value=2) as get_precision:
+			self.assertEqual(cgr._qty_precision(), 2)
+
+		get_precision.assert_called_once_with("Stock Entry Detail", "transfer_qty")

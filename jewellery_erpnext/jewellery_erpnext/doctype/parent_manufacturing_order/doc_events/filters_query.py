@@ -1,6 +1,7 @@
 import json
 
 import frappe
+from frappe import _
 from frappe.utils import cint, cstr
 
 # from frappe.query_builder import Case
@@ -122,6 +123,108 @@ def custom_override_grades(all_grades, sales_type, is_customer_diamond, flags=No
 def sales_type_expects(sales_type):
 	"""The is_customer_diamond this Sales Type requires, or None when it dictates nothing."""
 	return SALES_TYPE_CUSTOMER_DIAMOND.get(sales_type)
+
+
+def validate_outright_grade(sales_type, grade, customer, diamond_quality):
+	"""Refuse a customer-diamond-quality grade on an Outright order.
+
+	pick_diamond_grade lets a non-customer-diamond order fall back to a flagged grade when the
+	customer has no plain one for the quality, which Hybrid and the other neutral Sales Types
+	still rely on. An Outright order is company-owned stock, so that fallback only hides a
+	missing plain grade in the customer master while the flagged grade goes onto the tracking
+	BOM and selects the diamond variants.
+	"""
+	if not grade or sales_type_expects(sales_type) != 0:
+		return
+
+	if not _grade_flags([grade]).get(grade):
+		return
+
+	frappe.throw(
+		_(
+			"Customer {0} has no normal Diamond Grade for quality {1}, only the Customer "
+			"Diamond Quality grade {2}, which an Outright order cannot use. Add a normal grade "
+			"to the customer's Diamond Grades table."
+		).format(
+			frappe.bold(customer), frappe.bold(diamond_quality), frappe.bold(grade)
+		),
+		title=_("Diamond Grade Missing"),
+	)
+
+
+#: Sales Types whose company-diamond orders may never draw a customer-diamond-quality stone
+#: (client test cases OR06/OR07/OR08 and HY06). Outwork is the customer's own stone.
+CUSTOMER_GRADE_REFUSED_SALES_TYPES = ("Outright", "Hybrid")
+
+
+def refuses_customer_grade(order):
+	"""True when ``order`` (a PMO dict) is a company-diamond Outright or Hybrid order."""
+	return bool(
+		order
+		and order.get("sales_type") in CUSTOMER_GRADE_REFUSED_SALES_TYPES
+		and not cint(order.get("is_customer_diamond"))
+	)
+
+
+def item_diamond_grades(item_codes):
+	"""Item code -> its Diamond Grade variant attribute, in one query."""
+	names = sorted({code for code in item_codes if code})
+	if not names:
+		return {}
+	return {
+		attr.parent: attr.attribute_value
+		for attr in frappe.get_all(
+			"Item Variant Attribute",
+			filters={"parent": ["in", names], "attribute": "Diamond Grade"},
+			fields=["parent", "attribute_value"],
+		)
+		if attr.attribute_value
+	}
+
+
+def customer_grade_rows(order, rows):
+	"""``(idx, item_code, grade)`` for every row drawing a customer-diamond-quality grade that
+	``order`` may not use; empty when the order admits it.
+
+	A Hybrid order whose own resolved ``diamond_grade`` is a flagged grade keeps it: Hybrid may
+	fall back to a flagged grade at PMO save (``pick_diamond_grade``), and refusing the stone
+	the order itself names would strand it. Outright cannot carry one (``validate_outright_grade``).
+	"""
+	if not refuses_customer_grade(order):
+		return []
+	grades = item_diamond_grades([row.get("item_code") for row in rows])
+	if not grades:
+		return []
+	flags = _grade_flags(set(grades.values()))
+	exempt = order.get("diamond_grade") if order.get("sales_type") == "Hybrid" else None
+	return [
+		(row.get("idx"), row.get("item_code"), grades[row.get("item_code")])
+		for row in rows
+		if grades.get(row.get("item_code"))
+		and flags.get(grades[row.get("item_code")])
+		and grades[row.get("item_code")] != exempt
+	]
+
+
+def refuse_customer_grade_diamond(order, rows, pmo_name=None):
+	"""Throw when ``rows`` draw a customer-diamond-quality grade on a company-diamond order."""
+	found = customer_grade_rows(order, rows)
+	if not found:
+		return
+	frappe.throw(
+		_(
+			"{0} is a {1} order on company diamonds, so a Customer Diamond Quality grade cannot "
+			"be used: {2}."
+		).format(
+			frappe.bold(pmo_name or order.get("name")),
+			order.get("sales_type"),
+			", ".join(
+				_("row {0}: {1} ({2})").format(idx, item, grade)
+				for idx, item, grade in found
+			),
+		),
+		title=_("Customer Diamond Grade Not Allowed"),
+	)
 
 
 def customer_grades(customer, diamond_quality):

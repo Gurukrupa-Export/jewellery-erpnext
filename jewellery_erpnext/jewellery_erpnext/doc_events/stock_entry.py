@@ -29,6 +29,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.serial_ownership im
 from jewellery_erpnext.jewellery_erpnext.customization.utils.zero_valuation import (
 	should_allow_zero_valuation,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events import supplier_metal_limit
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
 	bold,
 	mop_owners,
@@ -41,6 +42,8 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	create_mop_log_for_stock_transfer_to_mo as create_mop_log,
 )
 from jewellery_erpnext.jewellery_erpnext.lock_order import (
+	_mints_new_name,
+	lock_bins,
 	lock_bins_for_rows,
 	lock_items,
 	preallocate_series_for_docs,
@@ -466,6 +469,153 @@ def validate_mop_is_current(self):
 			),
 			title=_("Manufacturing Operation Not Current"),
 		)
+
+
+class WorkOrderDestinationError(frappe.ValidationError):
+	"""A WORK ORDER transfer row puts material in a worker's warehouse its operation was not issued to."""
+
+
+def validate_work_order_transfer_destination(self, method=None):
+	"""Material reaches a worker's warehouse through a WORK ORDER transfer only once the operation is issued to them.
+
+	The form routes the entry from the operation (``manufacturing_operation`` in
+	public/js/doctype_js/stock_entry.js): a Not Started operation to its department's Manufacturing
+	warehouse, a WIP one to its employee's. It sets the HEADER only, and ERPNext's validate_warehouse
+	copies the header into a row only when the row is blank, so a row target edited by hand used to
+	post as typed. MAT-STE-72835 sent 0.2 g into a casting karigar's main-slip warehouse for an
+	operation nobody had been issued, with the header still on Waxing WO.
+
+	A row whose target belongs to an employee or a subcontractor must therefore name an operation
+	that is WIP for that same worker, and the target must be their Manufacturing warehouse -- where
+	the Employee IR issue books the operation's stock (its MOP Logs) and where the form and the
+	Material Request "Transfer to MOP" builder send it. Department and store targets are not this
+	rule's concern: the Employee IR receive injection, for one, sends a still-WIP operation's metal to
+	the department.
+
+	A ``validate`` hook, so it sees the rows after update_batches rebuilt them and validate_warehouse
+	filled the blank ones, and it runs again on submit and in the Submission Queue worker: a draft
+	saved while the operation was issued is re-read against the operation as it is now.
+
+	Not waived for ``auto_created``. The only waiver is ``flags.restores_withdrawn_stock``, which
+	flags cannot carry in from a request (frappe's RESERVED_KEYWORDS). The SNC and Customer Gold
+	settle builders set it: each puts an equal weight back into the warehouse its own Make Receive
+	leg just drew from (MAT-STE-72278 -> 72279), which can be a worker's warehouse holding a stale
+	reservation.
+	"""
+	if self.get("stock_entry_type") != "Material Transfer (WORK ORDER)":
+		return
+	if self.flags.get("restores_withdrawn_stock"):
+		return
+
+	rows = [row for row in self.get("items") or () if row.get("t_warehouse")]
+	warehouses = _by_casefold(
+		bulk_map(
+			"Warehouse",
+			[row.t_warehouse for row in rows],
+			["employee", "subcontractor", "warehouse_type"],
+		)
+	)
+	header_mop = cstr(self.get("manufacturing_operation")).strip()
+	worker_rows = [
+		(row, warehouse, cstr(row.get("manufacturing_operation")).strip() or header_mop)
+		for row in rows
+		if (warehouse := warehouses.get(cstr(row.t_warehouse).strip().casefold()))
+		and (warehouse.employee or warehouse.subcontractor)
+	]
+	if not worker_rows:
+		return
+
+	mops = _by_casefold(
+		bulk_map(
+			"Manufacturing Operation",
+			[mop_name for _row, _warehouse, mop_name in worker_rows],
+			[
+				"status",
+				"employee",
+				"subcontractor",
+				"for_subcontracting",
+				"department",
+				"company",
+			],
+		)
+	)
+
+	routing = {}
+	problems = []
+	for row, warehouse, mop_name in worker_rows:
+		mop = mops.get(mop_name.casefold())
+		if mop and _issued_to(mop, warehouse):
+			continue
+		problems.append(_destination_problem(row, mop_name, mop, warehouse, routing))
+
+	if problems:
+		frappe.throw(
+			"<br>".join(problems),
+			title=_("Work Order Transfer Destination"),
+			exc=WorkOrderDestinationError,
+		)
+
+
+def _by_casefold(mapping):
+	"""``bulk_map`` keyed the way MariaDB compares names; row values are not always normalised."""
+	return {cstr(name).casefold(): value for name, value in mapping.items()}
+
+
+def _assignee(mop):
+	"""Who ``mop`` is issued to: its employee, or its subcontractor on a subcontracted operation."""
+	if mop.status != "WIP":
+		return None
+	return mop.employee or (mop.subcontractor if cint(mop.for_subcontracting) else None)
+
+
+def _issued_to(mop, warehouse):
+	if warehouse.warehouse_type != "Manufacturing":
+		return False
+	return same(_assignee(mop), warehouse.employee or warehouse.subcontractor)
+
+
+def _destination_problem(row, mop_name, mop, warehouse, routing):
+	owner = warehouse.employee or warehouse.subcontractor
+	lead = _("Row #{0}: {1} is the warehouse of {2}").format(
+		row.idx, bold(row.t_warehouse), bold(owner)
+	)
+	if not mop:
+		missing = (
+			_("Manufacturing Operation {0} does not exist").format(bold(mop_name))
+			if mop_name
+			else _("the row names no Manufacturing Operation")
+		)
+		return lead + _(
+			", but {0}. Material goes to a worker's warehouse only for an operation issued to that worker."
+		).format(missing)
+
+	department_warehouse, assignee_warehouse = get_warehouse_details(mop, routing)
+	assignee = _assignee(mop)
+	if assignee:
+		send_to = (
+			bold(assignee_warehouse)
+			if assignee_warehouse
+			else _("the Manufacturing warehouse of {0}").format(bold(assignee))
+		)
+		if same(assignee, owner):
+			return lead + _(
+				", not their Manufacturing warehouse. Material for Manufacturing Operation {0} goes to {1}."
+			).format(bold(mop_name), send_to)
+		return lead + _(
+			", but Manufacturing Operation {0} is issued to {1}. Send the material to {2}."
+		).format(bold(mop_name), bold(assignee), send_to)
+	if mop.status == "Not Started":
+		send_to = (
+			bold(department_warehouse)
+			if department_warehouse
+			else _("the Manufacturing warehouse of {0}").format(bold(mop.department))
+		)
+		return lead + _(
+			", but Manufacturing Operation {0} is Not Started and has not been issued to anyone. Send the material to {1}, or issue the operation to {2} through an Employee IR first."
+		).format(bold(mop_name), send_to, bold(owner))
+	return lead + _(
+		", but Manufacturing Operation {0} is {1}, not issued to {2}, so material cannot go to their warehouse."
+	).format(bold(mop_name), bold(mop.status), bold(owner))
 
 
 def validate_ir(self):
@@ -984,6 +1134,78 @@ def validate_metal_properties(doc):
 		frappe.throw(_("{0}").format(combined_error_msg))
 
 
+def warn_pcs_differs_from_last_receive(self, method=None):
+	"""Warn (never block) when a WORK ORDER transfer sends stones back in with a
+	different count from the Make Receive that just took the same carats out.
+
+	MOP-2612-HST9J8: MAT-STE-112050 took 0.582 ct of D-NT-RO-4-+7.5-8 / I173P
+	back as 23 pcs, and MAT-STE-112051, one minute later, sent the same 0.582 ct
+	in as 18. Nothing said so, and the work order's pcs count stayed 5 short
+	until Make Receive refused the real 23. Transfers are not blocked on pcs
+	(10 Dec decision: users correct counts on the transfer back), so this only
+	shows the earlier count next to the new one.
+	"""
+	if self.get("stock_entry_type") != "Material Transfer (WORK ORDER)":
+		return
+	for row in self.get("items") or []:
+		item_code = row.get("item_code") or ""
+		work_order = row.get("custom_manufacturing_work_order") or self.get(
+			"manufacturing_work_order"
+		)
+		if item_code[:1] not in ("D", "G") or not row.get("batch_no") or not work_order:
+			continue
+		last = frappe.db.sql(
+			"""
+			SELECT l.voucher_no, l.pcs_change
+			FROM `tabMOP Log` l
+			INNER JOIN `tabStock Entry` se ON se.name = l.voucher_no
+			WHERE l.voucher_type = 'Stock Entry'
+			  AND l.is_cancelled = 0
+			  AND l.manufacturing_work_order = %(mwo)s
+			  AND l.item_code = %(item)s
+			  AND l.batch_no = %(batch)s
+			  AND l.qty_change < 0
+			  AND ABS(ABS(l.qty_change) - %(qty)s) <= 0.0005
+			  AND se.docstatus = 1
+			  AND se.stock_entry_type = 'Material Receive (WORK ORDER)'
+			  AND se.name != %(name)s
+			ORDER BY l.creation DESC
+			LIMIT 1
+			""",
+			{
+				"mwo": work_order,
+				"item": item_code,
+				"batch": row.batch_no,
+				"qty": flt(row.get("qty")),
+				"name": self.name or "",
+			},
+			as_dict=True,
+		)
+		if not last or not isinstance(last[0], dict):
+			continue
+		received_pcs = abs(cint(last[0].get("pcs_change")))
+		sending_pcs = cint(row.get("pcs") or 0)
+		if received_pcs != sending_pcs:
+			frappe.msgprint(
+				_(
+					"Row {0} {1} batch {2}: {3} took this {4} ct back as {5} pcs; "
+					"this transfer sends {6}. Check the count before you submit."
+				).format(
+					row.idx,
+					item_code,
+					row.batch_no,
+					last[0].get("voucher_no"),
+					# round(), not flt(x, 3): flt with a precision reads the rounding
+					# method from System Settings, which a validate hook need not do.
+					round(flt(row.get("qty")), 3),
+					received_pcs,
+					sending_pcs,
+				),
+				title=_("Pcs differ from the last receive"),
+				indicator="orange",
+			)
+
+
 def validate_material_request_warehouses(self, method=None):
 	"""A Stock Entry mapped from a Material Request does not own its warehouse routing.
 
@@ -1279,6 +1501,33 @@ def release_material_request_links(self):
 		frappe.db.set_value("Material Request", mr.name, stamps, update_modified=False)
 
 
+# Stock Entry types whose already-saved drafts are submitted from the desk / Submission Queue
+# with nothing later in the same transaction minting another Stock Entry name: no before_submit
+# or on_submit hook of these types creates a Stock Entry (Phase 2 HS-06 audit, 15 Dec 2026; a
+# traced 96-row Material Transfer (DEPARTMENT) submit runs exactly one MAT-STE- statement, the
+# pre-lock itself). For them the shared MAT-STE- pre-lock guards nothing, yet it held the row
+# every other Stock Entry mints from for the whole submit and closed a 1213 cycle with cascades
+# (check_if_latest's gap lock after the draft vs. a cascade already holding MAT-STE-).
+# Allowlist, not a blanket skip: a type is added only after its submit has been traced.
+SKIP_SERIES_PRELOCK_FOR_NAMED_TYPES = frozenset(
+	{
+		"Material Transfer (DEPARTMENT)",
+		"Material Transfer (WORK ORDER)",
+	}
+)
+
+
+def _needs_series_prelock(doc):
+	"""False only for an already-named Stock Entry of an allowlisted type.
+
+	An unnamed doc still mints its name and keeps the pre-lock. A doc named in this same
+	transaction already holds its counter row from insert, so skipping its re-entrant pre-lock
+	changes nothing; a doc named in an earlier transaction never increments the counter again.
+	"""
+	allowlisted = doc.get("stock_entry_type") in SKIP_SERIES_PRELOCK_FOR_NAMED_TYPES
+	return not allowlisted or _mints_new_name(doc)
+
+
 def prelock_bins(self, method=None):
 	"""RULE B (canonical lock order): before ERPNext posts SLEs / updates Bins, acquire a
 	FOR UPDATE lock on every (item_code, warehouse) Bin this Stock Entry will touch, in
@@ -1307,8 +1556,29 @@ def prelock_bins(self, method=None):
 	#     so it will not increment that counter again and nothing is pinned.
 	# Pinning the shared row here for every submit is what made it the dominant 1213 source
 	# in the Sep-2026 production Error Log; sharding is what actually removes the contention.
-	preallocate_series_for_docs(self)
-	lock_bins_for_rows(self.items, "s_warehouse", "t_warehouse")
+	#   * An already-named entry of an allowlisted type (SKIP_SERIES_PRELOCK_FOR_NAMED_TYPES)
+	#     skips the series pre-lock even when not sharded: nothing in its submit mints a
+	#     Stock Entry, so there is no nested getseries() for the pre-lock to cover. The Bin
+	#     locks below are unchanged.
+	if _needs_series_prelock(self):
+		preallocate_series_for_docs(self)
+	# Supplier metal limit (supplier_metal_limit.lock_supplier_limits, the hook before this one):
+	# the limited suppliers' existing metal Bins join THIS sorted batch, so the limit check reads
+	# them under lock without a second, out-of-order Bin acquisition (RULE B).
+	supplier_pairs = (getattr(self, "flags", None) or {}).get(
+		supplier_metal_limit.BIN_PAIRS_FLAG
+	)
+	if supplier_pairs:
+		pairs = [
+			(row.item_code, row.get(attr))
+			for row in self.items
+			for attr in ("s_warehouse", "t_warehouse")
+		]
+		self.flags[supplier_metal_limit.LOCKED_BINS_FLAG] = lock_bins(
+			pairs + list(supplier_pairs)
+		)
+	else:
+		lock_bins_for_rows(self.items, "s_warehouse", "t_warehouse")
 
 
 def prelock_bins_on_cancel(self, method=None):
@@ -1457,6 +1727,53 @@ def sync_mop_log_for_stock_entry(self, is_cancelled=False):
 		if (row.name, row.manufacturing_operation) in existing_mop_logs:
 			continue
 		create_mop_log(self, row, is_synced=True)
+
+
+SRE_PROVENANCE_FIELDS = (
+	"from_voucher_type",
+	"from_voucher_no",
+	"from_voucher_detail_no",
+)
+
+
+def set_sre_provenance(sre, stock_entry, stock_entry_detail):
+	"""Record the Stock Entry row a reservation was created from.
+
+	``voucher_*`` on a manufacturing reservation points at the Sales Order -- that is what
+	ERPNext reserves against -- so it is no route back to the Stock Entry Detail that
+	actually moved the material. That row is the only carrier of ``pcs`` and
+	``custom_sub_setting_type``, and Serial Number Creator needs both: a reservation, a
+	Batch and a Serial and Batch Entry all lack them.
+
+	No-op when there is no source row. The EOD heal paths rebuild a reservation from live
+	batch stock and have nothing to point at; inventing a link there would be worse than
+	the bounded (operation, item, batch) fallback Serial Number Creator falls back to.
+	"""
+	if not (stock_entry and stock_entry_detail):
+		return
+	sre.from_voucher_type = "Stock Entry"
+	sre.from_voucher_no = stock_entry
+	sre.from_voucher_detail_no = stock_entry_detail
+
+
+def copy_sre_provenance(source, target):
+	"""Carry the source-row link across a cancel-and-rebuild.
+
+	Relocating a reservation -- PC/Tagging, the EOD sync, a partial Material Receive -- is
+	not a new reservation, so it keeps the link it already had. Dropping it would strand
+	every relocated reservation on the fallback.
+
+	``source`` may be a Document or a plain dict, since the call sites have both.
+	"""
+	getter = (
+		source.get
+		if hasattr(source, "get")
+		else lambda f, d=None: getattr(source, f, d)
+	)
+	for field in SRE_PROVENANCE_FIELDS:
+		value = getter(field, None)
+		if value is not None:
+			setattr(target, field, value)
 
 
 def reservation_voucher(mwo, sales_order, sales_order_item):
@@ -1659,6 +1976,15 @@ def stock_reservation_entry_for_mwo(self):
 			row.manufacturing_operation
 		)
 		new_stock_reservation_entries_mwo.voucher_detail_no = voucher_detail_no
+		# The Stock Entry row this reservation was created from. ``voucher_*`` points at
+		# the Sales Order (that is what ERPNext reserves against), so without these three
+		# there is NO link back to the Stock Entry Detail — and that row is the only
+		# carrier of custom_sub_setting_type, which Serial Number Creator needs. Standard
+		# ERPNext fields, unused by this app until now. Every path that cancels and
+		# recreates an SRE must carry them forward or the link is lost on the first
+		# relocation; see _build_sre_from_context / _build_and_submit_mwo_sre /
+		# _build_replacement_sre.
+		set_sre_provenance(new_stock_reservation_entries_mwo, self.name, row.name)
 		new_stock_reservation_entries_mwo.available_qty = max(
 			available_qty_to_reserve, qty_to_be_reserved
 		)
@@ -2005,8 +2331,12 @@ def get_warehouse_details(
 
 		e_warehouse = warehouse_data[mop_employee]
 
-	if not mop_employee:
-		mop_subcontractor = mop_doc.subcontractor or se_subcontractor
+	mop_subcontractor = (
+		None if mop_employee else mop_doc.subcontractor or se_subcontractor
+	)
+	# An operation issued to nobody has no worker warehouse; looking one up by a blank
+	# subcontractor would match any Manufacturing warehouse without one.
+	if mop_subcontractor:
 		if not warehouse_data.get(mop_subcontractor):
 			warehouse_data[mop_subcontractor] = frappe.db.get_value(
 				"Warehouse",
@@ -2039,6 +2369,7 @@ def _customer_gold_issue_plan(source_name):
 		_receipt_settings,
 	)
 	from jewellery_erpnext.customer_subcontracting.customer_gold_return import (
+		_qty_precision,
 		receipt_remaining,
 	)
 	from jewellery_erpnext.customer_subcontracting.doctype.subcontracting_settings.subcontracting_settings import (
@@ -2076,6 +2407,8 @@ def _customer_gold_issue_plan(source_name):
 		(frappe.flags.args or {}).get("receipt_row") if frappe.flags.args else None
 	)
 
+	# The precision the return's entitlement check judges at, so what is offered here passes it.
+	precision = _qty_precision()
 	left = {}
 	for event in events:
 		qty = max(flt(remaining.get(event.name)), 0.0)
@@ -2083,7 +2416,7 @@ def _customer_gold_issue_plan(source_name):
 			qty = 0.0
 		elif requested:
 			qty = min(qty, requested)
-		left[event.cg_source_row] = flt(qty, 3)
+		left[event.cg_source_row] = flt(qty, precision)
 	return return_type, left
 
 
@@ -2291,18 +2624,18 @@ def convert_metal_purity(from_item: dict, to_item: dict, s_warehouse, t_warehous
 @frappe.whitelist()
 def make_mr_on_return(source_name, target_doc=None):
 	def set_missing_values(source, target):
-		itm_batch = []
-		dict = {}
-		for i in source.items:
-			dict.update(
-				{
-					"item": i.item_code,
-					"batch": i.batch_no,
-					"serial": i.serial_no,
-					"idx": i.idx,
-				}
-			)
-			itm_batch.append(dict)
+		# One NEW dict per source row. This used to update and append a single shared
+		# dict (named `dict`, shadowing the builtin), so every entry carried the LAST
+		# row's values and only that row's batch/serial reached the Material Request.
+		itm_batch = [
+			{
+				"item": i.item_code,
+				"batch": i.batch_no,
+				"serial": i.serial_no,
+				"idx": i.idx,
+			}
+			for i in source.items
+		]
 
 		for itm in target.items:
 			for b in itm_batch:

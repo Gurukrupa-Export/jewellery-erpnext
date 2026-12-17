@@ -3,6 +3,7 @@ import json
 
 import frappe
 from frappe import _
+from frappe.model import table_fields
 from frappe.utils import flt
 
 
@@ -18,8 +19,43 @@ def validate(self, method):
 
 
 def before_save(self, method):
-	pass
+	skip_variant_update_when_nothing_copied_changed(self)
 	# update_item_uom_conversion(self)
+
+
+def skip_variant_update_when_nothing_copied_changed(self):
+	"""ERPNext's Item.on_update re-saves every variant of a template (inline up to 30)
+	on each template save. Skip that when none of the fields it copies changed."""
+	# Flags live on the object: undo our own skip from an earlier save of the same doc.
+	if self.flags.pop("variant_update_skipped_unchanged", None):
+		self.flags.dont_update_variants = False
+	if not self.has_variants or self.is_new() or self.flags.dont_update_variants:
+		return
+	previous = self.get_doc_before_save()
+	if not previous:
+		return
+	# The fields erpnext.controllers.item_variant.copy_attributes_to_variant copies.
+	copied = set(frappe.get_all("Variant Field", pluck="field_name"))
+	copied.add("variant_based_on")
+	for df in self.meta.fields:
+		if not (df.reqd or df.fieldname in copied):
+			continue
+		if df.fieldtype in table_fields:
+			if _child_rows(previous.get(df.fieldname)) != _child_rows(
+				self.get(df.fieldname)
+			):
+				return
+		elif previous.get(df.fieldname) != self.get(df.fieldname):
+			return
+	self.flags.dont_update_variants = True
+	self.flags.variant_update_skipped_unchanged = True
+
+
+def _child_rows(rows):
+	return [
+		row.as_dict(no_default_fields=True, no_child_table_fields=True)
+		for row in rows or []
+	]
 
 
 def on_trash(self, method):
@@ -59,23 +95,27 @@ def add_item_attributes(self):
 
 		if item_attributes:
 			self.attributes = []
+			metadata_by_attribute = {}
 			for row in item_attributes:
+				if row.item_attribute not in metadata_by_attribute:
+					metadata_by_attribute[row.item_attribute] = (
+						frappe.db.get_value(
+							"Item Attribute",
+							row.item_attribute,
+							["numeric_values", "from_range", "to_range", "increment"],
+							as_dict=True,
+						)
+						or {}
+					)
+				metadata = metadata_by_attribute[row.item_attribute]
 				self.append(
 					"attributes",
 					{
 						"attribute": row.item_attribute,
-						"numeric_values": frappe.db.get_value(
-							"Item Attribute", row.item_attribute, "numeric_values"
-						),
-						"from_range": frappe.db.get_value(
-							"Item Attribute", row.item_attribute, "from_range"
-						),
-						"to_range": frappe.db.get_value(
-							"Item Attribute", row.item_attribute, "to_range"
-						),
-						"increment": frappe.db.get_value(
-							"Item Attribute", row.item_attribute, "increment"
-						),
+						"numeric_values": metadata.get("numeric_values"),
+						"from_range": metadata.get("from_range"),
+						"to_range": metadata.get("to_range"),
+						"increment": metadata.get("increment"),
 					},
 				)
 
@@ -317,7 +357,14 @@ def set_attribute_and_value_in_description(self):
 def calculate_item_wt_details(doc, bom=None, item=None):
 	if isinstance(doc, str):
 		doc = json.loads(doc)
-	settings = frappe.get_doc("Jewellery Settings")
+	if "cad_weight" not in doc:
+		frappe.throw(_("CAD Weight is required to calculate estimated weights."))
+	# Read-only: the cached Single, not a fresh load on every call.
+	settings = frappe.get_cached_doc("Jewellery Settings")
+	if not flt(settings.cad_to_rpt):
+		frappe.throw(_("Cad to RPT Ratio must be non-zero in Jewellery Settings."))
+	if not flt(settings.rpt_to_wax):
+		frappe.throw(_("RPT to Wax Ratio must be non-zero in Jewellery Settings."))
 	doc["cad_to_rpt_ratio"] = settings.cad_to_rpt
 	doc["estimated_rpt_wt"] = flt(doc["cad_weight"]) / flt(settings.cad_to_rpt)
 	doc["rpt_to_wax_ratio"] = settings.rpt_to_wax
@@ -363,7 +410,86 @@ def calculate_item_wt_details(doc, bom=None, item=None):
 	return doc
 
 
+def set_chain_as_manufacturing_item(self):
+	"""Chains are made in-house: a new chain variant carries the flag that raises its
+	Finding Manufacturing Work Order, instead of waiting for someone to tick it."""
+	if self.variant_of == "F" and any(
+		row.attribute == "Finding Category" and row.attribute_value == "Chains"
+		for row in self.attributes
+	):
+		self.custom_is_manufacturing_item = 1
+
+
+# Templates whose variants belong in the "- V" group (Client Script Item-Form-118 does the same
+# on the Item form, in the browser only).
+V_GROUP_TEMPLATES = ("M", "ML", "D", "DL", "DBK", "G", "GL", "F", "FL", "O", "OL")
+
+# The "- V" groups the batch naming handles (here and in customization/batch/batch.py), with
+# the letter in their batch number series.
+V_GROUP_BATCH_CODES = {
+	"Metal - V": "M",
+	"Diamond - V": "D",
+	"Gemstone - V": "G",
+	"Finding - V": "F",
+	"Other - V": "O",
+}
+
+
+def set_variant_v_group(self):
+	"""Move a variant of a ``V_GROUP_TEMPLATES`` template from the template's "- T" group to
+	its "- V" group, as Item-Form-118 does on the form.
+
+	Server-created variants -- the loss variants ``set_items_from_attribute`` makes during a
+	loss entry -- never open the form, so they kept "- T": no batch number series, and ERPNext's
+	random batch names. Only a group the batch naming handles is used, so Other Material
+	(no "Other Material - V" batch code) is left as it is.
+	"""
+	if self.variant_of not in V_GROUP_TEMPLATES:
+		return False
+	item_group = self.item_group or ""
+	if not item_group.endswith(" - T"):
+		return False
+	v_group = item_group[: -len(" - T")] + " - V"
+	if v_group not in V_GROUP_BATCH_CODES:
+		return False
+	self.item_group = v_group
+	return True
+
+
+def set_v_group_batch_series(self):
+	"""Batch number series and batch flags for an item in a ``V_GROUP_BATCH_CODES`` group."""
+	batch_number = "GE{year_code}{month_code}{week_code}-{code}".format(
+		year_code=get_year_code(),
+		month_code=get_month_code(),
+		week_code=get_week_code(),
+		code=V_GROUP_BATCH_CODES[self.item_group],
+	)
+	batch_abbr_code_list = []
+	for i in self.attributes:
+		if i.attribute == "Finding Category":
+			continue
+		batch_abbreviation = frappe.db.get_value(
+			"Attribute Value", i.attribute_value, "custom_batch_abbreviation"
+		)
+		if i.attribute_value:
+			if batch_abbreviation:
+				batch_abbr_code_list.append(batch_abbreviation)
+			else:
+				frappe.throw(
+					_("Abbrivation is missing for {0}").format(i.attribute_value)
+				)
+	batch_code = batch_number + "".join(batch_abbr_code_list) + "-.##."
+	self.batch_number_series = batch_code
+	self.has_batch_no = 1
+	self.create_new_batch = 1
+	self.is_stock_item = 1
+	self.include_item_in_manufacturing = 1
+
+
 def before_insert(self, method):
+	set_chain_as_manufacturing_item(self)
+	# First: the batch number series below is chosen by the group.
+	set_variant_v_group(self)
 	consumables_list = []
 	iav = frappe.qb.DocType("Item Attribute Value")
 
@@ -377,56 +503,8 @@ def before_insert(self, method):
 	year_code = get_year_code()
 	month_code = get_month_code()
 	week_code = get_week_code()
-	if self.item_group in [
-		"Metal - V",
-		"Diamond - V",
-		"Gemstone - V",
-		"Finding - V",
-		"Other - V",
-	]:
-		year_code = get_year_code()
-		month_code = get_month_code()
-		week_code = get_week_code()
-		if self.item_group == "Diamond - V":
-			batch_number = "GE{year_code}{month_code}{week_code}-D".format(
-				year_code=year_code, month_code=month_code, week_code=week_code
-			)
-		elif self.item_group == "Metal - V":
-			batch_number = "GE{year_code}{month_code}{week_code}-M".format(
-				year_code=year_code, month_code=month_code, week_code=week_code
-			)
-		elif self.item_group == "Gemstone - V":
-			batch_number = "GE{year_code}{month_code}{week_code}-G".format(
-				year_code=year_code, month_code=month_code, week_code=week_code
-			)
-		elif self.item_group == "Finding - V":
-			batch_number = "GE{year_code}{month_code}{week_code}-F".format(
-				year_code=year_code, month_code=month_code, week_code=week_code
-			)
-		elif self.item_group == "Other - V":
-			batch_number = "GE{year_code}{month_code}{week_code}-O".format(
-				year_code=year_code, month_code=month_code, week_code=week_code
-			)
-		batch_abbr_code_list = []
-		for i in self.attributes:
-			if i.attribute == "Finding Category":
-				continue
-			batch_abbreviation = frappe.db.get_value(
-				"Attribute Value", i.attribute_value, "custom_batch_abbreviation"
-			)
-			if i.attribute_value:
-				if batch_abbreviation:
-					batch_abbr_code_list.append(batch_abbreviation)
-				else:
-					frappe.throw(
-						_("Abbrivation is missing for {0}").format(i.attribute_value)
-					)
-		batch_code = batch_number + "".join(batch_abbr_code_list) + "-.##."
-		self.batch_number_series = batch_code
-		self.has_batch_no = 1
-		self.create_new_batch = 1
-		self.is_stock_item = 1
-		self.include_item_in_manufacturing = 1
+	if self.item_group in V_GROUP_BATCH_CODES:
+		set_v_group_batch_series(self)
 	elif " - V" in self.item_group and self.variant_of:
 		validate_attribute_value(self)
 	elif self.item_group in consumables_list and self.variant_of:

@@ -40,6 +40,7 @@ import frappe
 from erpnext.controllers.queries import get_batch_no as erpnext_get_batch_no
 from frappe import _
 
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.doctype.subcontracting_settings.subcontracting_settings import (
 	get_customer_gold_settings,
 	has_settings_capability,
@@ -340,6 +341,21 @@ def batch_is_eligible(batch_info, requirement):
 	)
 
 
+def foreign_finding_message():
+	"""The client's wording (test case HY04) for another customer's finding on a Hybrid order."""
+	return _("Customer finding does not belong to the selected Work Order customer.")
+
+
+def is_foreign_customer_batch(batch_info, requirement):
+	"""True when the batch is Customer Goods, but another customer's or another Ref Customer's."""
+	info = batch_info or {}
+	return bool(
+		requirement
+		and info.get("custom_inventory_type") == CUSTOMER_GOODS
+		and not batch_is_eligible(info, requirement)
+	)
+
+
 def _finding_label(requirement):
 	if requirement.finding_sub_category:
 		return f"{requirement.finding_category} / {requirement.finding_sub_category}"
@@ -378,8 +394,8 @@ def throw_no_customer_batch(requirement, item_code, warehouse, need, available=0
 		).format(
 			frappe.bold(item_code),
 			frappe.bold(warehouse),
-			frappe.format(need, {"fieldtype": "Float"}),
-			frappe.format(available or 0, {"fieldtype": "Float"}),
+			fmt3(need),
+			fmt3(available),
 		)
 		+ "<br>"
 		+ shortfall_hint(requirement),
@@ -451,6 +467,7 @@ def validate_hybrid_finding_batches(doc, method=None):
 	)
 
 	errors = []
+	foreign = False
 	for row, requirement, batches in checks:
 		label = _("Row #{0}: {1}").format(row.idx, frappe.bold(row.item_code))
 		if requirement.problem:
@@ -467,6 +484,7 @@ def validate_hybrid_finding_batches(doc, method=None):
 		for batch in batches:
 			info = batch_info.get(batch)
 			if not batch_is_eligible(info, requirement):
+				foreign = foreign or is_foreign_customer_batch(info, requirement)
 				errors.append(
 					_("{0} draws batch {1}, which is {2}. {3}").format(
 						label,
@@ -477,6 +495,8 @@ def validate_hybrid_finding_batches(doc, method=None):
 				)
 
 	if errors:
+		if foreign:
+			errors.insert(0, foreign_finding_message())
 		frappe.throw(
 			"<br>".join(errors)
 			+ "<br><br>"
