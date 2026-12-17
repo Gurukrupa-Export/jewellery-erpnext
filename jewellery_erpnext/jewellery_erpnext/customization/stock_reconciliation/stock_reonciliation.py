@@ -111,6 +111,49 @@ def purity_items(item_codes):
 	return out
 
 
+def validate_no_group_warehouse_rows(self, method=None):
+	"""validate: no row may use a group warehouse. ERPNext only refuses one when the stock ledger
+	is written (on submit / Approve), and its form copies the Default Warehouse -- a group one
+	after "Fetch Items from Employee Warehouse" -- onto every row added afterwards. Refused on
+	save instead, while the rows can still be fixed (in Send For Approval they are locked).
+	A work-order reconciliation is submitted as a record, without a ledger: not checked."""
+	is_work_order = getattr(self, "is_work_order_reconciliation", None)
+	if is_work_order and is_work_order():
+		return
+	rows = [row for row in self.get("items") or [] if row.get("warehouse")]
+	if not rows:
+		return
+	groups = set(
+		frappe.get_all(
+			"Warehouse",
+			filters={
+				"name": ["in", list({row.warehouse for row in rows})],
+				"is_group": 1,
+			},
+			pluck="name",
+		)
+	)
+	bad = [row for row in rows if row.warehouse in groups]
+	if not bad:
+		return
+	listed = "".join(
+		"<li>{0}</li>".format(
+			_("Row #{0}: {1}").format(row.idx, frappe.bold(row.warehouse))
+		)
+		for row in bad[:MAX_LISTED_ROWS]
+	)
+	if len(bad) > MAX_LISTED_ROWS:
+		listed += _("<li>... and {0} more</li>").format(len(bad) - MAX_LISTED_ROWS)
+	frappe.throw(
+		_(
+			"A group warehouse can't be used on a row. Choose a warehouse under it (the Default "
+			"Warehouse may be a group one: it is copied onto rows added after it is set)."
+		)
+		+ f"<ul>{listed}</ul>",
+		title=_("Group Warehouse on Rows"),
+	)
+
+
 def validate_department(self, method=None):
 	if not self.set_warehouse:
 		return
@@ -187,19 +230,273 @@ def build_item_group_summary(rows, purities=None):
 	return summary, flt(grand_total, PRECISION)
 
 
+def _child_qty_known(row):
+	"""Whether a Stock Comparison row's child quantity is a count: "Get Child Stock
+	Reconcilliation" fetched it (``child_qty_fetched``), or it is non-zero (typed in). A row Save
+	added from Items before the children's quantities were fetched has 0 there, which means "not
+	counted yet"."""
+	return bool(cint(row.get("child_qty_fetched")) or flt(row.get("qty")))
+
+
 def difference_summary(rows):
 	"""Set each Stock Comparison row's signed ``diff_qty`` (Stock Reconciliation qty - Child Stock
 	Reconciliation qty) and return ``(positive_total, negative_total)``; the negative total is a
-	magnitude."""
+	magnitude. A row not counted yet (``_child_qty_known``) has no difference: it stays out of the
+	totals, the pure weight and the Purity-wise Difference, and the site's "Adjust Qty" Server
+	Script (which reads ``diff_qty``) does not flag the reconciliation for approval because of
+	it."""
 	positive = negative = 0.0
 	for row in rows:
-		diff = flt(flt(row.get("currenty_qty")) - flt(row.get("qty")), PRECISION)
+		diff = (
+			flt(flt(row.get("currenty_qty")) - flt(row.get("qty")), PRECISION)
+			if _child_qty_known(row)
+			else 0.0
+		)
 		row.diff_qty = diff
 		if diff > 0:
 			positive += diff
 		elif diff < 0:
 			negative -= diff
 	return flt(positive, PRECISION), flt(negative, PRECISION)
+
+
+# ------------------------------------------------------------------------------------------------
+# Stock Comparison: this reconciliation's side on save, the children's side on the button
+# ------------------------------------------------------------------------------------------------
+
+# The purity a metal / finding item is summarised under (22KT, 24KT, ...).
+PURITY_ATTRIBUTE = "Metal Touch"
+
+
+def _comparison_by_work_order(items):
+	"""Stock Comparison rows are keyed by Manufacturing Work Order when any Items row has one,
+	else by Item Code (the rule of the "Get Child Stock Reconcilliation" button since it began)."""
+	return any(row.get("custom_manufacturing_work_order") for row in items)
+
+
+def _comparison_key(row, by_work_order, work_order_field):
+	return cstr(row.get(work_order_field) if by_work_order else row.get("item_code"))
+
+
+def _saved_state(doc):
+	get_before = getattr(doc, "get_doc_before_save", None)
+	before = get_before() if get_before else None
+	return before.get("workflow_state") if before else None
+
+
+def _comparison_editable(doc):
+	"""A draft whose saved state is not Send For Approval: its comparison may still change. Once
+	sent, the comparison stays as it was sent (not rewritten on a save during approval or on
+	Approve)."""
+	return cint(doc.get("docstatus")) == 0 and _saved_state(doc) != APPROVAL_STATE
+
+
+def sync_comparison_from_items(doc):
+	"""validate: Stock Comparison takes this reconciliation's own quantities from Items (Quantity
+	in Stock Reconciliation, its gross weight). New keys get a row; a row whose key left Items
+	gets 0, and is dropped when the children counted nothing for it either. The children's side
+	(qty, custom_gross_weight) and Qty to Adjust are never touched here.
+
+	Every save while the comparison is editable (``_comparison_editable``: the Draft -> Send For
+	Approval save still copies the final Items), whether or not a Child Stock Reconcilation exists
+	yet. A row added here has no child quantity yet (``child_qty_fetched`` 0), so it shows no
+	difference -- and gives the site's "Adjust Qty" Server Script nothing to flag -- until "Get
+	Child Stock Reconcilliation" fetches the children's quantities (``difference_summary``)."""
+	if not doc.meta.has_field("custom_stock_comparison") or not _comparison_editable(
+		doc
+	):
+		return
+	items = doc.get("items") or []
+	by_work_order = _comparison_by_work_order(items)
+	totals = {}
+	for row in items:
+		key = _comparison_key(row, by_work_order, "custom_manufacturing_work_order")
+		if not key:
+			continue
+		entry = totals.setdefault(
+			key,
+			{
+				"item_code": row.get("item_code"),
+				"warehouse": row.get("warehouse"),
+				"valuation_rate": row.get("valuation_rate"),
+				"custom_manufacturing_work_order": row.get(
+					"custom_manufacturing_work_order"
+				),
+				"qty": 0.0,
+				"gross_weight": 0.0,
+			},
+		)
+		entry["qty"] += flt(row.get("qty"))
+		entry["gross_weight"] += flt(row.get("custom_gross_weight"))
+
+	kept, seen = [], set()
+	for row in doc.get("custom_stock_comparison") or []:
+		key = _comparison_key(row, by_work_order, "custom_manufacturing_work_order")
+		entry = totals.get(key)
+		if entry is None:
+			if key and not flt(row.get("qty")) and not flt(row.get("qty_to_adjust")):
+				continue  # left Items and the children counted nothing: drop it
+			row.currenty_qty = 0.0
+			row.gross_weight_in_stock_reconciliation = 0.0
+		else:
+			seen.add(key)
+			row.currenty_qty = flt(entry["qty"], PRECISION)
+			row.gross_weight_in_stock_reconciliation = flt(
+				entry["gross_weight"], PRECISION
+			)
+			for field in (
+				"item_code",
+				"warehouse",
+				"valuation_rate",
+				"custom_manufacturing_work_order",
+			):
+				if not row.get(field) and entry.get(field):
+					setattr(row, field, entry[field])
+		kept.append(row)
+
+	for key, entry in totals.items():
+		if key in seen:
+			continue
+		kept.append(
+			{
+				"item_code": entry["item_code"],
+				"warehouse": entry["warehouse"],
+				"valuation_rate": entry["valuation_rate"],
+				"custom_manufacturing_work_order": entry[
+					"custom_manufacturing_work_order"
+				]
+				if by_work_order
+				else None,
+				"currenty_qty": flt(entry["qty"], PRECISION),
+				"gross_weight_in_stock_reconciliation": flt(
+					entry["gross_weight"], PRECISION
+				),
+				"qty": 0.0,
+				"child_qty_fetched": 0,  # not counted yet: no difference until Get Child
+			}
+		)
+
+	if len(kept) != len(doc.get("custom_stock_comparison") or []) or any(
+		isinstance(row, dict) for row in kept
+	):
+		doc.set("custom_stock_comparison", kept)
+
+
+@frappe.whitelist()
+def get_child_reconciliation_totals(stock_reconciliation, by_work_order=0):
+	"""The children's side of Stock Comparison: the quantities and gross weight every Child Stock
+	Reconcilation of ``stock_reconciliation`` (not cancelled) counted, summed per key (Manufacturing
+	Work Order when ``by_work_order``, else Item Code). Totals, so fetching again never
+	double-counts."""
+	frappe.has_permission(
+		"Stock Reconciliation", "read", doc=stock_reconciliation, throw=True
+	)
+	by_work_order = cint(by_work_order)
+	# get_list: only the children the user may read (the old button opened each with
+	# frappe.client.get, which checks it).
+	children = frappe.get_list(
+		CHILD_RECONCILIATION,
+		filters={"stock_reconcillation": stock_reconciliation, "docstatus": ["!=", 2]},
+		pluck="name",
+		order_by="name asc",
+	)
+	rows = {}
+	if children:
+		for item in frappe.get_all(
+			"Child Stock Reconcilation Item",
+			filters={"parenttype": CHILD_RECONCILIATION, "parent": ["in", children]},
+			fields=[
+				"item_code",
+				"manufacturing_work_order",
+				"warehouse",
+				"valuation_rate",
+				"qty",
+				"gross_weight",
+			],
+			order_by="parent asc, idx asc",
+		):
+			key = _comparison_key(item, by_work_order, "manufacturing_work_order")
+			if not key:
+				continue
+			entry = rows.setdefault(
+				key,
+				{
+					"item_code": item.item_code,
+					"manufacturing_work_order": item.manufacturing_work_order,
+					"warehouse": item.warehouse,
+					"valuation_rate": item.valuation_rate,
+					"qty": 0.0,
+					"gross_weight": 0.0,
+				},
+			)
+			entry["qty"] += flt(item.qty)
+			entry["gross_weight"] += flt(item.gross_weight)
+	for entry in rows.values():
+		entry["qty"] = flt(entry["qty"], PRECISION)
+		entry["gross_weight"] = flt(entry["gross_weight"], PRECISION)
+	return {"children": children, "rows": rows}
+
+
+def purity_difference_summary(rows):
+	"""Positive / negative Stock Comparison difference per purity: one row per Metal Touch
+	(22KT, 24KT, ...) for metal and finding items, one per Item Group for the rest (diamonds,
+	gemstones: carat, never mixed with gram). Uses each row's signed ``diff_qty``; the negative
+	column is a magnitude. Purity rows first, then groups, each by name."""
+	codes = sorted({cstr(r.get("item_code")) for r in rows if r.get("item_code")})
+	touch = {}
+	if codes:
+		for attr in frappe.get_all(
+			"Item Variant Attribute",
+			filters={"parent": ["in", codes], "attribute": PURITY_ATTRIBUTE},
+			fields=["parent", "attribute_value"],
+			order_by=None,
+		):
+			if cstr(attr.attribute_value).strip():
+				touch[attr.parent] = cstr(attr.attribute_value).strip()
+	items = bulk_map("Item", codes, ["item_group", "stock_uom"]) if codes else {}
+	# Alloy is never counted as metal (as for pure weight): an Alloy item with a Metal Touch stays
+	# under its item group, not in that purity's row with the gold.
+	for code in list(touch):
+		if (items.get(code) or {}).get("item_group") in NO_PURE_WEIGHT_GROUPS:
+			del touch[code]
+
+	totals = {}
+	for row in rows:
+		diff = flt(row.get("diff_qty"), PRECISION)
+		if not diff or not row.get("item_code"):
+			continue
+		details = items.get(row.item_code) or {}
+		is_purity = row.item_code in touch
+		label = (
+			touch.get(row.item_code) or cstr(details.get("item_group")) or _("Other")
+		)
+		key = (0 if is_purity else 1, label, cstr(details.get("stock_uom")))
+		entry = totals.setdefault(key, [0.0, 0.0])
+		if diff > 0:
+			entry[0] += diff
+		else:
+			entry[1] -= diff
+	return [
+		{
+			"purity": label,
+			"uom": uom or None,
+			"positive_difference_qty": flt(positive, PRECISION),
+			"negative_difference_qty": flt(negative, PRECISION),
+		}
+		for (_kind, label, uom), (positive, negative) in sorted(totals.items())
+	]
+
+
+def _purity_summary_key(rows):
+	return [
+		(
+			cstr(row.get("purity")),
+			cstr(row.get("uom")),
+			flt(row.get("positive_difference_qty"), PRECISION),
+			flt(row.get("negative_difference_qty"), PRECISION),
+		)
+		for row in rows
+	]
 
 
 def _has_field(doctype, fieldname):
@@ -236,8 +533,14 @@ def _summary_key(rows):
 def set_reconciliation_summaries(self, method=None):
 	"""validate: Item Group summary (with its pure weight), the rows' pure weight and the signed
 	Stock Comparison difference with its positive / negative totals. Each field is set only when it exists, so code
-	deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save."""
+	deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save.
+
+	Each draft save first takes this reconciliation's own quantities into Stock Comparison from
+	Items (``sync_comparison_from_items``); the children's side comes from "Get Child Stock
+	Reconcilliation", and a row shows a difference only once that side is known. The positive /
+	negative difference is also summarised per purity."""
 	items = self.get("items") or []
+	sync_comparison_from_items(self)
 	comparison = self.get("custom_stock_comparison") or []
 	purities = purity_items(
 		[r.item_code for r in items] + [r.item_code for r in comparison]
@@ -273,6 +576,13 @@ def set_reconciliation_summaries(self, method=None):
 	if self.meta.has_field("custom_positive_difference_qty"):
 		self.custom_positive_difference_qty = positive
 		self.custom_negative_difference_qty = negative
+	if self.meta.has_field("custom_purity_difference_summary"):
+		summary = purity_difference_summary(comparison)
+		if _purity_summary_key(
+			self.get("custom_purity_difference_summary") or []
+		) != _purity_summary_key(summary):
+			# Rebuilt only when it changed, so an unchanged save keeps the same rows.
+			self.set("custom_purity_difference_summary", summary)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -741,14 +1051,44 @@ LOCKED_CHILD_ITEM_FIELDS = (
 	"batch_no",
 	"serial_no",
 )
-_NUMERIC_ITEM_FIELDS = {"qty", "valuation_rate", "gross_weight"}
+# Stock Comparison: what the child reconciliations counted and the qty to adjust. diff_qty and
+# pure_weight are left out: set_reconciliation_summaries recomputes them on validate.
+LOCKED_COMPARISON_FIELDS = (
+	"item_code",
+	"warehouse",
+	"qty",
+	"currenty_qty",
+	"qty_to_adjust",
+	"valuation_rate",
+	"batch_no",
+	"serial_no",
+	"custom_manufacturing_work_order",
+	"custom_gross_weight",
+	"gross_weight_in_stock_reconciliation",
+)
+_NUMERIC_ITEM_FIELDS = {
+	"qty",
+	"valuation_rate",
+	"gross_weight",
+	"currenty_qty",
+	"qty_to_adjust",
+	"custom_gross_weight",
+	"gross_weight_in_stock_reconciliation",
+}
+# Tables locked on the Stock Reconciliation, with the label the error names.
+LOCKED_RECONCILIATION_TABLES = {
+	"items": LOCKED_ITEM_FIELDS,
+	"custom_stock_comparison": LOCKED_COMPARISON_FIELDS,
+}
+LOCKED_CHILD_TABLES = {"items": LOCKED_CHILD_ITEM_FIELDS}
+LOCKED_TABLE_LABELS = {"items": "Items", "custom_stock_comparison": "Stock Comparison"}
 
 
-def items_changed(doc, before, fields):
-	"""True when ``doc``'s ``items`` differ from ``before``'s: a row added or removed, or one of
-	``fields`` changed on a row. A field the doctype lacks reads None on both sides."""
-	old = {row.name: row for row in before.get("items") or []}
-	new = doc.get("items") or []
+def items_changed(doc, before, fields, table="items"):
+	"""True when ``doc``'s ``table`` rows differ from ``before``'s: a row added or removed, or one
+	of ``fields`` changed on a row. A field (or table) the doctype lacks reads empty on both sides."""
+	old = {row.name: row for row in before.get(table) or []}
+	new = doc.get(table) or []
 	if len(new) != len(old) or any(row.get("name") not in old for row in new):
 		return True
 	for row in new:
@@ -762,29 +1102,36 @@ def items_changed(doc, before, fields):
 	return False
 
 
-def check_items_locked_in_approval(doc, state_field, fields, reconciliation):
-	"""Refuse a save that changes the rows of a draft whose (saved) state is Send For Approval.
-	Keyed on the state before this save, so the Draft -> Send For Approval transition and the
-	Approve submit (docstatus 1) go through; the state restores use db_set and are not seen."""
+def check_items_locked_in_approval(doc, state_field, tables, reconciliation):
+	"""Refuse a save that changes the rows of ``tables`` ({table: fields}) on a draft whose (saved)
+	state is Send For Approval. Keyed on the state before this save, so the Draft -> Send For
+	Approval transition and the Approve submit (docstatus 1) go through; the state restores use
+	db_set and are not seen."""
 	if cint(doc.docstatus) != 0:
 		return
 	before = doc.get_doc_before_save()
 	if not before or before.get(state_field) != APPROVAL_STATE:
 		return
-	if items_changed(doc, before, fields):
-		frappe.throw(
-			_(
-				"Items can't be changed while Stock Reconciliation {0} is in {1}. Approve it first."
-			).format(frappe.bold(reconciliation), _(APPROVAL_STATE)),
-			title=_("Items Locked for Approval"),
-		)
+	for table, fields in tables.items():
+		if items_changed(doc, before, fields, table):
+			frappe.throw(
+				_(
+					"{0} can't be changed while Stock Reconciliation {1} is in {2}. Approve it first."
+				).format(
+					_(LOCKED_TABLE_LABELS.get(table, table)),
+					frappe.bold(reconciliation),
+					_(APPROVAL_STATE),
+				),
+				title=_("Locked for Approval"),
+			)
 
 
 def validate_items_locked_in_approval(self, method=None):
-	"""before_validate: the rows of a Stock Reconciliation in Send For Approval can't change
-	(before ERPNext's validate drops unchanged rows, so the rows compared are the ones sent)."""
+	"""before_validate: the Items and Stock Comparison rows of a Stock Reconciliation in Send For
+	Approval can't change (before ERPNext's validate drops unchanged rows, so the rows compared
+	are the ones sent)."""
 	check_items_locked_in_approval(
-		self, "workflow_state", LOCKED_ITEM_FIELDS, self.name
+		self, "workflow_state", LOCKED_RECONCILIATION_TABLES, self.name
 	)
 
 

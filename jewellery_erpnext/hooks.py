@@ -520,6 +520,8 @@ doc_events = {
 			# 100 rows (queued by ERPNext) fails before it is queued, not in the background job.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_pending_transit",
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_department",
+			# A group warehouse on a row saves but fails on Approve (stock ledger): refuse it on save.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_group_warehouse_rows",
 			# Item Group summary, pure weight, signed Stock Comparison difference and its totals.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_reconciliation_summaries",
 		],
