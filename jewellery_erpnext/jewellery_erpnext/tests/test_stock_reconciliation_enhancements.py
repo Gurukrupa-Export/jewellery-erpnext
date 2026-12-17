@@ -1503,7 +1503,8 @@ class TestChildItemCodeMandatory(_Base):
 		)
 		self.assertEqual(
 			fields["warehouse"]["mandatory_depends_on"],
-			"eval:!(parent && parent.previous_child_stock_reconciliation)",
+			# Employee Raw Material (main_slip) children count by parent warehouse: no row warehouse
+			"eval:!(parent && (parent.previous_child_stock_reconciliation || parent.main_slip))",
 		)
 
 
@@ -1986,3 +1987,771 @@ class TestChildItemsLockedInApproval(_Base):
 
 	def test_a_new_child_goes_through(self):
 		self._child(_locked_rows(qty=3.0), before=False).before_validate()
+
+
+def _comparison_rows(**overrides):
+	"""Two Stock Comparison rows; ``overrides`` change the second one."""
+	rows = [
+		_row(
+			name="c1",
+			item_code="M-G-22KT-91.75-Y",
+			qty=10.0,
+			currenty_qty=9.5,
+			diff_qty=0.5,
+		),
+		_row(
+			name="c2",
+			item_code="D-1",
+			qty=2.0,
+			currenty_qty=2.0,
+			diff_qty=0.0,
+			qty_to_adjust=0,
+		),
+	]
+	rows[1].update(overrides)
+	return rows
+
+
+class TestStockComparisonLockedInApproval(_Base):
+	"""Stock Reconciliation: the Stock Comparison rows are fixed in Send For Approval, as Items."""
+
+	def _changed(self, new_rows):
+		return sr.items_changed(
+			_Doc(custom_stock_comparison=new_rows),
+			_Doc(custom_stock_comparison=_comparison_rows()),
+			sr.LOCKED_COMPARISON_FIELDS,
+			"custom_stock_comparison",
+		)
+
+	@staticmethod
+	def _doc(comparison, items=None, before_state="Send For Approval", docstatus=0):
+		saved = _Doc(
+			workflow_state=before_state,
+			items=_locked_rows(),
+			custom_stock_comparison=_comparison_rows(),
+		)
+		doc = _Doc(
+			name="MAT-RECO-1",
+			workflow_state=before_state,
+			docstatus=docstatus,
+			items=items if items is not None else _locked_rows(),
+			custom_stock_comparison=comparison,
+		)
+		doc.get_doc_before_save = lambda: saved
+		return doc
+
+	def test_the_same_comparison_is_unchanged(self):
+		self.assertFalse(self._changed(_comparison_rows()))
+
+	def test_a_qty_to_adjust_change_counts(self):
+		self.assertTrue(self._changed(_comparison_rows(qty_to_adjust=0.25)))
+
+	def test_a_counted_qty_change_counts(self):
+		self.assertTrue(self._changed(_comparison_rows(currenty_qty=1.5)))
+
+	def test_an_added_comparison_row_counts(self):
+		self.assertTrue(
+			self._changed(_comparison_rows() + [_row(name="c3", item_code="D-3")])
+		)
+
+	def test_recomputed_difference_and_pure_weight_do_not_count(self):
+		self.assertFalse(
+			self._changed(_comparison_rows(diff_qty=-3.0, pure_weight=1.2))
+		)
+
+	def test_a_comparison_change_in_approval_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(
+				self._doc(_comparison_rows(qty_to_adjust=1))
+			)
+		self.assertIn("Stock Comparison", str(raised.exception))
+		self.assertIn("MAT-RECO-1", str(raised.exception))
+
+	def test_an_items_change_in_approval_still_names_items(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_items_locked_in_approval(
+				self._doc(_comparison_rows(), items=_locked_rows(qty=3.0))
+			)
+		self.assertIn("Items can't be changed", str(raised.exception))
+
+	def test_both_tables_stay_editable_in_draft(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(
+				_comparison_rows(qty_to_adjust=1),
+				items=_locked_rows(qty=3.0),
+				before_state="Draft",
+			)
+		)
+
+	def test_approve_goes_through(self):
+		sr.validate_items_locked_in_approval(
+			self._doc(_comparison_rows(qty_to_adjust=1), docstatus=1)
+		)
+
+	def test_the_child_locks_only_its_items(self):
+		self.assertEqual(list(sr.LOCKED_CHILD_TABLES), ["items"])
+		self.assertEqual(
+			list(sr.LOCKED_RECONCILIATION_TABLES), ["items", "custom_stock_comparison"]
+		)
+
+
+class TestNoGroupWarehouseRows(_Base):
+	"""A group warehouse on a row (e.g. the Default Warehouse from the employee fetch, copied onto
+	a row added later) is refused on save, not left to fail on Approve."""
+
+	GROUPS = {"Casting Employee - KGJPL"}
+
+	def setUp(self):
+		super().setUp()
+		self.queries = []
+		real_get_all = frappe.get_all
+
+		def get_all(doctype, *args, **kwargs):
+			if doctype != "Warehouse":
+				return real_get_all(doctype, *args, **kwargs)
+			self.queries.append(kwargs["filters"])
+			names = kwargs["filters"]["name"][1]
+			return [name for name in names if name in self.GROUPS]
+
+		self.stack.enter_context(patch.object(frappe, "get_all", side_effect=get_all))
+
+	@staticmethod
+	def _doc(*warehouses, work_order=False):
+		doc = _Doc(
+			items=[
+				_row(idx=i, item_code=f"M-{i}", warehouse=wh)
+				for i, wh in enumerate(warehouses, start=1)
+			]
+		)
+		doc.is_work_order_reconciliation = lambda: work_order
+		return doc
+
+	def test_a_group_warehouse_row_is_refused(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			sr.validate_no_group_warehouse_rows(
+				self._doc("Casting RM - KGJPL", "Casting Employee - KGJPL")
+			)
+		message = str(raised.exception)
+		self.assertIn("Row #2", message)
+		self.assertIn("Casting Employee - KGJPL", message)
+		self.assertNotIn("Row #1", message)
+
+	def test_leaf_warehouses_go_through(self):
+		sr.validate_no_group_warehouse_rows(
+			self._doc("Casting RM - KGJPL", "Waxing RM - KGJPL")
+		)
+		self.assertEqual(len(self.queries), 1)  # one read for all rows
+
+	def test_rows_without_a_warehouse_are_not_queried(self):
+		sr.validate_no_group_warehouse_rows(self._doc(None, ""))
+		self.assertEqual(self.queries, [])
+
+	def test_a_work_order_reconciliation_is_not_checked(self):
+		sr.validate_no_group_warehouse_rows(
+			self._doc("Casting Employee - KGJPL", work_order=True)
+		)
+		self.assertEqual(self.queries, [])
+
+	def test_the_hook_runs_on_validate(self):
+		validate = hooks.doc_events["Stock Reconciliation"]["validate"]
+		self.assertIn(f"{SR_PATH}.validate_no_group_warehouse_rows", validate)
+		self.assertLess(
+			validate.index(f"{SR_PATH}.validate_department"),
+			validate.index(f"{SR_PATH}.validate_no_group_warehouse_rows"),
+		)
+
+
+class TestSyncComparisonFromItems(_Base):
+	"""On save, Stock Comparison takes this reconciliation's own quantities from Items; the
+	children's side (qty) is kept."""
+
+	@staticmethod
+	def _doc(items, comparison, fields=("custom_stock_comparison",)):
+		return _Doc(meta=_Meta(fields), items=items, custom_stock_comparison=comparison)
+
+	@staticmethod
+	def _by_item(doc):
+		return {
+			r.item_code or r.custom_manufacturing_work_order: r
+			for r in doc.custom_stock_comparison
+		}
+
+	def test_items_fill_this_side_and_keep_the_childrens(self):
+		doc = self._doc(
+			[
+				_row(
+					item_code="A",
+					warehouse="W1",
+					qty=4,
+					valuation_rate=5,
+					custom_gross_weight="1.5",
+				),
+				_row(
+					item_code="A",
+					warehouse="W2",
+					qty=6,
+					valuation_rate=5,
+					custom_gross_weight="0.5",
+				),
+				_row(item_code="B", warehouse="W1", qty=5, valuation_rate=7),
+			],
+			[_row(item_code="A", qty=8.0, currenty_qty=0.0, qty_to_adjust=0)],
+		)
+		sr.sync_comparison_from_items(doc)
+		rows = self._by_item(doc)
+		self.assertEqual(rows["A"].currenty_qty, 10.0)  # 4 + 6 from Items
+		self.assertEqual(rows["A"].qty, 8.0)  # the children's count is untouched
+		self.assertEqual(rows["A"].gross_weight_in_stock_reconciliation, 2.0)
+		self.assertEqual(
+			rows["A"].warehouse, "W1"
+		)  # empty field filled from the first row
+		self.assertEqual(rows["B"].currenty_qty, 5.0)  # new key: a new row
+		self.assertEqual(rows["B"].qty, 0.0)
+
+	def test_a_row_that_left_items_is_dropped_unless_counted(self):
+		doc = self._doc(
+			[_row(item_code="A", qty=1)],
+			[
+				_row(item_code="A", qty=1.0, currenty_qty=1.0),
+				_row(item_code="GONE", qty=0.0, currenty_qty=3.0),
+				_row(item_code="COUNTED", qty=2.0, currenty_qty=3.0),
+				_row(
+					item_code="ADJUSTED", qty=0.0, currenty_qty=3.0, qty_to_adjust=1.0
+				),
+			],
+		)
+		sr.sync_comparison_from_items(doc)
+		rows = self._by_item(doc)
+		self.assertNotIn("GONE", rows)
+		self.assertEqual(rows["COUNTED"].currenty_qty, 0.0)
+		self.assertEqual(rows["COUNTED"].qty, 2.0)
+		self.assertEqual(rows["ADJUSTED"].currenty_qty, 0.0)
+
+	def test_keyed_by_work_order_when_items_have_one(self):
+		doc = self._doc(
+			[
+				_row(item_code=None, custom_manufacturing_work_order="MWO-1", qty=1),
+				_row(item_code=None, custom_manufacturing_work_order="MWO-2", qty=1),
+			],
+			[
+				_row(
+					item_code=None,
+					custom_manufacturing_work_order="MWO-1",
+					qty=1.0,
+					currenty_qty=0.0,
+				)
+			],
+		)
+		sr.sync_comparison_from_items(doc)
+		rows = {
+			r.custom_manufacturing_work_order: r for r in doc.custom_stock_comparison
+		}
+		self.assertEqual(set(rows), {"MWO-1", "MWO-2"})
+		self.assertEqual(rows["MWO-1"].currenty_qty, 1.0)
+		self.assertEqual(rows["MWO-2"].qty, 0.0)
+
+	def test_without_the_table_nothing_happens(self):
+		doc = self._doc([_row(item_code="A", qty=1)], [], fields=())
+		sr.sync_comparison_from_items(doc)
+		self.assertEqual(doc.custom_stock_comparison, [])
+
+	def _sent(self, saved_state, docstatus=0):
+		doc = self._doc(
+			[_row(item_code="A", qty=5)],
+			[
+				_row(item_code="A", qty=1.0, currenty_qty=9.0),
+				_row(item_code="OLD", qty=0.0, currenty_qty=4.0),
+			],
+		)
+		doc.docstatus = docstatus
+		doc.workflow_state = "Send For Approval"
+		doc.get_doc_before_save = lambda: _Doc(workflow_state=saved_state)
+		sr.sync_comparison_from_items(doc)
+		return self._by_item(doc)
+
+	def test_not_rewritten_once_sent_for_approval(self):
+		rows = self._sent("Send For Approval")
+		self.assertEqual(rows["A"].currenty_qty, 9.0)  # as it was sent
+		self.assertIn("OLD", rows)
+
+	def test_the_send_for_approval_save_still_copies_items(self):
+		rows = self._sent("Draft")
+		self.assertEqual(rows["A"].currenty_qty, 5.0)
+		self.assertNotIn("OLD", rows)
+
+	def test_not_rewritten_on_approve(self):
+		rows = self._sent("Send For Approval", docstatus=1)
+		self.assertEqual(rows["A"].currenty_qty, 9.0)
+
+
+class _KeyedGetAll:
+	"""frappe.get_all stub answering only the given doctypes; everything else (translations)
+	goes to the real one."""
+
+	def __init__(self, answers):
+		self.answers, self.calls, self.real = answers, [], frappe.get_all
+
+	def __call__(self, doctype, *args, **kwargs):
+		if doctype not in self.answers:
+			return self.real(doctype, *args, **kwargs)
+		self.calls.append((doctype, kwargs))
+		return self.answers[doctype](kwargs)
+
+
+class TestChildReconciliationTotals(_Base):
+	"""Get Child Stock Reconcilliation: what every (not cancelled) child counted, as totals."""
+
+	CHILD_ROWS = [
+		_row(
+			item_code="A",
+			manufacturing_work_order="MWO-1",
+			warehouse="W",
+			valuation_rate=5,
+			qty=2.0,
+			gross_weight=1.0,
+		),
+		_row(
+			item_code="A",
+			manufacturing_work_order="MWO-2",
+			warehouse="W",
+			valuation_rate=5,
+			qty=3.0,
+			gross_weight=0.5,
+		),
+		_row(
+			item_code="C",
+			manufacturing_work_order="MWO-3",
+			warehouse="W",
+			valuation_rate=9,
+			qty=1.25,
+			gross_weight=0,
+		),
+		_row(
+			item_code=None,
+			manufacturing_work_order=None,
+			warehouse="W",
+			valuation_rate=0,
+			qty=9.0,
+			gross_weight=0,
+		),
+	]
+
+	def _run(self, by_work_order=0, children=("MAT-CRECO-1", "MAT-CRECO-2")):
+		stub = _KeyedGetAll(
+			{
+				sr.CHILD_RECONCILIATION: lambda kw: list(children),
+				"Child Stock Reconcilation Item": lambda kw: [
+					frappe._dict(r) for r in self.CHILD_ROWS
+				],
+			}
+		)
+		self.stack.enter_context(patch.object(frappe, "get_all", side_effect=stub))
+		# children through get_list (permission-checked), their rows through get_all
+		self.stack.enter_context(patch.object(frappe, "get_list", side_effect=stub))
+		self.stack.enter_context(
+			patch.object(frappe, "has_permission", return_value=True)
+		)
+		return sr.get_child_reconciliation_totals("MAT-RECO-1", by_work_order), stub
+
+	def test_summed_per_item_across_children(self):
+		out, stub = self._run()
+		self.assertEqual(out["children"], ["MAT-CRECO-1", "MAT-CRECO-2"])
+		self.assertEqual(out["rows"]["A"]["qty"], 5.0)
+		self.assertEqual(out["rows"]["A"]["gross_weight"], 1.5)
+		self.assertEqual(out["rows"]["C"]["qty"], 1.25)
+		self.assertNotIn("", out["rows"])  # a row without a key is skipped
+		children_filters = stub.calls[0][1]["filters"]
+		self.assertEqual(
+			children_filters["docstatus"], ["!=", 2]
+		)  # cancelled ones left out
+		self.assertEqual(children_filters["stock_reconcillation"], "MAT-RECO-1")
+
+	def test_keyed_by_work_order(self):
+		out, _stub = self._run(by_work_order=1)
+		self.assertEqual(set(out["rows"]), {"MWO-1", "MWO-2", "MWO-3"})
+		self.assertEqual(out["rows"]["MWO-2"]["qty"], 3.0)
+
+	def test_no_children_reads_no_rows(self):
+		out, stub = self._run(children=())
+		self.assertEqual(out, {"children": [], "rows": {}})
+		self.assertEqual([c[0] for c in stub.calls], [sr.CHILD_RECONCILIATION])
+
+
+class TestPurityDifferenceSummary(_Base):
+	"""Positive / negative difference per purity (Metal Touch), per item group without one."""
+
+	def _run(self, rows):
+		touch = [
+			_row(parent="M-22", attribute_value="22KT"),
+			_row(parent="F-22", attribute_value="22KT"),
+			_row(parent="M-24", attribute_value="24KT"),
+		]
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll({"Item Variant Attribute": lambda kw: touch}),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"bulk_map",
+				return_value={
+					"M-22": {"item_group": "Metal - V", "stock_uom": "Gram"},
+					"F-22": {"item_group": "Finding - V", "stock_uom": "Gram"},
+					"M-24": {"item_group": "Metal - V", "stock_uom": "Gram"},
+					"D-1": {"item_group": "Diamond - V", "stock_uom": "Carat"},
+					"D-2": {"item_group": "Diamond - V", "stock_uom": "Carat"},
+				},
+			)
+		)
+		return sr.purity_difference_summary(rows)
+
+	def test_split_by_purity_and_sign(self):
+		summary = self._run(
+			[
+				_row(item_code="M-22", diff_qty=2.0),
+				_row(item_code="F-22", diff_qty=-0.5),
+				_row(item_code="F-22", diff_qty=1.25),
+				_row(item_code="M-24", diff_qty=-3.0),
+				_row(item_code="D-1", diff_qty=0.4),
+				_row(item_code="D-2", diff_qty=-0.1),
+				_row(item_code="M-24", diff_qty=0),  # no difference: ignored
+			]
+		)
+		self.assertEqual(
+			[
+				(
+					r["purity"],
+					r["uom"],
+					r["positive_difference_qty"],
+					r["negative_difference_qty"],
+				)
+				for r in summary
+			],
+			[
+				("22KT", "Gram", 3.25, 0.5),  # metal and finding of one purity together
+				("24KT", "Gram", 0.0, 3.0),
+				(
+					"Diamond - V",
+					"Carat",
+					0.4,
+					0.1,
+				),  # no purity: by item group, never mixed with gram
+			],
+		)
+
+	def test_no_differences_no_rows(self):
+		self.assertEqual(self._run([_row(item_code="M-22", diff_qty=0)]), [])
+
+
+class TestPurityDifferenceWiring(_Base):
+	def test_set_on_save_when_the_field_exists(self):
+		doc = _Doc(
+			meta=_Meta(("custom_purity_difference_summary",)),
+			items=[],
+			custom_stock_comparison=[_row(item_code="M-22", qty=1.0, currenty_qty=3.0)],
+		)
+		summary = [
+			{
+				"purity": "22KT",
+				"uom": "Gram",
+				"positive_difference_qty": 2.0,
+				"negative_difference_qty": 0.0,
+			}
+		]
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		self.stack.enter_context(
+			patch.object(sr, "purity_difference_summary", return_value=summary)
+		)
+		sr.set_reconciliation_summaries(doc)
+		self.assertEqual(doc.custom_purity_difference_summary[0].purity, "22KT")
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 2.0)
+
+	def test_patch_is_registered(self):
+		import os
+
+		root = os.path.join(os.path.dirname(hooks.__file__))
+		with open(os.path.join(root, "patches.txt")) as f:
+			patches = f.read()
+		post = patches.split("[post_model_sync]", 1)[1]
+		self.assertIn(
+			"jewellery_erpnext.patches.add_stock_reconciliation_purity_difference", post
+		)
+		with open(os.path.join(root, "create_test_data.py")) as f:
+			self.assertIn("add_stock_reconciliation_purity_difference", f.read())
+
+
+class TestComparisonWithoutChildren(_Base):
+	def test_no_child_yet_rows_filled_without_a_difference(self):
+		doc = _Doc(
+			meta=_Meta(("custom_stock_comparison", "custom_apply_workflow")),
+			name="MAT-RECO-1",
+			items=[_row(item_code="A", qty=5), _row(item_code="B", qty=2)],
+			custom_stock_comparison=[],
+			custom_apply_workflow=0,
+		)
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		# no Child Stock Reconcilation is looked up: the siteless db stub fails on any query
+		sr.set_reconciliation_summaries(doc)
+		rows = {r.item_code: r for r in doc.custom_stock_comparison}
+		self.assertEqual(
+			{k: r.currenty_qty for k, r in rows.items()}, {"A": 5.0, "B": 2.0}
+		)
+		self.assertEqual(
+			[r.diff_qty for r in rows.values()], [0.0, 0.0]
+		)  # not counted yet
+		self.assertEqual(doc.custom_apply_workflow, 0)
+
+
+class TestNotCountedYet(_Base):
+	"""Save fills this reconciliation's side from Items; a row whose child quantity has not been
+	fetched yet shows no difference, so the site's "Adjust Qty" script (it reads diff_qty, and
+	never clears custom_apply_workflow) does not flag it."""
+
+	def setUp(self):
+		super().setUp()
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+
+	@staticmethod
+	def _doc(comparison, apply_workflow=0, items=None):
+		return _Doc(
+			meta=_Meta(("custom_stock_comparison", "custom_apply_workflow")),
+			name="MAT-RECO-1",
+			items=items if items is not None else [_row(item_code="A", qty=5)],
+			custom_stock_comparison=comparison,
+			custom_apply_workflow=apply_workflow,
+		)
+
+	@staticmethod
+	def _adjust_qty(doc):
+		"""The site's "Adjust Qty" Server Script, with its tolerance of 0 on kggk."""
+		for row in doc.custom_stock_comparison:
+			if abs(flt(row.diff_qty)) > 0:
+				doc.custom_apply_workflow = 1
+
+	def test_save_before_get_child_fills_this_side_without_a_difference(self):
+		doc = self._doc([])
+		sr.set_reconciliation_summaries(doc)
+		self._adjust_qty(doc)
+		(row,) = doc.custom_stock_comparison
+		self.assertEqual(row.currenty_qty, 5.0)  # requirement: filled on Save
+		self.assertEqual(row.qty, 0.0)
+		self.assertFalse(row.child_qty_fetched)
+		self.assertEqual(row.diff_qty, 0.0)  # not counted yet
+		self.assertEqual(doc.custom_apply_workflow, 0)  # direct Submit still possible
+
+	def test_fetched_zero_is_a_real_difference(self):
+		# Get Child found nothing for A: missing in the physical count
+		doc = self._doc(
+			[_row(item_code="A", qty=0.0, currenty_qty=0.0, child_qty_fetched=1)]
+		)
+		sr.set_reconciliation_summaries(doc)
+		self._adjust_qty(doc)
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 5.0)
+		self.assertEqual(doc.custom_apply_workflow, 1)
+
+	def test_a_typed_child_quantity_counts(self):
+		doc = self._doc([_row(item_code="A", qty=3.0, currenty_qty=5.0)])
+		sr.set_reconciliation_summaries(doc)
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 2.0)
+
+	def test_new_item_after_get_child_is_not_counted_yet(self):
+		doc = self._doc(
+			[_row(item_code="A", qty=5.0, currenty_qty=5.0, child_qty_fetched=1)],
+			items=[_row(item_code="A", qty=5), _row(item_code="B", qty=2)],
+		)
+		sr.set_reconciliation_summaries(doc)
+		rows = {r.item_code: r for r in doc.custom_stock_comparison}
+		self.assertEqual(rows["B"].currenty_qty, 2.0)
+		self.assertEqual((rows["A"].diff_qty, rows["B"].diff_qty), (0.0, 0.0))
+
+	def test_a_flag_already_set_is_kept(self):
+		# matching counts after an earlier difference: still goes through approval, as before
+		doc = self._doc(
+			[_row(item_code="A", qty=5.0, currenty_qty=2.0, child_qty_fetched=1)],
+			apply_workflow=1,
+		)
+		sr.set_reconciliation_summaries(doc)  # the whole validate summary step
+		self.assertEqual(
+			doc.custom_stock_comparison[0].diff_qty, 0.0
+		)  # counts match now
+		self.assertEqual(doc.custom_apply_workflow, 1)
+
+	def test_not_counted_yet_rows_stay_out_of_the_totals(self):
+		rows = [
+			_row(item_code="A", qty=0.0, currenty_qty=7.0),  # not counted yet
+			_row(item_code="B", qty=0.0, currenty_qty=3.0, child_qty_fetched=1),
+		]
+		self.assertEqual(sr.difference_summary(rows), (3.0, 0.0))
+
+
+class TestChildQtyFetchedWiring(_Base):
+	def test_field_on_stock_comparison(self):
+		import os
+
+		path = os.path.join(
+			os.path.dirname(hooks.__file__),
+			"jewellery_erpnext",
+			"doctype",
+			"stock_comparison",
+			"stock_comparison.json",
+		)
+		with open(path) as f:
+			meta = json.load(f)
+		field = next(f for f in meta["fields"] if f["fieldname"] == "child_qty_fetched")
+		self.assertEqual((field["fieldtype"], field["hidden"]), ("Check", 1))
+		self.assertIn("child_qty_fetched", meta["field_order"])
+
+	def test_patch_runs_before_the_purity_backfill(self):
+		import os
+
+		with open(os.path.join(os.path.dirname(hooks.__file__), "patches.txt")) as f:
+			post = f.read().split("[post_model_sync]", 1)[1]
+		marker = post.index(
+			"jewellery_erpnext.patches.set_stock_comparison_child_qty_fetched"
+		)
+		backfill = post.index(
+			"jewellery_erpnext.patches.set_stock_reconciliation_purity_difference"
+		)
+		self.assertLess(marker, backfill)
+
+	def test_patch_marks_existing_rows(self):
+		from jewellery_erpnext.patches import (
+			set_stock_comparison_child_qty_fetched as patch_,
+		)
+
+		calls = []
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda name: True,
+					has_column=lambda dt, col: True,
+					set_value=lambda *a, **kw: calls.append((a, kw)),
+				),
+			)
+		)
+		patch_.execute()
+		((args, kwargs),) = calls
+		self.assertEqual(args[0], "Stock Comparison")
+		self.assertEqual(
+			args[1], {"parenttype": "Stock Reconciliation", "child_qty_fetched": 0}
+		)
+		self.assertEqual(args[2:], ("child_qty_fetched", 1))
+		self.assertFalse(kwargs["update_modified"])
+
+
+class TestAlloyNeverUnderAMetalPurity(_Base):
+	def test_alloy_with_a_metal_touch_stays_under_alloy(self):
+		touch = [
+			_row(parent="AL-18", attribute_value="18KT"),
+			_row(parent="G-18", attribute_value="18KT"),
+		]
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll({"Item Variant Attribute": lambda kw: touch}),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				sr,
+				"bulk_map",
+				return_value={
+					"AL-18": {"item_group": "Alloy", "stock_uom": "Gram"},
+					"G-18": {"item_group": "Metal - V", "stock_uom": "Gram"},
+				},
+			)
+		)
+		summary = sr.purity_difference_summary(
+			[
+				_row(item_code="AL-18", diff_qty=1.0),
+				_row(item_code="G-18", diff_qty=2.0),
+			]
+		)
+		self.assertEqual(
+			[(r["purity"], r["positive_difference_qty"]) for r in summary],
+			[("18KT", 2.0), ("Alloy", 1.0)],
+		)
+
+
+class TestPurityDifferenceBackfill(_Base):
+	"""Existing reconciliations (any state) get the Purity-wise Difference from their stored rows."""
+
+	def test_built_from_stored_rows_without_saving(self):
+		from jewellery_erpnext.patches import (
+			set_stock_reconciliation_purity_difference as backfill,
+		)
+
+		inserted, deleted = [], []
+		rows = [
+			_row(parent="MAT-RECO-1", item_code="M-22", qty=8.0, currenty_qty=10.0),
+			_row(parent="MAT-RECO-1", item_code="F-22", qty=3.0, currenty_qty=2.5),
+			_row(parent="MAT-RECO-2", item_code="M-22", qty=1.0, currenty_qty=1.0),
+		]
+
+		class _Inserted(SimpleNamespace):
+			def db_insert(self):
+				inserted.append(vars(self))
+
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda name: True,
+					delete=lambda dt, filters: deleted.append(filters["parent"]),
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_meta", return_value=_Meta((backfill.FIELD,)))
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll(
+					{"Stock Comparison": lambda kw: [frappe._dict(r) for r in rows]}
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_doc", side_effect=lambda d: _Inserted(**d))
+		)
+		self.stack.enter_context(
+			patch.object(
+				backfill,
+				"purity_difference_summary",
+				side_effect=lambda rs: [
+					{
+						"purity": "22KT",
+						"uom": "Gram",
+						"positive_difference_qty": sum(
+							r.diff_qty for r in rs if r.diff_qty > 0
+						),
+						"negative_difference_qty": -sum(
+							r.diff_qty for r in rs if r.diff_qty < 0
+						),
+					}
+				],
+			)
+		)
+		backfill.execute()
+		self.assertEqual(deleted, ["MAT-RECO-1", "MAT-RECO-2"])  # replaced: re-runnable
+		first = inserted[0]
+		self.assertEqual(
+			(first["parent"], first["parentfield"], first["idx"]),
+			("MAT-RECO-1", backfill.FIELD, 1),
+		)
+		self.assertEqual(
+			(first["positive_difference_qty"], first["negative_difference_qty"]),
+			(2.0, 0.5),
+		)
