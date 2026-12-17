@@ -3333,19 +3333,15 @@ class TestPMOMaterialRequestRole(UnitTestCase):
 		self.assertTrue(result)
 		get_all.assert_not_called()
 
-	def test_holder_of_a_listed_role_is_allowed(self):
+	def test_holder_of_a_listed_role_is_refused(self):
+		# System Manager only: a role listed in Jewellery Settings no longer grants it,
+		# and the list is not even read.
 		result, get_all = self._can(
 			["Stock User", "Manufacturing Manager"],
 			allowed_roles=["Manufacturing Manager", "PPC"],
 		)
-		self.assertTrue(result)
-		self.assertEqual(
-			get_all.call_args.kwargs["filters"],
-			{
-				"parenttype": "Jewellery Settings",
-				"parentfield": "pmo_material_request_roles",
-			},
-		)
+		self.assertFalse(result)
+		get_all.assert_not_called()
 
 	def test_user_without_a_listed_role_is_refused(self):
 		result, _get_all = self._can(["Stock User"], allowed_roles=["PPC"])
@@ -3713,12 +3709,13 @@ class TestPMOCreateMaterialRequestFlow(IntegrationTestCase):
 		self.assertNothingPending()
 
 	def test_only_allowed_roles_get_the_button_and_the_endpoint(self):
+		# A role listed in Jewellery Settings no longer grants the button: System Manager only.
 		settings = frappe.get_single("Jewellery Settings")
 		settings.set("pmo_material_request_roles", [{"role": "Manufacturing Manager"}])
 		settings.flags.ignore_mandatory = True
 		settings.save(ignore_permissions=True)
-		allowed = self._make_user("pmo-mr-allowed@example.com", "Manufacturing Manager")
-		refused = self._make_user("pmo-mr-refused@example.com", "Stock User")
+		allowed = self._make_user("pmo-mr-allowed@example.com", "System Manager")
+		refused = self._make_user("pmo-mr-refused@example.com", "Manufacturing Manager")
 
 		self.assertTrue(can_create_pmo_material_request(allowed))
 		self.assertFalse(can_create_pmo_material_request(refused))
@@ -3878,8 +3875,8 @@ class TestPMOMaterialRequestEdgeCases(UnitTestCase):
 		self.assertNotIn("Another change", str(raised))
 
 	def test_jewellery_settings_keeps_the_role_field(self):
-		"""The roles are read from this field; losing it from the DocType JSON (a desk
-		re-export, a bad merge) would leave only System Manager able to use the button."""
+		"""The field stays in the DocType JSON so existing settings still load, though Create
+		Material Request is now System Manager only and no longer reads it."""
 		import json
 
 		path = frappe.get_app_path(
@@ -3898,4 +3895,108 @@ class TestPMOMaterialRequestEdgeCases(UnitTestCase):
 		self.assertIn("pmo_material_request_roles", doctype["field_order"])
 		self.assertEqual(
 			fields["pmo_material_request_section"]["fieldtype"], "Section Break"
+		)
+
+
+class TestPmoItemFields(UnitTestCase):
+	"""StyleBio and Product Size come from the PMO's design Item (item_code)."""
+
+	def test_product_size_is_the_items_product_size_attribute(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order import (
+			get_item_product_size,
+		)
+
+		with patch(f"{PMO_MODULE}.frappe.db.get_value", return_value="13") as get_value:
+			self.assertEqual(get_item_product_size("RI06716-006"), "13")
+		get_value.assert_called_once_with(
+			"Item Variant Attribute",
+			{
+				"parent": "RI06716-006",
+				"parenttype": "Item",
+				"attribute": "Product Size",
+			},
+			"attribute_value",
+		)
+		with patch(f"{PMO_MODULE}.frappe.db.get_value") as get_value:
+			self.assertIsNone(get_item_product_size(None))
+		get_value.assert_not_called()
+
+	def _validate(self, item_code):
+		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order import (
+			ParentManufacturingOrder,
+		)
+
+		doc = frappe._dict(
+			item_code=item_code,
+			flags=frappe._dict(),
+			_validate_diamond_grade_policy=lambda: None,
+			metal_details=lambda: None,
+			is_new=lambda: True,
+		)
+		real_get_value = frappe.db.get_value
+
+		def _get_value(*args, **kwargs):
+			if args[:3] == ("Item", "RI06716-006", "stylebio"):
+				return "YGFRI12052"
+			return real_get_value(*args, **kwargs)
+
+		with (
+			patch(f"{PMO_MODULE}.get_current_mould_id", return_value=None),
+			patch(f"{PMO_MODULE}.frappe.db.get_value", side_effect=_get_value),
+			patch(f"{PMO_MODULE}.get_item_product_size", return_value="13") as size,
+		):
+			ParentManufacturingOrder.validate(doc)
+		return doc, size
+
+	def test_validate_sets_both_from_the_item(self):
+		doc, size = self._validate("RI06716-006")
+		self.assertEqual(doc.stylebio, "YGFRI12052")
+		self.assertEqual(doc.product_size, "13")
+		size.assert_called_once_with("RI06716-006")
+
+	def test_no_item_leaves_stylebio_blank(self):
+		doc, _size = self._validate(None)
+		self.assertIsNone(doc.stylebio)
+
+	def test_the_backfill_patch_fills_only_blanks(self):
+		from jewellery_erpnext.patches import (
+			set_pmo_stylebio_product_size as patch_module,
+		)
+
+		with (
+			patch("frappe.db.has_column", return_value=True),
+			patch("frappe.db.sql") as sql,
+		):
+			patch_module.execute()
+		stylebio_sql, size_sql = (
+			" ".join(c.args[0].split()) for c in sql.call_args_list
+		)
+		self.assertIn("SET pmo.stylebio = item.stylebio", stylebio_sql)
+		self.assertIn("IFNULL(pmo.stylebio, '') = ''", stylebio_sql)
+		self.assertIn("attr.attribute = 'Product Size'", size_sql)
+		self.assertIn("IFNULL(pmo.product_size, '') = ''", size_sql)
+		with (
+			patch("frappe.db.has_column", return_value=False),
+			patch("frappe.db.sql") as sql,
+		):
+			patch_module.execute()
+		sql.assert_not_called()
+
+	def test_the_fields_are_on_the_pmo(self):
+		import json
+		import os
+
+		path = os.path.join(
+			os.path.dirname(__file__), "parent_manufacturing_order.json"
+		)
+		with open(path) as f:
+			doctype = json.load(f)
+		fields = {d["fieldname"]: d for d in doctype["fields"]}
+		self.assertEqual(fields["stylebio"]["fetch_from"], "item_code.stylebio")
+		self.assertTrue(fields["stylebio"]["read_only"])
+		self.assertTrue(fields["product_size"]["read_only"])
+		order = doctype["field_order"]
+		self.assertEqual(
+			order[order.index("mould_id") : order.index("mould_id") + 3],
+			["mould_id", "stylebio", "product_size"],
 		)

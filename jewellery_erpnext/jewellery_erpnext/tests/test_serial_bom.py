@@ -24,6 +24,8 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 			custom_tracking_bom=None,
 			serial_no=serial_no,
 			serial_id_bom=serial_id_bom,
+			# Not a repair raised from a customer's Purchase Order.
+			sales_order_item=None,
 			db_set=lambda field, value: written.__setitem__(field, value),
 		)
 		mock_db = MagicMock()
@@ -48,7 +50,9 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 		self.assertEqual(written.get("serial_id_bom"), "BOM-AS-BUILT")
 
 	def test_a_value_already_equal_is_not_rewritten(self):
-		self.assertNotIn("serial_id_bom", self._run("SN-1", "BOM-FROM-TAG", "BOM-FROM-TAG"))
+		self.assertNotIn(
+			"serial_id_bom", self._run("SN-1", "BOM-FROM-TAG", "BOM-FROM-TAG")
+		)
 
 	def test_the_existing_value_stands_when_the_serial_has_no_bom_of_its_own(self):
 		self.assertNotIn("serial_id_bom", self._run("SN-1", "BOM-EXISTING", None))

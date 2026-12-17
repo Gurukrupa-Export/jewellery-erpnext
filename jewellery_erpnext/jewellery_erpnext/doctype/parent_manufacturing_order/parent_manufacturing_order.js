@@ -127,11 +127,11 @@ frappe.ui.form.on("Parent Manufacturing Order", {
 				);
 			});
 		}
-		// Set by the server's onload: submitted, not on Hold or Closed, and the user holds a
-		// role from Jewellery Settings. The server methods check the role again.
+		// Set by the server's onload: submitted, not on Hold or Closed, Tracking BOM in draft,
+		// and the user is a System Manager (or Administrator). The server checks the role again.
 		if (frm.doc.docstatus == 1 && frm.doc.__onload?.can_create_material_request) {
 			frm.add_custom_button(__("Create Material Request"), () =>
-				create_material_request_for_pending_raw_materials(frm)
+				ask_raw_material_type(frm)
 			);
 		}
 	},
@@ -257,6 +257,61 @@ function create_material_request_for_pending_raw_materials(frm) {
 				frappe.msgprint({
 					title: __("Material Request Created"),
 					message: __("{0} created for the pending raw materials of this PMO.", [links]),
+					indicator: "green",
+				})
+			);
+		},
+	});
+}
+
+// The Raw Material Types the dialog offers. They must match the keys of
+// _RAW_MATERIAL_TYPE_BUCKET in parent_manufacturing_order.py, in the same spelling.
+const RAW_MATERIAL_TYPES = ["Metal", "Diamond", "Gemstone", "Finding"];
+
+// Nothing is created until Submit; closing the dialog creates nothing.
+function ask_raw_material_type(frm) {
+	const dialog = new frappe.ui.Dialog({
+		title: __("Create Material Request"),
+		fields: [
+			{
+				fieldname: "raw_material_type",
+				fieldtype: "Select",
+				label: __("Raw Material Type"),
+				options: ["", ...RAW_MATERIAL_TYPES].join("\n"),
+				reqd: 1,
+			},
+		],
+		primary_action_label: __("Submit"),
+		primary_action(values) {
+			dialog.hide();
+			create_material_request_for_raw_material_type(frm, values.raw_material_type);
+		},
+	});
+	dialog.show();
+}
+
+// The server requests the chosen type at the full BOM qty x PMO qty, even if already
+// requested.
+function create_material_request_for_raw_material_type(frm, raw_material_type) {
+	frappe.call({
+		method: `${PMO_METHOD}.create_pmo_material_request`,
+		args: { pmo_name: frm.doc.name, raw_material_type: raw_material_type },
+		freeze: true,
+		freeze_message: __("Creating Material Request..."),
+		callback: (r) => {
+			if (r.exc) return;
+			const links = (r.message || [])
+				.map((name) => frappe.utils.get_form_link("Material Request", name, true))
+				.join(", ");
+			// Reload first so the PMO already lists the request under Connections, and the
+			// reload cannot clear the message.
+			frm.reload_doc().then(() =>
+				frappe.msgprint({
+					title: __("Material Request Created"),
+					message: __(
+						"{0} created for the {1} raw materials of this PMO's Tracking BOM, at the full BOM quantity.",
+						[links, __(raw_material_type)]
+					),
 					indicator: "green",
 				})
 			);
@@ -439,9 +494,13 @@ function request_message(detail) {
 	const destination = departments.length
 		? frappe.utils.comma_or(departments)
 		: `<b>${__("a Close / Hold Request Department")}</b>`;
+	// MOP Settings > Close Department (Manufacturing Plan & Management when it is empty).
+	const close_department = `<b>${frappe.utils.escape_html(
+		(detail && detail.close_department) || __("the Close Department")
+	)}</b>`;
 	return __(
-		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or Manufacturing Plan & Management (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in Manufacturing Plan & Management with no metal.",
-		[destination]
+		"This Parent Manufacturing Order cannot be closed yet. Send it for a Close request? It stays open: the departments holding its work orders are alerted, its work orders can then be transferred only to {0} or {1} (never to an employee), and no raw material can be transferred to them. Click Close again once they are back in {1} with no metal.",
+		[destination, close_department]
 	);
 }
 
@@ -559,6 +618,12 @@ function ask_close_with_stock(frm, plan, reject) {
 	const stopped = (plan.stopped || []).length
 		? `<p>${__("The Stopped Material Requests {0} are re-opened first.", [plan.stopped.join(", ")])}</p>`
 		: "";
+	const issued = (plan.issued || []).length
+		? `<p>${__(
+				"Material Requests {0} issued stock to work orders, which has already come back by their own entries: their Stock Entries are left as they are and they are only closed.",
+				[plan.issued.join(", ")]
+		  )}</p>`
+		: "";
 	const dialog = new frappe.ui.Dialog({
 		title: __("Close: cancel Stock Entries first"),
 		fields: [
@@ -573,6 +638,7 @@ function ask_close_with_stock(frm, plan, reject) {
 						"Date"
 					)}</th></tr></thead><tbody>${rows}</tbody></table>` +
 					stopped +
+					issued +
 					`<p>${__(
 						"It is on Hold until then. If a cancel fails it stays on Hold with what was done, and Close carries on from there."
 					)}</p>`,

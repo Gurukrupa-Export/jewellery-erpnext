@@ -5,6 +5,7 @@ from erpnext.stock.doctype.batch.batch import get_batch_qty
 from frappe import _
 from frappe.utils import flt, nowtime
 
+from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.jewellery_erpnext.customization.stock.batch_valuation_ledger import (
 	capped_auto_batch_nos,
 )
@@ -14,6 +15,11 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.se
 from jewellery_erpnext.jewellery_erpnext.customization.utils.sample_goods import (
 	get_sample_batches,
 )
+
+#: Batch balances are float sums: 1.09 g + 2.18 g of stock reads 3.2699999999999996, so
+#: converting exactly the 3.27 g on hand was refused as "not available". Allocation totals
+#: are compared within this tolerance -- far below any stock precision -- never exactly.
+_QTY_TOLERANCE = 1e-9
 
 QTY_PRECISION = 3
 
@@ -123,7 +129,7 @@ def update_alloy_betch(self):
 				frappe.throw(
 					_(
 						"The source quantity is not available for the given warehouse. The available quantity is {}.".format(
-							total_qty
+							fmt3(total_qty)
 						)
 					)
 				)
@@ -242,7 +248,7 @@ def update_source_betch(self):
 			_(
 				"Source Batch Details added up to {0}, not the required {1}, so the batches were "
 				"allocated again automatically."
-			).format(flt(entered_qty, 3), flt(required_qty, 3)),
+			).format(fmt3(entered_qty), fmt3(required_qty)),
 			alert=True,
 			indicator="orange",
 		)
@@ -259,9 +265,9 @@ def update_source_betch(self):
 		if regular_only and inventory_type != "Regular Stock":
 			continue
 
-		if total_qty != required_qty:
+		if abs(total_qty - required_qty) > _QTY_TOLERANCE:
 			# If the current batch has more quantity than needed, use the difference
-			if required_qty > remaining_qty + i.qty:
+			if required_qty - (remaining_qty + i.qty) > _QTY_TOLERANCE:
 				qty = i.qty
 				remaining_qty += i.qty
 			else:
@@ -272,7 +278,7 @@ def update_source_betch(self):
 			# Append details to source_batch_details, preserving FIFO order
 			self.append("source_batch_details", {"qty": qty, "batch": i.batch_no})
 
-		if remaining_qty >= required_qty:
+		if remaining_qty >= required_qty - _QTY_TOLERANCE:
 			break  # Stop if we have filled the required quantity
 
 	if not covers_required_qty(total_qty, required_qty):
@@ -283,19 +289,19 @@ def update_source_betch(self):
 				+ _(
 					"Only Regular Stock of {0} can be used. The Regular Stock available in {1} "
 					"is {2}."
-				).format(self.source_item, self.source_warehouse, total_qty)
+				).format(self.source_item, self.source_warehouse, fmt3(total_qty))
 			)
 		if is_finding_target:
 			frappe.throw(
 				_(
 					"Customer stock cannot be converted into a Finding item, so only Regular Stock "
 					"of {0} can be used. The Regular Stock available in {1} is {2}."
-				).format(self.source_item, self.source_warehouse, total_qty)
+				).format(self.source_item, self.source_warehouse, fmt3(total_qty))
 			)
 		frappe.throw(
 			_(
 				"The source quantity is not available for the given warehouse. The available quantity is {}.".format(
-					total_qty
+					fmt3(total_qty)
 				)
 			)
 		)
@@ -345,7 +351,7 @@ def _validate_entered_source_batches(
 			continue
 		if flt(qty, QTY_PRECISION) > flt(available[batch], QTY_PRECISION):
 			errors.append(
-				_("{0}: only {1} is available.").format(label, flt(available[batch], 3))
+				_("{0}: only {1} is available.").format(label, fmt3(available[batch]))
 			)
 		if batch in sample_batches:
 			errors.append(
