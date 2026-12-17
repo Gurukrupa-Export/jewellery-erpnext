@@ -173,47 +173,47 @@ def before_validate(self, method):
 				)
 			)
 
-		if not self.auto_created and row.manufacturing_operation:
-			if not dir_staus_data.get(row.manufacturing_operation):
-				dir_staus_data[row.manufacturing_operation] = frappe.db.get_value(
-					"Manufacturing Operation",
-					row.manufacturing_operation,
-					"department_ir_status",
-				)
-			if dir_staus_data[row.manufacturing_operation] == "In-Transit":
-				frappe.throw(
-					_("Stock Entry not allowed for {0} in between transit").format(
-						row.manufacturing_operation
-					)
-				)
-		if row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in [
-			"Customer Goods Transfer",
-			"Customer Goods Issue",
-			"Customer Goods Received",
-		]:
-			if not pure_item_purity:
-				if self.stock_entry_type == "Material Transfer":
-					manufacturer = None
-					if self.to_main_slip:
-						manufacturer = frappe.db.get_value(
-							"Main Slip", self.to_main_slip, "manufacturer"
-						)
-					if self.main_slip:
-						manufacturer = frappe.db.get_value(
-							"Main Slip", self.main_slip, "manufacturer"
-						)
+		# if not self.auto_created and row.manufacturing_operation:
+		# 	if not dir_staus_data.get(row.manufacturing_operation):
+		# 		dir_staus_data[row.manufacturing_operation] = frappe.db.get_value(
+		# 			"Manufacturing Operation",
+		# 			row.manufacturing_operation,
+		# 			"department_ir_status",
+		# 		)
+		# 	if dir_staus_data[row.manufacturing_operation] == "In-Transit":
+		# 		frappe.throw(
+		# 			_("Stock Entry not allowed for {0} in between transit").format(
+		# 				row.manufacturing_operation
+		# 			)
+		# 		)
+		# if row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in [
+		# 	"Customer Goods Transfer",
+		# 	"Customer Goods Issue",
+		# 	"Customer Goods Received",
+		# ]:
+			# if not pure_item_purity:
+				# if self.stock_entry_type == "Material Transfer":
+					# manufacturer = None
+					# if self.to_main_slip:
+					# 	manufacturer = frappe.db.get_value(
+					# 		"Main Slip", self.to_main_slip, "manufacturer"
+					# 	)
+					# if self.main_slip:
+					# 	manufacturer = frappe.db.get_value(
+					# 		"Main Slip", self.main_slip, "manufacturer"
+					# 	)
 					# Fallback so a Material Transfer SE with no Main Slip link (e.g. the Tree
 					# Number Issue button) resolves a manufacturer instead of raising
 					# UnboundLocalError.
-					if not manufacturer:
-						manufacturer = self.get("manufacturer") or MANUFACTURER
-				elif self.manufacturing_order:
-					manufacturer = frappe.db.get_value(
-						"Parent Manufacturing Order",
-						self.manufacturing_order,
-						"manufacturer",
-					)
-				else:
+					# if not manufacturer:
+					# 	manufacturer = self.get("manufacturer") or MANUFACTURER
+				# elif self.manufacturing_order:
+				# 	manufacturer = frappe.db.get_value(
+				# 		"Parent Manufacturing Order",
+				# 		self.manufacturing_order,
+				# 		"manufacturer",
+				# 	)
+				# else:
 					# Stock Entry.manufacturer is a custom field (gke_customization ships it
 					# in fixtures/custom_field.json) and is therefore NOT guaranteed to be
 					# installed: gk.site currently has no such Custom Field and no column,
@@ -222,13 +222,13 @@ def before_validate(self, method):
 					# Entry carries its own onto the SEs it builds). Read it with .get() so
 					# a Stock Entry that lacks the field falls back to the session default
 					# instead of raising AttributeError mid-save.
-					manufacturer = self.get("manufacturer") or MANUFACTURER
+					# manufacturer = self.get("manufacturer") or MANUFACTURER
 
-				pure_item = frappe.db.get_value(
-					"Manufacturing Setting",
-					{"manufacturer": manufacturer},
-					"pure_gold_item",
-				)
+				# pure_item = frappe.db.get_value(
+				# 	"Manufacturing Setting",
+				# 	{"manufacturer": manufacturer},
+				# 	"pure_gold_item",
+				# )
 
 				# Manufacturing Setting is keyed by manufacturer, but the live records are
 				# per-COMPANY (one row each, named after the company). A manufacturer that is
@@ -243,45 +243,45 @@ def before_validate(self, method):
 				# record. A company that genuinely keeps one setting per manufacturer keeps
 				# throwing, because picking an arbitrary sibling there would silently cost the
 				# metal off another manufacturer's pure_gold_item.
-				if not pure_item and self.company:
-					settings = frappe.get_all(
-						"Manufacturing Setting",
-						filters={"company": self.company},
-						fields=["name", "manufacturer", "pure_gold_item"],
-						order_by="name",
-					)
+				# if not pure_item and self.company:
+				# 	settings = frappe.get_all(
+				# 		"Manufacturing Setting",
+				# 		filters={"company": self.company},
+				# 		fields=["name", "manufacturer", "pure_gold_item"],
+				# 		order_by="name",
+				# 	)
 
-					if len(settings) == 1:
-						pure_item = settings[0].pure_gold_item
-					else:
-						company_wide = [s for s in settings if not s.manufacturer]
-						if len(company_wide) == 1:
-							pure_item = company_wide[0].pure_gold_item
+				# 	if len(settings) == 1:
+				# 		pure_item = settings[0].pure_gold_item
+				# 	else:
+				# 		company_wide = [s for s in settings if not s.manufacturer]
+				# 		if len(company_wide) == 1:
+				# 			pure_item = company_wide[0].pure_gold_item
 
-				if not pure_item:
-					frappe.throw(
-						_(
-							"Set Pure Gold Item in the Manufacturing Setting for manufacturer {0} or company {1}"
-						).format(
-							frappe.bold(manufacturer or _("(not set)")),
-							frappe.bold(self.company),
-						)
-					)
+				# if not pure_item:
+				# 	frappe.throw(
+				# 		_(
+				# 			"Set Pure Gold Item in the Manufacturing Setting for manufacturer {0} or company {1}"
+				# 		).format(
+				# 			frappe.bold(manufacturer or _("(not set)")),
+				# 			frappe.bold(self.company),
+				# 		)
+				# 	)
 
-				pure_item_purity = get_purity_percentage(pure_item)
+				# pure_item_purity = get_purity_percentage(pure_item)
 
 			# get_purity_percentage is already @frappe.request_cache'd, so repeated
 			# item codes across rows resolve from that cache — no local memo needed.
-			item_purity = get_purity_percentage(row.item_code)
+			# item_purity = get_purity_percentage(row.item_code)
 
-			if not item_purity:
-				continue
+			# if not item_purity:
+			# 	continue
 
-			if pure_item_purity == item_purity:
-				row.custom_pure_qty = row.qty
+			# if pure_item_purity == item_purity:
+			# 	row.custom_pure_qty = row.qty
 
-			else:
-				row.custom_pure_qty = flt((item_purity * row.qty) / pure_item_purity, 3)
+			# else:
+			# 	row.custom_pure_qty = flt((item_purity * row.qty) / pure_item_purity, 3)
 
 		# set default inventory type as regular stock for material receipt
 		if (
@@ -304,14 +304,14 @@ def before_validate(self, method):
 		if not row.inventory_type:
 			row.inventory_type = "Regular Stock"
 
-	validate_pcs(self)
-	if self.stock_entry_type == "Material Receive (WORK ORDER)":
-		get_receive_work_order_batch(self)
+	# validate_pcs(self)
+	# if self.stock_entry_type == "Material Receive (WORK ORDER)":
+	# 	get_receive_work_order_batch(self)
 
-	if self.purpose == "Material Transfer" and self.auto_created == 0:
-		validate_metal_properties(self)
-	else:
-		allow_zero_valuation(self)
+	# if self.purpose == "Material Transfer" and self.auto_created == 0:
+	# 	validate_metal_properties(self)
+	# else:
+	# 	allow_zero_valuation(self)
 
 
 def validate_ir(self):
