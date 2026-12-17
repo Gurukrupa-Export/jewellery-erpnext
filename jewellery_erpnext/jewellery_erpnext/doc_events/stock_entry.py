@@ -42,6 +42,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	create_mop_log_for_stock_transfer_to_mo as create_mop_log,
 )
 from jewellery_erpnext.jewellery_erpnext.lock_order import (
+	_mints_new_name,
 	lock_bins,
 	lock_bins_for_rows,
 	lock_items,
@@ -1134,6 +1135,78 @@ def validate_metal_properties(doc):
 		frappe.throw(_("{0}").format(combined_error_msg))
 
 
+def warn_pcs_differs_from_last_receive(self, method=None):
+	"""Warn (never block) when a WORK ORDER transfer sends stones back in with a
+	different count from the Make Receive that just took the same carats out.
+
+	MOP-2612-HST9J8: MAT-STE-112050 took 0.582 ct of D-NT-RO-4-+7.5-8 / I173P
+	back as 23 pcs, and MAT-STE-112051, one minute later, sent the same 0.582 ct
+	in as 18. Nothing said so, and the work order's pcs count stayed 5 short
+	until Make Receive refused the real 23. Transfers are not blocked on pcs
+	(10 Dec decision: users correct counts on the transfer back), so this only
+	shows the earlier count next to the new one.
+	"""
+	if self.get("stock_entry_type") != "Material Transfer (WORK ORDER)":
+		return
+	for row in self.get("items") or []:
+		item_code = row.get("item_code") or ""
+		work_order = row.get("custom_manufacturing_work_order") or self.get(
+			"manufacturing_work_order"
+		)
+		if item_code[:1] not in ("D", "G") or not row.get("batch_no") or not work_order:
+			continue
+		last = frappe.db.sql(
+			"""
+			SELECT l.voucher_no, l.pcs_change
+			FROM `tabMOP Log` l
+			INNER JOIN `tabStock Entry` se ON se.name = l.voucher_no
+			WHERE l.voucher_type = 'Stock Entry'
+			  AND l.is_cancelled = 0
+			  AND l.manufacturing_work_order = %(mwo)s
+			  AND l.item_code = %(item)s
+			  AND l.batch_no = %(batch)s
+			  AND l.qty_change < 0
+			  AND ABS(ABS(l.qty_change) - %(qty)s) <= 0.0005
+			  AND se.docstatus = 1
+			  AND se.stock_entry_type = 'Material Receive (WORK ORDER)'
+			  AND se.name != %(name)s
+			ORDER BY l.creation DESC
+			LIMIT 1
+			""",
+			{
+				"mwo": work_order,
+				"item": item_code,
+				"batch": row.batch_no,
+				"qty": flt(row.get("qty")),
+				"name": self.name or "",
+			},
+			as_dict=True,
+		)
+		if not last or not isinstance(last[0], dict):
+			continue
+		received_pcs = abs(cint(last[0].get("pcs_change")))
+		sending_pcs = cint(row.get("pcs") or 0)
+		if received_pcs != sending_pcs:
+			frappe.msgprint(
+				_(
+					"Row {0} {1} batch {2}: {3} took this {4} ct back as {5} pcs; "
+					"this transfer sends {6}. Check the count before you submit."
+				).format(
+					row.idx,
+					item_code,
+					row.batch_no,
+					last[0].get("voucher_no"),
+					# round(), not flt(x, 3): flt with a precision reads the rounding
+					# method from System Settings, which a validate hook need not do.
+					round(flt(row.get("qty")), 3),
+					received_pcs,
+					sending_pcs,
+				),
+				title=_("Pcs differ from the last receive"),
+				indicator="orange",
+			)
+
+
 def validate_material_request_warehouses(self, method=None):
 	"""A Stock Entry mapped from a Material Request does not own its warehouse routing.
 
@@ -1429,6 +1502,33 @@ def release_material_request_links(self):
 		frappe.db.set_value("Material Request", mr.name, stamps, update_modified=False)
 
 
+# Stock Entry types whose already-saved drafts are submitted from the desk / Submission Queue
+# with nothing later in the same transaction minting another Stock Entry name: no before_submit
+# or on_submit hook of these types creates a Stock Entry (Phase 2 HS-06 audit, 15 Dec 2026; a
+# traced 96-row Material Transfer (DEPARTMENT) submit runs exactly one MAT-STE- statement, the
+# pre-lock itself). For them the shared MAT-STE- pre-lock guards nothing, yet it held the row
+# every other Stock Entry mints from for the whole submit and closed a 1213 cycle with cascades
+# (check_if_latest's gap lock after the draft vs. a cascade already holding MAT-STE-).
+# Allowlist, not a blanket skip: a type is added only after its submit has been traced.
+SKIP_SERIES_PRELOCK_FOR_NAMED_TYPES = frozenset(
+	{
+		"Material Transfer (DEPARTMENT)",
+		"Material Transfer (WORK ORDER)",
+	}
+)
+
+
+def _needs_series_prelock(doc):
+	"""False only for an already-named Stock Entry of an allowlisted type.
+
+	An unnamed doc still mints its name and keeps the pre-lock. A doc named in this same
+	transaction already holds its counter row from insert, so skipping its re-entrant pre-lock
+	changes nothing; a doc named in an earlier transaction never increments the counter again.
+	"""
+	allowlisted = doc.get("stock_entry_type") in SKIP_SERIES_PRELOCK_FOR_NAMED_TYPES
+	return not allowlisted or _mints_new_name(doc)
+
+
 def prelock_bins(self, method=None):
 	"""RULE B (canonical lock order): before ERPNext posts SLEs / updates Bins, acquire a
 	FOR UPDATE lock on every (item_code, warehouse) Bin this Stock Entry will touch, in
@@ -1457,7 +1557,12 @@ def prelock_bins(self, method=None):
 	#     so it will not increment that counter again and nothing is pinned.
 	# Pinning the shared row here for every submit is what made it the dominant 1213 source
 	# in the Sep-2026 production Error Log; sharding is what actually removes the contention.
-	preallocate_series_for_docs(self)
+	#   * An already-named entry of an allowlisted type (SKIP_SERIES_PRELOCK_FOR_NAMED_TYPES)
+	#     skips the series pre-lock even when not sharded: nothing in its submit mints a
+	#     Stock Entry, so there is no nested getseries() for the pre-lock to cover. The Bin
+	#     locks below are unchanged.
+	if _needs_series_prelock(self):
+		preallocate_series_for_docs(self)
 	# Supplier metal limit (supplier_metal_limit.lock_supplier_limits, the hook before this one):
 	# the limited suppliers' existing metal Bins join THIS sorted batch, so the limit check reads
 	# them under lock without a second, out-of-order Bin acquisition (RULE B).
@@ -2521,18 +2626,18 @@ def convert_metal_purity(from_item: dict, to_item: dict, s_warehouse, t_warehous
 @frappe.whitelist()
 def make_mr_on_return(source_name, target_doc=None):
 	def set_missing_values(source, target):
-		itm_batch = []
-		dict = {}
-		for i in source.items:
-			dict.update(
-				{
-					"item": i.item_code,
-					"batch": i.batch_no,
-					"serial": i.serial_no,
-					"idx": i.idx,
-				}
-			)
-			itm_batch.append(dict)
+		# One NEW dict per source row. This used to update and append a single shared
+		# dict (named `dict`, shadowing the builtin), so every entry carried the LAST
+		# row's values and only that row's batch/serial reached the Material Request.
+		itm_batch = [
+			{
+				"item": i.item_code,
+				"batch": i.batch_no,
+				"serial": i.serial_no,
+				"idx": i.idx,
+			}
+			for i in source.items
+		]
 
 		for itm in target.items:
 			for b in itm_batch:

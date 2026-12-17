@@ -185,10 +185,10 @@ def _load_declared_custom_fields():
 	"""Map (dt, fieldname) -> field def, read from this app's custom_fields/*.json."""
 	declared = {}
 	path = os.path.join(os.path.dirname(__file__), "jewellery_erpnext", "custom_fields")
-	for file in os.listdir(path):
-		if not file.endswith(".json"):
+	for filename in os.listdir(path):
+		if not filename.endswith(".json"):
 			continue
-		with open(os.path.join(path, file)) as f:
+		with open(os.path.join(path, filename)) as f:
 			data = json.load(f)
 		for dt, fields in data.items():
 			for df in fields:

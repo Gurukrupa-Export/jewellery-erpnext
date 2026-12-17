@@ -3049,6 +3049,24 @@ def create_test_data():
 
 			_ensure_stock_reconciliation_summary_fields()
 
+			from jewellery_erpnext.patches.stock_reconciliation_employee_raw_material import (
+				execute as _stock_reconciliation_employee_raw_material,
+			)
+
+			_stock_reconciliation_employee_raw_material()
+
+			from jewellery_erpnext.patches.stock_reconciliation_item_code_optional_for_work_orders import (
+				execute as _stock_reconciliation_item_code_optional_for_work_orders,
+			)
+
+			_stock_reconciliation_item_code_optional_for_work_orders()
+
+			from jewellery_erpnext.patches.set_child_stock_reconcilation_status import (
+				execute as _set_child_stock_reconcilation_status,
+			)
+
+			_set_child_stock_reconcilation_status()
+
 			from jewellery_erpnext.patches.add_mr_is_free_item_field import (
 				execute as _ensure_mr_is_free_item_field,
 			)
@@ -3162,6 +3180,18 @@ def create_test_data():
 			)
 
 			refinery_flow_fields()
+
+			from jewellery_erpnext.patches.add_gk_refining_receipt_fields import (
+				execute as gk_refining_receipt_fields,
+			)
+
+			gk_refining_receipt_fields()
+
+			from jewellery_erpnext.patches.add_refinery_work_order_fields import (
+				execute as refinery_work_order_fields,
+			)
+
+			refinery_work_order_fields()
 
 			# Serial No.custom_order_type is NOT in the git_action_v16 fixtures, so — like
 			# the other custom-field patches above — it must be provisioned here for

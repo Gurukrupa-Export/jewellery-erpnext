@@ -49,6 +49,7 @@ from jewellery_erpnext.refining.constants import BATCH_TYPE_UNUSED
 from jewellery_erpnext.utils import (
 	carat_to_gram,
 	clamp_negative_balance,
+	get_doc_values,
 	set_values_in_bulk,
 	update_existing,
 )
@@ -592,6 +593,12 @@ class ManufacturingOperation(Document):
 
 	@frappe.whitelist()
 	def create_fg(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+			refuse_refinery_mwo,
+		)
+
+		# A Refinery Work Order carries refinery material, never a finished good.
+		refuse_refinery_mwo(self.manufacturing_work_order, _("Finished Goods"))
 		se_name, _fg_serial = create_manufacturing_entry(self)
 		pmo = frappe.db.get_value(
 			"Manufacturing Work Order",
@@ -1033,8 +1040,8 @@ def create_manufacturing_entry(doc, row_data, mo_data=None):
 	if not pmo_det.qty:
 		frappe.throw(f"{pmo_det.name} : Have {pmo_det.qty} Cannot Create Stock Entry")
 
-	get_item_doc = frappe.get_doc("Item", pmo_det.item_code)
-	if get_item_doc.has_serial_no == 0:
+	# A missing Item reads as falsy, so it still fails here as it did under get_doc.
+	if not frappe.get_cached_value("Item", pmo_det.item_code, "has_serial_no"):
 		frappe.throw(
 			f"The Item {pmo_det.name} does not have Serial No plese check item master"
 		)
@@ -2172,6 +2179,7 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 	if new_bom.customer and not gemstone_price_list_type:
 		frappe.throw(_("Gemstone Price list type not mentioned into customer"))
 
+	se_qty_pcs_totals = {}
 	for item in data:
 		item_row = frappe.get_doc("Item", item["item_code"])
 		# Robust category detection consistent with PMO and SNC
@@ -2220,15 +2228,20 @@ def create_finished_goods_bom(self, se_name, mo_data, total_time=0):
 					if attribute.attribute_value.startswith("+"):
 						row["weight_per_pcs"] = weight_per_pcs
 					elif "MM" in attribute.attribute_value:
-						stock_entry_details = frappe.db.sql(
-							"""
-							SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
-							FROM `tabStock Entry Detail`
-							WHERE parent = %s
-						""",
-							(item.get("parent")),
-							as_dict=True,
-						)
+						# Every diamond row of the same Stock Entry needs the same totals: sum
+						# them once per parent instead of once per row.
+						se_parent = item.get("parent")
+						if se_parent not in se_qty_pcs_totals:
+							se_qty_pcs_totals[se_parent] = frappe.db.sql(
+								"""
+								SELECT SUM(qty) AS total_qty, SUM(pcs) AS total_pcs
+								FROM `tabStock Entry Detail`
+								WHERE parent = %s
+							""",
+								(se_parent),
+								as_dict=True,
+							)
+						stock_entry_details = se_qty_pcs_totals[se_parent]
 						# SQL SUM() returns NULL (-> None) when no detail rows match; flt() keeps
 						# the division operands numeric so None/None can't raise TypeError.
 						row["total_qty"] = (
@@ -3983,9 +3996,13 @@ def finish_other_tagging_operations(doc, pmo):
 		)
 	).run(as_dict=True)  # name
 
-	for mop in mop_data:
+	# One UPDATE for all of them instead of one per operation.
+	if mop_data:
 		frappe.db.set_value(
-			"Manufacturing Operation", mop.manufacturing_operation, "status", "Finished"
+			"Manufacturing Operation",
+			{"name": ["in", [mop.manufacturing_operation for mop in mop_data]]},
+			"status",
+			"Finished",
 		)
 
 
@@ -4106,6 +4123,17 @@ def get_linked_stock_entries_for_serial_number_creator(
 @frappe.whitelist()
 def get_linked_stock_entries(mwo, department):
 	require_doc_perm("Manufacturing Work Order", mwo)
+
+	from jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility import (
+		get_viewer_departments,
+		is_viewer_only,
+	)
+
+	# A Department Voucher Viewer may only list stock entries of their own department.
+	if is_viewer_only("Stock Entry"):
+		company = frappe.db.get_value("Manufacturing Work Order", mwo, "company")
+		if not department or get_viewer_departments().get(company) != department:
+			return
 	target_wh = frappe.db.get_value(
 		"Warehouse", {"disabled": 0, "department": department}
 	)
@@ -4251,7 +4279,11 @@ def get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
 
 
 def _get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None):
-	mo = frappe.get_doc("Manufacturing Operation", manufacturing_operation)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		manufacturing_operation,
+		["department", "manufacturing_work_order"],
+	)
 
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
@@ -4515,10 +4547,21 @@ def _get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None)
 		out: dict = {}
 		clean_total = 0
 		lossy = []
+		# The server (create_mr_wo_stock_entry) refuses more pcs than the MOP Log
+		# batch balance whenever that balance is positive. A transfer typed with
+		# the wrong count leaves the balance below the transfer's own pcs:
+		# MOP-2612-HST9J8 sent 0.582 ct back in as 18 pcs after it left as 23,
+		# so the balance read 18 while the last transfer said 23, and the popup
+		# offered 23 that the server then rejected. Untouched lines therefore
+		# share the positive balance too, never more than it in total.
+		clean_cap = cint(balance_pcs) if cint(balance_pcs) > 0 else None
 		for tok, rem in lines:
 			t = matched.get(tok)
 			if t and abs(flt(t["qty_change"]) - flt(rem)) <= tolerance:
-				out[tok] = cint(t["pcs_change"])
+				pcs = cint(t["pcs_change"])
+				if clean_cap is not None:
+					pcs = max(0, min(pcs, clean_cap - clean_total))
+				out[tok] = pcs
 				clean_total += out[tok]
 			else:
 				lossy.append((tok, t))
@@ -4540,11 +4583,23 @@ def _get_make_receive_entry_rows(manufacturing_operation, target_warehouse=None)
 		balance_pcs = (
 			cint(bal_row.get("pcs_after_transaction_batch_based")) if bal_row else 0
 		)
-		pcs_by_token.update(
-			_allocate_key_pcs(
-				lines, transfer_by_key.get(key) or [], balance_pcs, is_pcs_item
-			)
+		allocated = _allocate_key_pcs(
+			lines, transfer_by_key.get(key) or [], balance_pcs, is_pcs_item
 		)
+		# When these lines hold all the batch's carats, receiving them all must
+		# receive the whole count (create_mr_wo_stock_entry refuses anything
+		# else). Transfer rows can carry fewer pcs than the count -- dummy
+		# MOP-2610-JSX5XZ read 5 against a 4-pc transfer after a receive left
+		# 1 pc behind -- so the rest goes to the largest line; otherwise the
+		# dialog, which caps each line at its offered pcs, could never reach it.
+		if is_pcs_item and balance_pcs > 0 and lines and bal_row:
+			lines_qty = sum(flt(rem) for _tok, rem in lines)
+			batch_qty = flt(bal_row.get("qty_after_transaction_batch_based"))
+			left = balance_pcs - sum(allocated.values())
+			if left > 0 and lines_qty >= batch_qty - tolerance:
+				largest = max(lines, key=lambda line: flt(line[1]))[0]
+				allocated[largest] = allocated.get(largest, 0) + left
+		pcs_by_token.update(allocated)
 
 	rows = []
 	skipped = []
@@ -4763,7 +4818,9 @@ def _receive_tolerance(precision=None):
 	intentional.
 	"""
 	if precision is None:
-		precision = cint(frappe.db.get_single_value("System Settings", "float_precision"))
+		precision = cint(
+			frappe.db.get_single_value("System Settings", "float_precision")
+		)
 	return 0.5 * 10**-precision if precision else 0.0001
 
 
@@ -4954,7 +5011,17 @@ def _create_mr_wo_stock_entry(
 	if not mo_name:
 		frappe.throw(_("Manufacturing Operation is required"))
 
-	mo = frappe.get_doc("Manufacturing Operation", mo_name)
+	mo = get_doc_values(
+		"Manufacturing Operation",
+		mo_name,
+		[
+			"name",
+			"status",
+			"department",
+			"manufacturing_order",
+			"manufacturing_work_order",
+		],
+	)
 	if not mo.manufacturing_work_order:
 		frappe.throw(_("Manufacturing Work Order is required for Make Receive Entry"))
 	if mo.status == "Finished":
@@ -5015,6 +5082,16 @@ def _create_mr_wo_stock_entry(
 	validated_rows = []
 	# sre_actions: list of dicts describing what to do with each SRE post-submit.
 	sre_actions = []
+	# PCS and qty asked for in THIS receive, per D/G (item, batch), with the rows
+	# that asked and the batch's MOP Log count and carats. Two rules use it:
+	# - the pcs total may not exceed the count. Each row's own check compares it
+	#   with the batch's whole count, so two rows of one batch could together take
+	#   more: MOP-2612-HST9J8's MAT-STE-112057 took 23 + 5 against 23 and left the
+	#   count at -5;
+	# - receiving all the carats must receive all the pcs. Otherwise stones stay
+	#   on the count with no carats and the next transfer over-counts: dummy
+	#   MOP-2610-JSX5XZ's MAT-STE-75259 took all 0.35 ct as 3 of 4 pcs.
+	pcs_requested: dict = {}
 	for row in se_data.get("receive_items"):
 		sre_name = row.get("stock_reservation_entry")
 		if not sre_name:
@@ -5212,6 +5289,32 @@ def _create_mr_wo_stock_entry(
 						ctx["available_pcs"],
 					)
 				)
+			asked = pcs_requested.setdefault(
+				(sre.item_code, batch_no),
+				{
+					"pcs": 0,
+					"qty": 0.0,
+					"rows": [],
+					"count": cint(ctx["available_pcs"]),
+					"carats": flt(ctx["mop_log_balance_qty"]),
+				},
+			)
+			asked["pcs"] += req_pcs
+			asked["qty"] += req_qty
+			asked["rows"].append(str(row.get("idx") or "?"))
+			if ctx["available_pcs"] and asked["pcs"] > ctx["available_pcs"]:
+				frappe.throw(
+					_(
+						"Rows {0} item {1} batch {2}: Receive PCS {3} in this entry "
+						"exceeds MOP available PCS {4}"
+					).format(
+						", ".join(asked["rows"]),
+						sre.item_code,
+						batch_no,
+						asked["pcs"],
+						ctx["available_pcs"],
+					)
+				)
 
 		# The SRE row being received IS the physical location of this material,
 		# so the source warehouse is read straight off it — exactly what
@@ -5274,6 +5377,30 @@ def _create_mr_wo_stock_entry(
 				"full": full,
 			}
 		)
+
+	# All the carats of a batch received -> all its pcs must be received. Checked
+	# after every row is in, since the carats can arrive over several rows. A
+	# count of 0 or below carries no pcs signal and stays unchecked, as above.
+	for (item_code, batch_no), asked in pcs_requested.items():
+		if (
+			asked["count"] > 0
+			and asked["carats"] > tolerance
+			and asked["qty"] >= asked["carats"] - tolerance
+			and asked["pcs"] != asked["count"]
+		):
+			frappe.throw(
+				_(
+					"Rows {0} item {1} batch {2}: receiving all {3} ct must receive "
+					"all {4} pcs (entered {5}). If the count is wrong, correct it first."
+				).format(
+					", ".join(asked["rows"]),
+					item_code,
+					batch_no,
+					round(asked["carats"], precision),
+					asked["count"],
+					asked["pcs"],
+				)
+			)
 
 	# Each row now carries the warehouse of its OWN reservation, so the rows of
 	# one receive can legitimately span warehouses. The header default only
@@ -5507,6 +5634,7 @@ def create_scrap_wo_stock_entry(se_data, request_id=None):
 	# a retry over SREs the receive no longer depends on — the repack does its own
 	# resolution against the SE's ACTUAL rows and blocks there if a target is missing.
 	if not _existing_receive_se(se_data.get("manufacturing_operation"), request_id):
+		_refuse_customer_finding_batches(se_data)
 		_preflight_unused_loose_targets(se_data)
 
 	# Take both naming counters this action mints, the receive's and the Repack's, before
@@ -5580,6 +5708,89 @@ def _preflight_unused_loose_targets(se_data):
 		probe = _probe_unused_loose_item(item_code)
 		if probe.status not in (UNUSED_OK, UNUSED_OUT_OF_SCOPE):
 			frappe.throw(probe.message, title=probe.title)
+
+
+def _refuse_customer_finding_batches(se_data):
+	"""A customer's finding cannot be received back as unused/loose material.
+
+	Findings the customer supplies (the subcontracting rows of a Hybrid order) stay the
+	customer's: they are not taken back into unused/loose stock under any ownership. Every
+	requested finding row is checked against the batch the receive would actually take -
+	the reserved Serial and Batch Entry when there is one, as ``create_mr_wo_stock_entry``
+	reads it - and the whole receive is refused, before any stock moves, if one is
+	customer-owned. Metal and every other family are unaffected.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership import (
+		resolve_batch_ownership,
+	)
+
+	rows = [
+		row
+		for row in (se_data.get("receive_items") or [])
+		if row.get("stock_reservation_entry") and flt(row.get("qty")) > 0
+	]
+	if not rows:
+		return
+
+	sre_items = dict(
+		frappe.get_all(
+			"Stock Reservation Entry",
+			filters={"name": ["in", list({row["stock_reservation_entry"] for row in rows})]},
+			fields=["name", "item_code"],
+			as_list=True,
+		)
+	)
+	findings = {
+		name
+		for name, variant_of in frappe.get_all(
+			"Item",
+			filters={"name": ["in", list(set(sre_items.values()))]},
+			fields=["name", "variant_of"],
+			as_list=True,
+		)
+		if UNUSED_SOURCE_FAMILY.get(variant_of) == "finding"
+	}
+	if not findings:
+		return
+
+	blocked = []
+	for row in rows:
+		item_code = sre_items.get(row["stock_reservation_entry"])
+		if item_code not in findings:
+			continue
+		batch_no = row.get("batch_no")
+		if row.get("stock_reservation_entry_detail"):
+			batch_no = (
+				frappe.db.get_value(
+					"Serial and Batch Entry", row["stock_reservation_entry_detail"], "batch_no"
+				)
+				or batch_no
+			)
+		inventory_type, customer = resolve_batch_ownership(
+			frappe._dict(
+				item_code=item_code,
+				batch_no=batch_no,
+				inventory_type=row.get("inventory_type"),
+				customer=row.get("customer"),
+			)
+		)
+		if inventory_type in ("Customer Goods", "Customer Stock"):
+			blocked.append((item_code, batch_no, customer))
+
+	if blocked:
+		frappe.throw(
+			_(
+				"Customer findings cannot be received as unused/loose material:<br>{0}"
+			).format(
+				"<br>".join(
+					_("{0} batch {1} belongs to customer {2}").format(
+						frappe.bold(item_code), frappe.bold(batch_no or "-"), frappe.bold(customer)
+					)
+					for item_code, batch_no, customer in blocked
+				)
+			),
+			title=_("Customer Finding"),
+		)
 
 
 #: Source item template -> the FAMILY whose unused/loose material template its returns

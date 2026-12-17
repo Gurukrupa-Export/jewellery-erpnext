@@ -316,7 +316,9 @@ class TestAddItemAttributes(IntegrationTestCase):
 		self.assertEqual(doc.attributes, [])
 
 	def test_fetches_metadata_once_per_attribute(self):
-		with patch.object(item_events.frappe.db, "get_value", return_value=None) as lookup:
+		with patch.object(
+			item_events.frappe.db, "get_value", return_value=None
+		) as lookup:
 			item_events.add_item_attributes(
 				_item(has_variants=1, subcategory="Necklace", attributes=[])
 			)
@@ -1011,7 +1013,9 @@ class TestDateCodeHelpers(IntegrationTestCase):
 		for year, expected_code in expected_codes.items():
 			with self.subTest(year=year):
 				mock_dt = SimpleNamespace()
-				mock_dt.datetime = SimpleNamespace(now=lambda: SimpleNamespace(year=MockYear(year)))
+				mock_dt.datetime = SimpleNamespace(
+					now=lambda: SimpleNamespace(year=MockYear(year))
+				)
 				with patch.object(item_events, "datetime", mock_dt):
 					self.assertEqual(item_events.get_year_code(), expected_code)
 
@@ -1039,7 +1043,9 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 			wax_to_gold_22=13.0,
 			wax_to_silver=14.0,
 		)
-		get_doc = patch.object(item_events.frappe, "get_doc", return_value=settings)
+		get_doc = patch.object(
+			item_events.frappe, "get_cached_doc", return_value=settings
+		)
 		get_doc.start()
 		self.addCleanup(get_doc.stop)
 
@@ -1088,19 +1094,31 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 
 	def test_zero_cad_to_rpt_ratio_raises_validation_error(self):
 		"""Missing conversion settings produce an actionable validation error."""
-		settings = SimpleNamespace(cad_to_rpt=0, rpt_to_wax=2.0,
-			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
-			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		settings = SimpleNamespace(
+			cad_to_rpt=0,
+			rpt_to_wax=2.0,
+			wax_to_gold_10=10.0,
+			wax_to_gold_14=11.0,
+			wax_to_gold_18=12.0,
+			wax_to_gold_22=13.0,
+			wax_to_silver=14.0,
+		)
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(frappe.ValidationError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
 	def test_zero_rpt_to_wax_ratio_raises_validation_error(self):
 		"""Missing conversion settings produce an actionable validation error."""
-		settings = SimpleNamespace(cad_to_rpt=5.0, rpt_to_wax=0,
-			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
-			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		settings = SimpleNamespace(
+			cad_to_rpt=5.0,
+			rpt_to_wax=0,
+			wax_to_gold_10=10.0,
+			wax_to_gold_14=11.0,
+			wax_to_gold_18=12.0,
+			wax_to_gold_22=13.0,
+			wax_to_silver=14.0,
+		)
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(frappe.ValidationError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 

@@ -4288,6 +4288,11 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				),
 				patch.object(
 					guard,
+					"outstanding_department_issue_drafts",
+					side_effect=_rec(calls, "read department drafts", result=[]),
+				),
+				patch.object(
+					guard,
 					"_refuse_if_snapshot_older",
 					side_effect=_rec(calls, "snapshot check"),
 				),
@@ -4345,6 +4350,7 @@ class TestEmployeeIRCurrentOperationWiring(IntegrationTestCase):
 				("lock work orders", ["MWO-1"]),
 				"read family",
 				"read drafts",
+				"read department drafts",
 				"snapshot check",
 				"mint next operation",
 			],

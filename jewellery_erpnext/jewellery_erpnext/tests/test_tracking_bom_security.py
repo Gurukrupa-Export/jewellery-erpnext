@@ -359,12 +359,13 @@ class TestUpdateBomDetailAuthorization(IntegrationTestCase):
 		allowed = frappe.allowed_http_methods_for_whitelisted_func.get(
 			q_events.update_bom_detail
 		)
+		# Newer Frappe stores the verbs as a tuple, older as a list.
 		self.assertEqual(
-			allowed, ["POST"], "update_bom_detail must be POST-only (CSRF)"
+			list(allowed), ["POST"], "update_bom_detail must be POST-only (CSRF)"
 		)
 
 	def test_tracking_bom_endpoint_is_also_post_only(self):
 		allowed = frappe.allowed_http_methods_for_whitelisted_func.get(
 			update_tracking_bom_detail
 		)
-		self.assertEqual(allowed, ["POST"])
+		self.assertEqual(list(allowed), ["POST"])
