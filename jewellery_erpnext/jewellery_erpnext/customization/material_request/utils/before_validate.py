@@ -4,14 +4,17 @@ from frappe.utils import flt
 
 from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
 	get_purity_percentage,
+	skip_pure_gold_calculation,
 )
 
 
 def update_pure_qty(self):
 	self.custom_total_quantity = 0
 	pure_item_purity = None
+	# Company."Calculate Pure Gold Qty" unticked -> metal rows skip the Pure Gold Item lookup.
+	skip_pure_gold = skip_pure_gold_calculation(self.company)
 	for row in self.items:
-		if row.custom_variant_of in ["M", "F"] and self.custom_transfer_type != 'Transfer To Branch':
+		if not skip_pure_gold and row.custom_variant_of in ["M", "F"] and self.custom_transfer_type != 'Transfer To Branch':
 
 			if not pure_item_purity:
 				# pure_item = frappe.db.get_value("Manufacturing Setting", self.company, "pure_gold_item")

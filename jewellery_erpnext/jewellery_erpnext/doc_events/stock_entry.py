@@ -19,6 +19,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.up
 )
 from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
 	get_purity_percentage,
+	skip_pure_gold_calculation,
 )
 from jewellery_erpnext.utils import get_item_from_attribute, get_variant_of_item, update_existing, group_aggregate_with_concat
 
@@ -33,16 +34,8 @@ def before_validate(self, method):
 
 	pure_item_purity = None
 
-	# Company."Calculate Pure Gold Qty" (default on). A company that does not
-	# manufacture (e.g. a hallmarking centre) unticks it, so its metal rows skip the
-	# Manufacturing Setting Pure Gold Item lookup instead of blocking the save.
-	# A missing field (before migrate) reads as None and keeps the old behaviour.
-	calc_pure_gold = (
-		frappe.get_cached_value("Company", self.company, "custom_calculate_pure_gold_qty")
-		if self.company
-		else None
-	)
-	skip_pure_gold = calc_pure_gold is not None and not cint(calc_pure_gold)
+	# Company."Calculate Pure Gold Qty" unticked -> metal rows skip the Pure Gold Item lookup.
+	skip_pure_gold = skip_pure_gold_calculation(self.company)
 
 	dir_staus_data = frappe._dict()
 
