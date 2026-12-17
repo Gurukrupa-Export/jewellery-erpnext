@@ -2,6 +2,14 @@
 // For license information, please see license.txt
 
 frappe.ui.form.on("Child Stock Reconcilation", {
+	setup(frm) {
+		// Only the Stock Reconciliations in Draft, of this child's department.
+		frm.set_query("stock_reconcillation", () => ({
+			query: "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.draft_stock_reconciliation_query",
+			filters: { department: frm.doc.department || "" },
+		}));
+	},
+
 	stock_reconcillation(frm) {
 		//     if(frm.doc.previous_child_stock_reconciliation==0){
 		//         {frm.doc.items.forEach(function(item) {
@@ -42,6 +50,24 @@ frappe.ui.form.on("Child Stock Reconcilation", {
 				});
 				frm.refresh_field("previous_child_stock");
 			},
+		});
+	},
+});
+
+// While its Stock Reconciliation waits for approval the rows are fixed (the server refuses a change:
+// ChildStockReconcilation.before_validate). The scan fields add rows (DB Client Script
+// "Child Stock Reconcilation"), so they are locked too. Header fields stay editable.
+const CHILD_SR_APPROVAL_STATE = "Send For Approval";
+const CHILD_SR_ROW_FIELDS = ["items", "scan_barcode", "scan_barcode_manufacturing_work_order"];
+
+frappe.ui.form.on("Child Stock Reconcilation", {
+	refresh(frm) {
+		const locked =
+			frm.doc.docstatus === 0 && frm.doc.stock_reconciliation_status === CHILD_SR_APPROVAL_STATE;
+		CHILD_SR_ROW_FIELDS.forEach((fieldname) => {
+			if (!frm.fields_dict[fieldname]) return;
+			const base = frappe.meta.get_docfield(frm.doctype, fieldname);
+			frm.set_df_property(fieldname, "read_only", locked ? 1 : cint(base?.read_only));
 		});
 	},
 });

@@ -237,7 +237,7 @@ def reconcile_pe_with_inter_branch_jv(args=None, reconcile_type=None):
 					"Comment", "❌ Cancelled due to failed reconciliation."
 				)
 		except Exception:
-			pass
+			_report_jv_cancel_failure(pe_doc, args.pe_jv_name, "PE")
 
 		# Cancel SI JV
 		try:
@@ -249,7 +249,22 @@ def reconcile_pe_with_inter_branch_jv(args=None, reconcile_type=None):
 					"❌ Cancelled due to linked PE JV reconciliation failure.",
 				)
 		except Exception:
-			pass
+			_report_jv_cancel_failure(pe_doc, args.si_jv_name, "SI")
+
+
+def _report_jv_cancel_failure(pe_doc, jv_name, label):
+	"""A Journal Entry could not be cancelled after a failed reconciliation: log it and
+	say so on the Payment Entry, instead of silently leaving it submitted. Does not
+	raise -- this runs inside the reconciliation-failure handler."""
+	error_log = frappe.log_error(
+		title=f"Inter Branch: {label} Journal Entry cancel failed",
+		message=frappe.get_traceback(),
+	)
+	pe_doc.add_comment(
+		"Comment",
+		f"""⚠️ {label} Journal Entry {jv_name} could not be cancelled and is still submitted.
+		Error Log Reference: {get_link_to_form(error_log.doctype, error_log.name)}""",
+	)
 
 
 def get_branch_account(branch_name):

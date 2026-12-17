@@ -100,6 +100,9 @@ class TestPMOMetalPurity(UnitTestCase):
 		self.enterContext(
 			patch.object(pmo_mod, "get_current_mould_id", return_value=None)
 		)
+		self.enterContext(
+			patch.object(pmo_mod, "get_item_product_size", return_value=None)
+		)
 		self.enterContext(patch.object(pmo_mod, "validate_mfg_date"))
 		self.enterContext(patch.object(pmo_mod, "update_parent_details"))
 		self.enterContext(patch.object(pmo_mod.frappe.db, "sql"))
@@ -107,6 +110,9 @@ class TestPMOMetalPurity(UnitTestCase):
 	def _get_value(self, doctype, filters, fieldname=None, **kwargs):
 		if doctype == "Manufacturing Setting":
 			return frappe._dict()
+		# validate also shows the Item's StyleBio on the PMO; not part of purity.
+		if doctype == "Item" and fieldname == "stylebio":
+			return None
 		self.assertEqual(doctype, "Metal Criteria")
 		self.criteria_queries.append(filters.copy())
 		for row in self.criteria:

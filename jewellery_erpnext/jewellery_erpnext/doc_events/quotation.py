@@ -3,7 +3,7 @@ from io import BytesIO
 
 import frappe
 from frappe import _
-from frappe.utils import flt
+from frappe.utils import flt, get_datetime
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
@@ -166,11 +166,74 @@ def sync_quotation_tax_rate_with_item(self):
 			tax.rate = flt(template_rates[tax.account_head], tax.precision("rate"))
 
 
+def _unserialised_finished_items(rows):
+	"""``{row idx: message}`` for finished-piece items that cannot get a serial number later.
+
+	A Quotation row's item becomes a serialised finished piece: the Serial Number Creator makes
+	its serial at the end of manufacturing. An item with Maintain Stock or Has Serial No off
+	fails only there, weeks later, and by then the submitted Quotation and Sales Order lock both
+	fields (ERPNext refuses the change once submitted transactions exist). RI15330-001 reached
+	KGGK-SO-26-00615 like that: a sync retry re-saved its template on KGGK, and Item Variant
+	Settings copied the template's 0/0 onto the variant.
+
+	Templates and batch-tracked items (findings, metal) are not finished pieces and are skipped.
+	One query for all the rows' items.
+	"""
+	item_codes = list({row.item_code for row in rows if row.get("item_code")})
+	if not item_codes:
+		return {}
+
+	items = {
+		d.name: d
+		for d in frappe.get_all(
+			"Item",
+			filters={"name": ["in", item_codes]},
+			fields=["name", "has_variants", "has_batch_no", "is_stock_item", "has_serial_no"],
+		)
+	}
+
+	messages = {}
+	for row in rows:
+		item = items.get(row.get("item_code"))
+		if not item or item.has_variants or item.has_batch_no:
+			continue
+		missing = [
+			label
+			for fieldname, label in (
+				("is_stock_item", _("Maintain Stock")),
+				("has_serial_no", _("Has Serial No")),
+			)
+			if not item.get(fieldname)
+		]
+		if missing:
+			messages[row.idx] = _("Row #{0}: Item {1} has {2} turned off.").format(
+				row.idx, frappe.bold(item.name), _(" and ").join(missing)
+			)
+	return messages
+
+
+def validate_finished_items_stock_and_serial(self):
+	"""Refuse Tracking BOM creation while a finished-piece item is not stock and serialised."""
+	messages = _unserialised_finished_items(self.items)
+	if messages:
+		frappe.throw(
+			"<br>".join(messages.values())
+			+ "<br><br>"
+			+ _(
+				"A finished piece needs both Maintain Stock and Has Serial No, or the Serial "
+				"Number Creator cannot make its serial number. Ask the item master team to enable "
+				"them on the Item, then create the Tracking BOMs again."
+			),
+			title=_("Item Not Set Up for Serial Numbers"),
+		)
+
+
 def validate(self, method):
 	validate_gold_rate_with_gst(self)
 	sync_quotation_tax_rate_with_item(self)
 	self.calculate_taxes_and_totals()
 	if self.workflow_state == "Creating BOM":
+		validate_finished_items_stock_and_serial(self)
 		frappe.enqueue(
 			create_bom_scientifically,
 			self=self,
@@ -182,6 +245,7 @@ def validate(self, method):
 		)
 	if self.docstatus == 0:
 		clear_cancelled_tracking_boms(self)
+		clear_tracking_boms_of_other_quotations(self)
 		calculate_gst_rate(self)
 		if not self.get("__islocal"):
 			set_bom_item_details(self)
@@ -214,6 +278,70 @@ def clear_cancelled_tracking_boms(self):
 			row.custom_tracking_bom = None
 
 
+def clear_tracking_boms_of_other_quotations(self):
+	"""Drop row links to Tracking BOMs that an older, live Quotation already holds.
+
+	A Tracking BOM is one piece's BOM. Duplicating a Quotation copied those links, so two
+	Quotations -- and then two Sales Orders -- shared the same Tracking BOMs. Each Sales Order
+	re-points them at itself (_link_tracking_boms_to_sales_order), so cancelling the copy's
+	Sales Order left the original order's PMOs on a cancelled Sales Order and their submit
+	failed with "Cannot link cancelled document". The oldest live holder keeps the Tracking
+	BOM; this copy gets its own from Creating BOM, and before_submit stops a submit until then.
+	"""
+	names = list(
+		{
+			row.custom_tracking_bom
+			for row in self.items
+			if row.get("custom_tracking_bom")
+		}
+	)
+	if not names:
+		return
+
+	holders = {}
+	for other in frappe.get_all(
+		"Quotation Item",
+		filters={
+			"parenttype": "Quotation",
+			"parent": ["!=", self.name or ""],
+			"custom_tracking_bom": ["in", names],
+			"docstatus": ["!=", 2],
+		},
+		fields=["parent", "custom_tracking_bom", "creation"],
+	):
+		held = holders.get(other.custom_tracking_bom)
+		if not held or get_datetime(other.creation) < get_datetime(held.creation):
+			holders[other.custom_tracking_bom] = other
+
+	cleared = []
+	for row in self.items:
+		holder = holders.get(row.get("custom_tracking_bom"))
+		if not holder:
+			continue
+		# An unsaved row is always the newer one.
+		if row.get("creation") and get_datetime(row.creation) <= get_datetime(
+			holder.creation
+		):
+			continue
+		cleared.append(
+			_("Row #{0}: Tracking BOM {1} belongs to Quotation {2}").format(
+				row.idx, row.custom_tracking_bom, holder.parent
+			)
+		)
+		row.custom_tracking_bom = None
+
+	if cleared:
+		frappe.msgprint(
+			"<br>".join(cleared)
+			+ "<br><br>"
+			+ _(
+				"These rows were unlinked. Create the Tracking BOMs for this Quotation again."
+			),
+			title=_("Tracking BOM used by another Quotation"),
+			indicator="orange",
+		)
+
+
 def create_bom_scientifically(self):
 	create_tracking_bom_directly(self)
 
@@ -221,6 +349,7 @@ def create_bom_scientifically(self):
 @frappe.whitelist()
 def generate_bom(name):
 	self = frappe.get_doc("Quotation", name)
+	validate_finished_items_stock_and_serial(self)
 	self.flags.can_be_saved = True
 	frappe.enqueue(
 		create_bom_scientifically,
@@ -506,7 +635,7 @@ def validate_invoice_item(self):
 		for item_detail in customer_payment_term_doc.customer_payment_details:
 			item_type = item_detail.item_type
 			if item_type and frappe.db.exists("E Invoice Item", item_type):
-				e_invoice_item_doc = frappe.get_doc("E Invoice Item", item_type)
+				e_invoice_item_doc = frappe.get_cached_doc("E Invoice Item", item_type)
 				# Match specific sales_type
 				matched_sales_type_row = None
 				for row in e_invoice_item_doc.sales_type:
@@ -907,7 +1036,14 @@ def create_tracking_bom_directly(self):
 	source_bom_docs = {}
 	pricing_cache = {}
 
+	# Checked again here: this runs in a background job, after the item may have changed. A throw
+	# would be lost in the job, so the rows go to the BOM creation log, which blocks submit.
+	unserialised = _unserialised_finished_items(self.items)
+	error_logs.extend(unserialised.values())
+
 	for row in self.items:
+		if row.idx in unserialised:
+			continue
 		if item_tracking_data.get(row.item_code):
 			row.custom_tracking_bom = item_tracking_data.get(row.item_code)
 
