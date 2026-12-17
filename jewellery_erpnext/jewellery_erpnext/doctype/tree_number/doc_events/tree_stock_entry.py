@@ -385,7 +385,16 @@ def _tree_netted_owed(tree, item_code, msl_wh):
 	The loss leg's produce row can never be double-counted: it carries no ``s_warehouse`` and its
 	item is the ML variant, so the warehouse and ``item_code`` predicates both exclude it.
 	"""
-	rows = frappe.db.sql(
+	return _net_owed(_tree_msl_rows(tree.name, item_code, msl_wh), msl_wh)
+
+
+def _tree_msl_rows(tree_name, item_code, msl_wh):
+	"""This tree's own submitted Stock Entry rows of ``item_code`` moving into or out of ``msl_wh``.
+
+	One query feeds both the netted claim (``_net_owed``) and the ownership the tree issued
+	(``tree_draw_claim``).
+	"""
+	return frappe.db.sql(
 		"""
 		SELECT sed.batch_no, sed.s_warehouse, sed.t_warehouse, sed.qty
 		FROM `tabStock Entry Detail` sed
@@ -396,10 +405,13 @@ def _tree_netted_owed(tree, item_code, msl_wh):
 		  AND IFNULL(sed.batch_no, '') != ''
 		  AND (sed.t_warehouse = %(msl)s OR sed.s_warehouse = %(msl)s)
 		""",
-		{"tree": tree.name, "item_code": item_code, "msl": msl_wh},
+		{"tree": tree_name, "item_code": item_code, "msl": msl_wh},
 		as_dict=True,
 	)
 
+
+def _net_owed(rows, msl_wh):
+	"""``{batch_no: qty}`` of ``_tree_msl_rows``: issued into MSL minus taken back out, > eps."""
 	owed = {}
 	for r in rows:
 		qty = flt(r.qty)
@@ -410,6 +422,64 @@ def _tree_netted_owed(tree, item_code, msl_wh):
 
 	eps = _pending_eps()
 	return {b: q for b, q in owed.items() if q > eps}
+
+
+def _owed_by_tier(owed):
+	"""``{(inventory_type, customer): qty}`` -- a ``{batch_no: qty}`` claim summed per owner.
+
+	The owner is normalised exactly as ``_tree_issued_tiers`` does, so the two always name the same
+	tiers. This is what the tree may still take of each owner: never more Customer Goods of a
+	customer, nor more Regular Stock, than the tree itself put into the MSL warehouse.
+	"""
+	if not owed:
+		return {}
+	ranks = batch_priority_map(list(owed))
+	out = {}
+	for batch_no, qty in owed.items():
+		meta = ranks.get(batch_no)
+		tier = normalize_ownership(
+			meta.inventory_type if meta else None,
+			meta.customer if meta else None,
+			batch_no=batch_no,
+		)
+		out[tier] = flt(out.get(tier)) + flt(qty)
+	return out
+
+
+def tree_draw_claim(tree_name, item_code, msl_wh):
+	"""``_dict(own, tiers, tier_owed)``: what a draw for this tree may take at ``msl_wh``, and how much.
+
+	A casting operation's ``Material Transfer (WORK ORDER)`` draw is stamped with the tree it casts
+	(``main_slip_inject._stamp_se_header``), but its batches used to come from plain FIFO over the
+	employee's whole MSL warehouse, customer metal first. Every tree for that operator shares the
+	warehouse, so the draw for one tree regularly took another tree's customer batch and left its
+	own company metal behind. The starved tree's Receive then found nothing of its own ownership
+	left and ``_throw_tree_shortfall`` refused it (GEPL-TR-26-00360; KGJPL-TR-26-00437 on KGGK).
+	Ordering alone was not enough: the draw still took the WHOLE physical stock of the tree's own
+	batch and then any batch of the same owner, so a tree that issued 0.375 g of a customer's gold
+	could draw several grams of it (KGJPL-TR-26-00439, -00513; GEPL-TR-26-00591).
+
+	* ``own`` -- ``{batch_no: qty}`` this tree's own entries still owe on each batch at ``msl_wh``
+	  (``_net_owed``: issued into MSL minus every tree-stamped entry out of it). A draw may take at
+	  most this much of the batch, however much more of it sits in the warehouse.
+	* ``tiers`` -- the normalised ``(inventory_type, customer)`` ownerships of every batch the tree
+	  ever issued into ``msl_wh`` (the same read ``_stock_outside_pool`` makes).
+	* ``tier_owed`` -- ``own`` summed per owner (``_owed_by_tier``): the most a draw may take of each
+	  owner's metal, own batches and same-owner substitutes together. An owner with nothing left
+	  owed is absent, so nothing more of it may be drawn.
+
+	``None`` when the tree issued nothing of ``item_code`` into ``msl_wh``; the caller then keeps
+	its plain order.
+	"""
+	rows = _tree_msl_rows(tree_name, item_code, msl_wh)
+	issued = {r.batch_no for r in rows if r.t_warehouse == msl_wh}
+	tiers = _tree_issued_tiers(issued)
+	if not tiers:
+		return None
+	own = _net_owed(rows, msl_wh)
+	return frappe._dict(
+		tree=tree_name, own=own, tiers=tiers, tier_owed=_owed_by_tier(own)
+	)
 
 
 def _tree_owed_batches(se, tree, item_code, msl_wh):
@@ -526,7 +596,8 @@ def _tree_fallback_batches(se, tree, item_code, msl_wh, offered, limit):
 	if limit <= eps:
 		return []
 
-	tiers = _tree_issued_tiers(_tree_netted_owed(tree, item_code, msl_wh))
+	owed = _tree_netted_owed(tree, item_code, msl_wh)
+	tiers = _tree_issued_tiers(owed)
 	if not tiers:
 		return []
 
@@ -559,6 +630,7 @@ def _tree_fallback_batches(se, tree, item_code, msl_wh, offered, limit):
 
 	ranks = batch_priority_map([b for b, _q in candidates])
 	same_tier = []
+	owner_of = {}
 	for batch_no, free in candidates:
 		meta = ranks.get(batch_no)
 		owner = normalize_ownership(
@@ -569,6 +641,16 @@ def _tree_fallback_batches(se, tree, item_code, msl_wh, offered, limit):
 		)
 		if owner in tiers:
 			same_tier.append((batch_no, free))
+			owner_of[batch_no] = owner
+
+	# What the tree may still take of each owner: its netted claim on that owner, less what its own
+	# pool already offers of it. A substitute stands in for consumed own metal; it never adds to it,
+	# so the receive cannot hand back more of an owner than the tree issued.
+	budget = _owed_by_tier(owed)
+	for tier, qty in _owed_by_tier(
+		{b: q for b, q in offered.items() if b in owed}
+	).items():
+		budget[tier] = flt(flt(budget.get(tier)) - flt(qty), prec)
 
 	# Same consume ordering the tree's own pool uses, so a customer's metal is still handed back
 	# before the company's when a tree spans both tiers.
@@ -579,10 +661,12 @@ def _tree_fallback_batches(se, tree, item_code, msl_wh, offered, limit):
 	for batch_no, avail in same_tier:
 		if remaining <= eps:
 			break
-		take = flt(min(flt(avail), remaining), prec)
+		owner = owner_of[batch_no]
+		take = flt(min(flt(avail), remaining, flt(budget.get(owner))), prec)
 		if take <= eps:
 			continue
 		out.append((batch_no, take))
+		budget[owner] = flt(flt(budget.get(owner)) - take, prec)
 		remaining = flt(remaining - take, prec)
 	return out
 
