@@ -79,7 +79,7 @@ frappe.ui.form.on("Manufacturing Work Order", {
 					}
 				});
 		}
-		if (frm.doc.docstatus == 1 && frm.doc.department == "Computer Aided Designing - GEPL") {
+		if (frm.doc.docstatus === 1 &&["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(frm.doc.department)){
 			frm.add_custom_button(__("Finish"), function () {
 				frappe.confirm(__("Mark open Manufacturing Operation(s) as Finished?"), () => {
 					frm.call({
