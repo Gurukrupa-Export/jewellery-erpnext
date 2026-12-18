@@ -2033,8 +2033,14 @@ function set_hybrid_finding_batch_query(frm) {
 
 // The item query for the configured Customer Gold receipt, or null for any other Stock Entry Type.
 // frm._cg_receipt_type is fetched in setup and is null while the Customer Gold flow is off.
+// A Customer Repair voucher on the same type is not a gold receipt: its piece is serial-tracked
+// and batch items are refused for it, so it keeps the plain stock-item picker (server mirror:
+// customer_gold_receipt.NOT_CUSTOMER_GOLD_VOUCHER_TYPES).
 function customer_goods_item_query(frm) {
 	if (!frm.doc.stock_entry_type || frm.doc.stock_entry_type !== frm._cg_receipt_type) {
+		return null;
+	}
+	if (frm.doc.customer_voucher_type === "Customer Repair") {
 		return null;
 	}
 	return erpnext.queries.item({
