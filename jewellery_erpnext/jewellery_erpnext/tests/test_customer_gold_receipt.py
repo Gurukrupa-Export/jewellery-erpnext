@@ -201,6 +201,10 @@ FINDING_IN_CARAT = "F-G-22KT-91.75-Y-SW"
 #: Unflagged. The second one's code says 24KT, which earns it nothing on a receipt.
 UNFLAGGED_22KT = "M-G-22KT-91.9-Y"
 UNFLAGGED_24KT = "M-G-24KT-99.9-W"
+#: A customer's finished piece brought back for repair: serial-tracked, never batch controlled
+#: (``inventory_utils.validate_customer_voucher`` refuses batch items on a Customer Repair). Flagged,
+#: as ``Repair Necklace`` is on gepl-prod.
+REPAIR_PIECE = "Repair Necklace"
 
 NOT_ENABLED = "is not enabled for Customer Goods"
 #: The Item field's real label, spelled out rather than imported so a renamed constant fails here.
@@ -232,6 +236,7 @@ ITEMS = {
 	FINDING_IN_CARAT: _master(FINDING_IN_CARAT, "F", "Carat"),
 	UNFLAGGED_22KT: _master(UNFLAGGED_22KT, "M"),
 	UNFLAGGED_24KT: _master(UNFLAGGED_24KT, "M"),
+	REPAIR_PIECE: _master(REPAIR_PIECE, None, "Nos", has_batch_no=0),
 }
 
 #: ``Inventory Type Can be Customer Goods`` per item -- the only eligibility rule. Tests flip it
@@ -247,6 +252,7 @@ ITEM_FLAGS = {
 	FINDING_IN_CARAT: 1,
 	UNFLAGGED_22KT: 0,
 	UNFLAGGED_24KT: 0,
+	REPAIR_PIECE: 1,
 }
 
 
@@ -468,6 +474,70 @@ class TestCustomerGoldReceiptRules(IntegrationTestCase):
 		doc = _entry(stock_entry_type="Material Transfer (WORK ORDER)", _customer=None)
 		validate_customer_gold_receipt(doc)
 		validate_customer_gold_batches(doc)
+
+	def test_customer_repair_voucher_is_not_a_gold_receipt(self, *_mocks):
+		"""A Customer Repair on the configured type receives a serial-tracked piece, not gold.
+
+		gepl-prod receives repairs as ``Customer Goods Received`` + ``Customer Repair``. Once the
+		flow was configured on that type, the batch-controlled rule refused every repair piece,
+		while ``validate_customer_voucher`` refuses batch items on a repair -- nothing could be
+		received. The receipt rules, the batch rules and the rate snapshot must all stay out.
+		"""
+		doc = _entry(
+			customer_voucher_type="Customer Repair",
+			items=[
+				_item_row(
+					item_code=REPAIR_PIECE,
+					qty=5,
+					batch_no=None,
+					serial_no="GKRENE0000016,GKRENE0000017",
+				)
+			],
+		)
+		validate_customer_gold_receipt(doc)
+		validate_customer_gold_batches(doc)
+		row = doc.get("items")[0]
+		self.assertIsNone(row.get("batch_no"))
+		self.assertIsNone(row.get("allow_zero_valuation_rate"))
+		self.assertIsNone(doc.get("custom_gold_rate_reference"))
+
+	def test_same_piece_without_the_repair_voucher_still_blocks(self, *_mocks):
+		"""Only the Customer Repair voucher is exempt: a gold receipt still needs a batch item."""
+		for voucher_type in (
+			None,
+			"",
+			"Customer Subcontracting",
+			"Customer Sample Goods",
+		):
+			with self.subTest(voucher_type=voucher_type):
+				doc = _entry(
+					customer_voucher_type=voucher_type,
+					items=[_item_row(item_code=REPAIR_PIECE, batch_no=None)],
+				)
+				with self.assertRaisesRegex(
+					frappe.ValidationError, "must be batch controlled"
+				):
+					validate_customer_gold_receipt(doc)
+
+	def test_receipt_settings_skips_only_customer_repair(self, *_mocks):
+		self.assertIsNone(
+			cg_receipt._receipt_settings(
+				_entry(customer_voucher_type="Customer Repair")
+			)
+		)
+		for voucher_type in (
+			None,
+			"",
+			"Customer Subcontracting",
+			"Customer Sample Goods",
+		):
+			with self.subTest(voucher_type=voucher_type):
+				self.assertIs(
+					cg_receipt._receipt_settings(
+						_entry(customer_voucher_type=voucher_type)
+					),
+					SETTINGS,
+				)
 
 
 @patch(f"{MOD}.frappe.get_all", side_effect=_get_all)

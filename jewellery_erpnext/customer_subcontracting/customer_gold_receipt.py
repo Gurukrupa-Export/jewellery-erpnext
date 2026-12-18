@@ -79,6 +79,12 @@ RATE_SNAPSHOT_FIELDS = (
 	"custom_gold_rate_per_gram",
 )
 
+#: Customer Voucher Types that share the Customer Gold receipt's Stock Entry Type but are not gold
+#: receipts. A Customer Repair brings back a finished, serial-tracked piece, and
+#: ``inventory_utils.validate_customer_voucher`` refuses batch items on it -- so the receipt's
+#: batch-controlled rule would leave no item that could be received at all (gepl-prod, Dec 2026).
+NOT_CUSTOMER_GOLD_VOUCHER_TYPES = ("Customer Repair",)
+
 
 def _receipt_settings(doc):
 	"""Return the settings when ``doc`` is a Customer Gold receipt, else ``None``.
@@ -93,6 +99,8 @@ def _receipt_settings(doc):
 	settings = get_customer_gold_settings()
 	configured_type = settings.get("customer_goods_stock_entry_type")
 	if not configured_type or doc.get("stock_entry_type") != configured_type:
+		return None
+	if doc.get("customer_voucher_type") in NOT_CUSTOMER_GOLD_VOUCHER_TYPES:
 		return None
 
 	return settings
