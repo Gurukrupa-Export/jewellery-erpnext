@@ -7,6 +7,9 @@ rows, from the rows as stored (difference = Quantity in Stock Reconciliation - Q
 Reconciliation, as on save). The summary rows are written directly, so no validation, workflow or
 lock runs and nothing else on the document changes. Idempotent: each reconciliation's rows are
 replaced.
+
+Registered twice in patches.txt: the 2026-12-18 line re-runs it to fill Pure Positive / Negative
+Qty on rows the first run wrote before those columns existed.
 """
 
 import frappe

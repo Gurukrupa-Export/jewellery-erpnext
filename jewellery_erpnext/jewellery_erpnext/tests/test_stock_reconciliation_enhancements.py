@@ -2406,6 +2406,7 @@ class TestPurityDifferenceSummary(_Base):
 				},
 			)
 		)
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
 		return sr.purity_difference_summary(rows)
 
 	def test_split_by_purity_and_sign(self):
@@ -2657,11 +2658,15 @@ class TestAlloyNeverUnderAMetalPurity(_Base):
 			)
 		)
 		summary = sr.purity_difference_summary(
-			[_row(item_code="AL-18", diff_qty=1.0), _row(item_code="G-18", diff_qty=2.0)]
+			[_row(item_code="AL-18", diff_qty=1.0), _row(item_code="G-18", diff_qty=2.0)],
+			{"G-18": 75.0},  # purity_items never lists Alloy
 		)
 		self.assertEqual(
-			[(r["purity"], r["positive_difference_qty"]) for r in summary],
-			[("18KT", 2.0), ("Alloy", 1.0)],
+			[
+				(r["purity"], r["positive_difference_qty"], r["pure_positive_difference_qty"])
+				for r in summary
+			],
+			[("18KT", 2.0, 1.5), ("Alloy", 1.0, 0.0)],
 		)
 
 
@@ -2738,3 +2743,155 @@ class TestPurityDifferenceBackfill(_Base):
 			(first["positive_difference_qty"], first["negative_difference_qty"]),
 			(2.0, 0.5),
 		)
+
+
+class TestPurePurityDifference(_Base):
+	"""Pure Positive / Negative Qty: each row's difference x its own item's purity %, summed per
+	purity (24KT pure weight). 22KT +2.650 at 91.75 % -> 2.431."""
+
+	ITEMS = {
+		"M-22": {"item_group": "Metal - V", "stock_uom": "Gram"},
+		"M-22-916": {"item_group": "Metal - V", "stock_uom": "Gram"},
+		"F-22": {"item_group": "Finding - V", "stock_uom": "Gram"},
+		"M-24": {"item_group": "Metal - V", "stock_uom": "Gram"},
+		"D-1": {"item_group": "Diamond - V", "stock_uom": "Carat"},
+	}
+	TOUCH = {"M-22": "22KT", "M-22-916": "22KT", "F-22": "22KT", "M-24": "24KT"}
+	PURITIES = {"M-22": 91.75, "M-22-916": 91.6, "F-22": 91.75, "M-24": 99.5}
+
+	def setUp(self):
+		super().setUp()
+		touch = [_row(parent=k, attribute_value=v) for k, v in self.TOUCH.items()]
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll({"Item Variant Attribute": lambda kw: touch}),
+			)
+		)
+		self.stack.enter_context(patch.object(sr, "bulk_map", return_value=self.ITEMS))
+
+	def _by_purity(self, rows, purities=None):
+		summary = sr.purity_difference_summary(
+			rows, self.PURITIES if purities is None else purities
+		)
+		return {
+			r["purity"]: (
+				r["positive_difference_qty"],
+				r["pure_positive_difference_qty"],
+				r["negative_difference_qty"],
+				r["pure_negative_difference_qty"],
+			)
+			for r in summary
+		}
+
+	def test_22kt_positive_as_pure(self):
+		self.assertEqual(
+			self._by_purity([_row(item_code="M-22", diff_qty=2.65)])["22KT"],
+			(2.65, 2.431, 0.0, 0.0),
+		)
+
+	def test_negative_is_a_pure_magnitude(self):
+		self.assertEqual(
+			self._by_purity([_row(item_code="M-24", diff_qty=-3.0)])["24KT"],
+			(0.0, 0.0, 3.0, 2.985),
+		)
+
+	def test_each_row_uses_its_own_purity(self):
+		# 91.75 and 91.6 are both 22KT: 0.918 + 0.916, not 2.0 x 91.75 % (1.835)
+		got = self._by_purity(
+			[_row(item_code="M-22", diff_qty=1.0), _row(item_code="M-22-916", diff_qty=1.0)]
+		)["22KT"]
+		self.assertEqual(got[:2], (2.0, 1.834))
+
+	def test_positive_and_negative_kept_apart(self):
+		got = self._by_purity(
+			[
+				_row(item_code="M-22", diff_qty=2.65),
+				_row(item_code="F-22", diff_qty=-1.0),
+			]
+		)["22KT"]
+		self.assertEqual(got, (2.65, 2.431, 1.0, 0.918))
+
+	def test_no_metal_purity_has_no_pure_weight(self):
+		self.assertEqual(
+			self._by_purity([_row(item_code="D-1", diff_qty=0.4)])["Diamond - V"],
+			(0.4, 0.0, 0.0, 0.0),
+		)
+
+	def test_purities_read_when_not_given(self):
+		# the backfill patch calls it with the rows only
+		with patch.object(sr, "purity_items", return_value=self.PURITIES) as read:
+			summary = sr.purity_difference_summary([_row(item_code="M-22", diff_qty=2.65)])
+		read.assert_called_once_with(["M-22"])
+		self.assertEqual(summary[0]["pure_positive_difference_qty"], 2.431)
+
+	def test_purities_given_are_not_read_again(self):
+		with patch.object(sr, "purity_items") as read:
+			sr.purity_difference_summary([_row(item_code="M-22", diff_qty=2.65)], self.PURITIES)
+		read.assert_not_called()
+
+
+class TestPurePurityDifferenceWiring(_Base):
+	def test_save_passes_the_purities_it_read(self):
+		doc = _Doc(
+			meta=_Meta(("custom_purity_difference_summary",)),
+			items=[],
+			custom_stock_comparison=[
+				_row(item_code="M-22", qty=1.0, currenty_qty=3.65, child_qty_fetched=1)
+			],
+		)
+		purities = {"M-22": 91.75}
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value=purities))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		with patch.object(sr, "purity_difference_summary", return_value=[]) as build:
+			sr.set_reconciliation_summaries(doc)
+		self.assertIs(build.call_args.args[1], purities)
+
+	def test_a_pure_change_alone_rebuilds_the_table(self):
+		row = {
+			"purity": "22KT",
+			"uom": "Gram",
+			"positive_difference_qty": 2.65,
+			"negative_difference_qty": 0.0,
+			"pure_positive_difference_qty": 2.431,
+			"pure_negative_difference_qty": 0.0,
+		}
+		stored = dict(row, pure_positive_difference_qty=0.0)  # saved before the columns existed
+		self.assertNotEqual(sr._purity_summary_key([stored]), sr._purity_summary_key([row]))
+
+	def test_doctype_has_both_fields(self):
+		import os
+
+		path = os.path.join(
+			os.path.dirname(hooks.__file__),
+			"jewellery_erpnext",
+			"doctype",
+			"stock_reconciliation_purity_difference",
+			"stock_reconciliation_purity_difference.json",
+		)
+		with open(path) as f:
+			doctype = json.load(f)
+		fields = {d["fieldname"]: d for d in doctype["fields"]}
+		for fieldname in ("pure_positive_difference_qty", "pure_negative_difference_qty"):
+			self.assertEqual(fields[fieldname]["fieldtype"], "Float")
+			self.assertIn(fieldname, doctype["field_order"])
+		self.assertLessEqual(
+			sum(d.get("columns", 0) for d in doctype["fields"] if d.get("in_list_view")), 10
+		)
+
+	def test_backfill_runs_again_for_existing_rows(self):
+		import os
+
+		with open(os.path.join(os.path.dirname(hooks.__file__), "patches.txt")) as f:
+			post = f.read().split("[post_model_sync]", 1)[1].splitlines()
+		backfill = "jewellery_erpnext.patches.set_stock_reconciliation_purity_difference"
+		runs = [i for i, line in enumerate(post) if line.split(" ", 1)[0] == backfill]
+		# a second line (new comment) re-runs it; still after the child_qty_fetched marker
+		self.assertEqual(len(runs), 2)
+		marker = next(
+			i for i, line in enumerate(post) if "set_stock_comparison_child_qty_fetched" in line
+		)
+		self.assertLess(marker, runs[1])
+		self.assertIn("Pure Positive / Negative Qty", post[runs[1]])
+
