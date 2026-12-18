@@ -270,14 +270,15 @@ class TestPurityItems(_Base):
 
 class TestDifferenceSummary(_Base):
 	def test_client_example(self):
-		# Difference = Stock Reconciliation qty (currenty_qty) - Child Stock Reconciliation qty (qty).
+		# Difference = Physical Stock Reconciliation qty (qty) - Stock Reconciliation qty
+		# (currenty_qty): positive when more was counted than the books hold.
 		rows = [
 			_row(item_code="Diamond-001", qty=100, currenty_qty=120),
 			_row(item_code="Diamond-002", qty=150, currenty_qty=130),
 			_row(item_code="Metal-001", qty=50, currenty_qty=70),
 		]
-		self.assertEqual(sr.difference_summary(rows), (40, 20))
-		self.assertEqual([r.diff_qty for r in rows], [20, -20, 20])
+		self.assertEqual(sr.difference_summary(rows), (20, 40))
+		self.assertEqual([r.diff_qty for r in rows], [-20, 20, -20])
 
 	def test_no_difference(self):
 		rows = [
@@ -343,12 +344,12 @@ class TestSetReconciliationSummaries(_Base):
 			{"Metal - V": "9.175", "Diamond - V": ""},
 		)
 		metal_cmp, diamond_cmp = doc.custom_stock_comparison
-		# Stock Reconciliation qty - Child Stock Reconciliation qty: 10 - 12, 25 - 20
-		self.assertEqual((metal_cmp.diff_qty, diamond_cmp.diff_qty), (-2, 5))
-		self.assertEqual(metal_cmp.pure_weight, -1.835)  # -2 g x 91.75 %
+		# Physical Stock Reconciliation qty - Stock Reconciliation qty: 12 - 10, 20 - 25
+		self.assertEqual((metal_cmp.diff_qty, diamond_cmp.diff_qty), (2, -5))
+		self.assertEqual(metal_cmp.pure_weight, 1.835)  # 2 g x 91.75 %
 		self.assertEqual(diamond_cmp.pure_weight, 0)
-		self.assertEqual(doc.custom_positive_difference_qty, 5)
-		self.assertEqual(doc.custom_negative_difference_qty, 2)
+		self.assertEqual(doc.custom_positive_difference_qty, 2)
+		self.assertEqual(doc.custom_negative_difference_qty, 5)
 
 	def test_unchanged_save_keeps_the_summary_rows(self):
 		doc = self._doc()
@@ -368,7 +369,7 @@ class TestSetReconciliationSummaries(_Base):
 		self.assertFalse(hasattr(doc, "custom_item_group_summary"))
 		self.assertFalse(hasattr(doc, "custom_positive_difference_qty"))
 		# the signed difference is still set: it is an existing Stock Comparison field
-		self.assertEqual(doc.custom_stock_comparison[1].diff_qty, 5)
+		self.assertEqual(doc.custom_stock_comparison[1].diff_qty, -5)
 
 
 LEGS = [
@@ -904,7 +905,7 @@ class TestSubmitChildReconciliations(_Base):
 		children = {}
 
 		def fake_get_all(doctype, filters=None, **kwargs):
-			self.assertEqual(doctype, "Child Stock Reconcilation")
+			self.assertEqual(doctype, "Physical Stock Reconciliation")
 			self.filters = filters
 			return list(drafts)
 
@@ -1449,16 +1450,16 @@ class TestApprovalFailureKeepsPreviousState(_Base):
 
 
 class TestChildItemCodeMandatory(_Base):
-	"""Child Stock Reconcilation: Item Code on every row without a work order (as on the parent)."""
+	"""Physical Stock Reconciliation: Item Code on every row without a work order (as on the parent)."""
 
 	def _child(self, rows, previous=0):
-		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation.child_stock_reconcilation import (
-			ChildStockReconcilation,
+		from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation.physical_stock_reconciliation import (
+			PhysicalStockReconciliation,
 		)
 
-		child = ChildStockReconcilation.__new__(ChildStockReconcilation)
+		child = PhysicalStockReconciliation.__new__(PhysicalStockReconciliation)
 		child.__dict__.update(
-			doctype="Child Stock Reconcilation",
+			doctype="Physical Stock Reconciliation",
 			previous_child_stock_reconciliation=previous,
 			items=[_row(idx=i, **row) for i, row in enumerate(rows, start=1)],
 		)
@@ -1509,12 +1510,12 @@ class TestChildItemCodeMandatory(_Base):
 
 
 class TestChildReconciliationFollowsParent(_Base):
-	"""Child Stock Reconcilation: linked only to a Draft reconciliation of its department; shows
+	"""Physical Stock Reconciliation: linked only to a Draft reconciliation of its department; shows
 	(and, on cancel, takes) its Stock Reconciliation's status."""
 
 	def _child_module(self):
-		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation import (
-			child_stock_reconcilation as ch,
+		from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation import (
+			physical_stock_reconciliation as ch,
 		)
 
 		return ch
@@ -1523,9 +1524,9 @@ class TestChildReconciliationFollowsParent(_Base):
 		self, parent, department="Casting - GEPL", docstatus=0, new=True, changed=True
 	):
 		ch = self._child_module()
-		child = ch.ChildStockReconcilation.__new__(ch.ChildStockReconcilation)
+		child = ch.PhysicalStockReconciliation.__new__(ch.PhysicalStockReconciliation)
 		child.__dict__.update(
-			doctype="Child Stock Reconcilation",
+			doctype="Physical Stock Reconciliation",
 			stock_reconcillation="MAT-RECO-1",
 			department=department,
 			docstatus=docstatus,
@@ -1659,7 +1660,7 @@ class TestChildReconciliationFollowsParent(_Base):
 			[
 				(
 					(
-						"Child Stock Reconcilation",
+						"Physical Stock Reconciliation",
 						{"stock_reconcillation": "MAT-RECO-1"},
 						"stock_reconciliation_status",
 						"Send For Approval",
@@ -1730,7 +1731,7 @@ class TestChildReconciliationFollowsParent(_Base):
 		sr.restore_workflow_state("Stock Reconciliation", "MAT-RECO-1")
 		self.assertEqual(
 			[w[0] for w in self.writes],
-			["Stock Reconciliation", "Child Stock Reconcilation"],
+			["Stock Reconciliation", "Physical Stock Reconciliation"],
 		)
 		self.assertEqual(self.writes[1][3], "Send For Approval")
 
@@ -1921,12 +1922,12 @@ class TestStockReconciliationItemsLockedInApproval(_Base):
 
 
 class TestChildItemsLockedInApproval(_Base):
-	"""Child Stock Reconcilation: rows are fixed while its Stock Reconciliation is in Send For
+	"""Physical Stock Reconciliation: rows are fixed while its Stock Reconciliation is in Send For
 	Approval (the status the child showed before the save)."""
 
 	def _child(self, rows, before_status="Send For Approval", docstatus=0, before=True):
-		from jewellery_erpnext.jewellery_erpnext.doctype.child_stock_reconcilation import (
-			child_stock_reconcilation as ch,
+		from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation import (
+			physical_stock_reconciliation as ch,
 		)
 
 		def child_rows(new):
@@ -1945,9 +1946,9 @@ class TestChildItemsLockedInApproval(_Base):
 		saved = _Doc(
 			stock_reconciliation_status=before_status, items=child_rows(_locked_rows())
 		)
-		child = ch.ChildStockReconcilation.__new__(ch.ChildStockReconcilation)
+		child = ch.PhysicalStockReconciliation.__new__(ch.PhysicalStockReconciliation)
 		child.__dict__.update(
-			doctype="Child Stock Reconcilation",
+			doctype="Physical Stock Reconciliation",
 			name="MAT-RECO-2",
 			stock_reconcillation="MAT-RECO-1",
 			stock_reconciliation_status=before_status,
@@ -2406,6 +2407,7 @@ class TestPurityDifferenceSummary(_Base):
 				},
 			)
 		)
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
 		return sr.purity_difference_summary(rows)
 
 	def test_split_by_purity_and_sign(self):
@@ -2451,7 +2453,7 @@ class TestPurityDifferenceWiring(_Base):
 		doc = _Doc(
 			meta=_Meta(("custom_purity_difference_summary",)),
 			items=[],
-			custom_stock_comparison=[_row(item_code="M-22", qty=1.0, currenty_qty=3.0)],
+			custom_stock_comparison=[_row(item_code="M-22", qty=3.0, currenty_qty=1.0)],
 		)
 		summary = [
 			{
@@ -2495,7 +2497,7 @@ class TestComparisonWithoutChildren(_Base):
 		)
 		self.stack.enter_context(patch.object(sr, "purity_items", return_value={}))
 		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
-		# no Child Stock Reconcilation is looked up: the siteless db stub fails on any query
+		# no Physical Stock Reconciliation is looked up: the siteless db stub fails on any query
 		sr.set_reconciliation_summaries(doc)
 		rows = {r.item_code: r for r in doc.custom_stock_comparison}
 		self.assertEqual(
@@ -2546,19 +2548,17 @@ class TestNotCountedYet(_Base):
 		self.assertEqual(doc.custom_apply_workflow, 0)  # direct Submit still possible
 
 	def test_fetched_zero_is_a_real_difference(self):
-		# Get Child found nothing for A: missing in the physical count
-		doc = self._doc(
-			[_row(item_code="A", qty=0.0, currenty_qty=0.0, child_qty_fetched=1)]
-		)
+		# Get Physical found nothing for A: missing in the physical count (0 - 5)
+		doc = self._doc([_row(item_code="A", qty=0.0, currenty_qty=0.0, child_qty_fetched=1)])
 		sr.set_reconciliation_summaries(doc)
 		self._adjust_qty(doc)
-		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 5.0)
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, -5.0)
 		self.assertEqual(doc.custom_apply_workflow, 1)
 
 	def test_a_typed_child_quantity_counts(self):
 		doc = self._doc([_row(item_code="A", qty=3.0, currenty_qty=5.0)])
 		sr.set_reconciliation_summaries(doc)
-		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, 2.0)
+		self.assertEqual(doc.custom_stock_comparison[0].diff_qty, -2.0)  # 3 counted, 5 held
 
 	def test_new_item_after_get_child_is_not_counted_yet(self):
 		doc = self._doc(
@@ -2587,7 +2587,7 @@ class TestNotCountedYet(_Base):
 			_row(item_code="A", qty=0.0, currenty_qty=7.0),  # not counted yet
 			_row(item_code="B", qty=0.0, currenty_qty=3.0, child_qty_fetched=1),
 		]
-		self.assertEqual(sr.difference_summary(rows), (3.0, 0.0))
+		self.assertEqual(sr.difference_summary(rows), (0.0, 3.0))
 
 
 class TestChildQtyFetchedWiring(_Base):
@@ -2671,14 +2671,15 @@ class TestAlloyNeverUnderAMetalPurity(_Base):
 			)
 		)
 		summary = sr.purity_difference_summary(
-			[
-				_row(item_code="AL-18", diff_qty=1.0),
-				_row(item_code="G-18", diff_qty=2.0),
-			]
+			[_row(item_code="AL-18", diff_qty=1.0), _row(item_code="G-18", diff_qty=2.0)],
+			{"G-18": 75.0},  # purity_items never lists Alloy
 		)
 		self.assertEqual(
-			[(r["purity"], r["positive_difference_qty"]) for r in summary],
-			[("18KT", 2.0), ("Alloy", 1.0)],
+			[
+				(r["purity"], r["positive_difference_qty"], r["pure_positive_difference_qty"])
+				for r in summary
+			],
+			[("18KT", 2.0, 1.5), ("Alloy", 1.0, 0.0)],
 		)
 
 
@@ -2751,7 +2752,608 @@ class TestPurityDifferenceBackfill(_Base):
 			(first["parent"], first["parentfield"], first["idx"]),
 			("MAT-RECO-1", backfill.FIELD, 1),
 		)
+		# physical - Stock Reconciliation: M-22 8 - 10, F-22 3 - 2.5
 		self.assertEqual(
 			(first["positive_difference_qty"], first["negative_difference_qty"]),
-			(2.0, 0.5),
+			(0.5, 2.0),
 		)
+
+
+class TestPurePurityDifference(_Base):
+	"""Pure Positive / Negative Qty: each row's difference x its own item's purity %, summed
+	exactly per purity and truncated once (24KT pure weight). 22KT +2.650 at 91.75 % -> 2.431."""
+
+	ITEMS = {
+		"M-22": {"item_group": "Metal - V", "stock_uom": "Gram"},
+		"M-22-916": {"item_group": "Metal - V", "stock_uom": "Gram"},
+		"F-22": {"item_group": "Finding - V", "stock_uom": "Gram"},
+		"M-24": {"item_group": "Metal - V", "stock_uom": "Gram"},
+		"D-1": {"item_group": "Diamond - V", "stock_uom": "Carat"},
+	}
+	TOUCH = {"M-22": "22KT", "M-22-916": "22KT", "F-22": "22KT", "M-24": "24KT"}
+	PURITIES = {"M-22": 91.75, "M-22-916": 91.6, "F-22": 91.75, "M-24": 99.5}
+
+	def setUp(self):
+		super().setUp()
+		touch = [_row(parent=k, attribute_value=v) for k, v in self.TOUCH.items()]
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll({"Item Variant Attribute": lambda kw: touch}),
+			)
+		)
+		self.stack.enter_context(patch.object(sr, "bulk_map", return_value=self.ITEMS))
+
+	def _by_purity(self, rows, purities=None):
+		summary = sr.purity_difference_summary(
+			rows, self.PURITIES if purities is None else purities
+		)
+		return {
+			r["purity"]: (
+				r["positive_difference_qty"],
+				r["pure_positive_difference_qty"],
+				r["negative_difference_qty"],
+				r["pure_negative_difference_qty"],
+			)
+			for r in summary
+		}
+
+	def test_22kt_positive_as_pure(self):
+		self.assertEqual(
+			self._by_purity([_row(item_code="M-22", diff_qty=2.65)])["22KT"],
+			(2.65, 2.431, 0.0, 0.0),
+		)
+
+	def test_negative_is_a_pure_magnitude(self):
+		self.assertEqual(
+			self._by_purity([_row(item_code="M-24", diff_qty=-3.0)])["24KT"],
+			(0.0, 0.0, 3.0, 2.985),
+		)
+
+	def test_each_row_uses_its_own_purity(self):
+		# 91.75 and 91.6 are both 22KT: 0.9175 + 0.916 = 1.8335 -> 1.833, not 2.0 x 91.75 %
+		# (1.835)
+		got = self._by_purity(
+			[_row(item_code="M-22", diff_qty=1.0), _row(item_code="M-22-916", diff_qty=1.0)]
+		)["22KT"]
+		self.assertEqual(got[:2], (2.0, 1.833))
+
+	def test_positive_and_negative_kept_apart(self):
+		got = self._by_purity(
+			[
+				_row(item_code="M-22", diff_qty=2.65),
+				_row(item_code="F-22", diff_qty=-1.0),
+			]
+		)["22KT"]
+		self.assertEqual(got, (2.65, 2.431, 1.0, 0.917))  # 0.9175 truncated
+
+	def test_a_touch_total_is_truncated_once(self):
+		# MAT-RECO-2026-00058: 22KT 2.035 at 91.75 % is 1.8671125 -> 1.867. Rows rounded first
+		# gave 0.918 + 0.950 = 1.868.
+		got = self._by_purity(
+			[_row(item_code="M-22", diff_qty=1.0), _row(item_code="F-22", diff_qty=1.035)]
+		)["22KT"]
+		self.assertEqual(got[:2], (2.035, 1.867))
+		got = self._by_purity(
+			[_row(item_code="M-22", diff_qty=-1.0), _row(item_code="F-22", diff_qty=-1.035)]
+		)["22KT"]
+		self.assertEqual(got[2:], (2.035, 1.867))
+
+	def test_no_metal_purity_has_no_pure_weight(self):
+		self.assertEqual(
+			self._by_purity([_row(item_code="D-1", diff_qty=0.4)])["Diamond - V"],
+			(0.4, 0.0, 0.0, 0.0),
+		)
+
+	def test_purities_read_when_not_given(self):
+		# the backfill patch calls it with the rows only
+		with patch.object(sr, "purity_items", return_value=self.PURITIES) as read:
+			summary = sr.purity_difference_summary([_row(item_code="M-22", diff_qty=2.65)])
+		read.assert_called_once_with(["M-22"])
+		self.assertEqual(summary[0]["pure_positive_difference_qty"], 2.431)
+
+	def test_purities_given_are_not_read_again(self):
+		with patch.object(sr, "purity_items") as read:
+			sr.purity_difference_summary([_row(item_code="M-22", diff_qty=2.65)], self.PURITIES)
+		read.assert_not_called()
+
+
+class TestPurePurityDifferenceWiring(_Base):
+	def test_save_passes_the_purities_it_read(self):
+		doc = _Doc(
+			meta=_Meta(("custom_purity_difference_summary",)),
+			items=[],
+			custom_stock_comparison=[
+				_row(item_code="M-22", qty=1.0, currenty_qty=3.65, child_qty_fetched=1)
+			],
+		)
+		purities = {"M-22": 91.75}
+		self.stack.enter_context(patch.object(sr, "purity_items", return_value=purities))
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=False))
+		with patch.object(sr, "purity_difference_summary", return_value=[]) as build:
+			sr.set_reconciliation_summaries(doc)
+		self.assertIs(build.call_args.args[1], purities)
+
+	def test_a_pure_change_alone_rebuilds_the_table(self):
+		row = {
+			"purity": "22KT",
+			"uom": "Gram",
+			"positive_difference_qty": 2.65,
+			"negative_difference_qty": 0.0,
+			"pure_positive_difference_qty": 2.431,
+			"pure_negative_difference_qty": 0.0,
+		}
+		stored = dict(row, pure_positive_difference_qty=0.0)  # saved before the columns existed
+		self.assertNotEqual(sr._purity_summary_key([stored]), sr._purity_summary_key([row]))
+
+	def test_doctype_has_both_fields(self):
+		import os
+
+		path = os.path.join(
+			os.path.dirname(hooks.__file__),
+			"jewellery_erpnext",
+			"doctype",
+			"stock_reconciliation_purity_difference",
+			"stock_reconciliation_purity_difference.json",
+		)
+		with open(path) as f:
+			doctype = json.load(f)
+		fields = {d["fieldname"]: d for d in doctype["fields"]}
+		for fieldname in ("pure_positive_difference_qty", "pure_negative_difference_qty"):
+			self.assertEqual(fields[fieldname]["fieldtype"], "Float")
+			self.assertIn(fieldname, doctype["field_order"])
+		self.assertLessEqual(
+			sum(d.get("columns", 0) for d in doctype["fields"] if d.get("in_list_view")), 10
+		)
+
+	def test_backfill_runs_again_for_existing_rows(self):
+		import os
+
+		with open(os.path.join(os.path.dirname(hooks.__file__), "patches.txt")) as f:
+			post = f.read().split("[post_model_sync]", 1)[1].splitlines()
+		backfill = "jewellery_erpnext.patches.set_stock_reconciliation_purity_difference"
+		runs = [i for i, line in enumerate(post) if line.split(" ", 1)[0] == backfill]
+		# a second line (new comment) re-runs it; still after the child_qty_fetched marker
+		self.assertEqual(len(runs), 2)
+		marker = next(
+			i for i, line in enumerate(post) if "set_stock_comparison_child_qty_fetched" in line
+		)
+		self.assertLess(marker, runs[1])
+		self.assertIn("Pure Positive / Negative Qty", post[runs[1]])
+
+
+
+def _app_file(*parts):
+	import os
+
+	with open(os.path.join(os.path.dirname(hooks.__file__), *parts)) as f:
+		return f.read()
+
+
+class TestTruncatedPureWeight(_Base):
+	"""Pure weight is cut to 3 decimals, never rounded up (it was 0.001 high: 0.5 g at 91.75 % is
+	0.45875, shown as 0.459)."""
+
+	def test_cut_not_rounded(self):
+		cases = [
+			((0.5, 91.75), 0.458),  # 0.45875
+			((5, 91.75), 4.587),  # 4.5875
+			((1.188, 91.75), 1.089),  # 1.08999
+			((2.035, 91.75), 1.867),  # 1.8671125
+			((2.65, 91.75), 2.431),  # 2.431375
+			((-1.25, 91.75), -1.146),  # toward zero: -1.146875
+			((-3.0, 99.5), -2.985),
+		]
+		for (qty, purity), expected in cases:
+			with self.subTest(qty=qty, purity=purity):
+				self.assertEqual(sr.pure_weight(qty, purity), expected)
+
+	def test_exact_values_are_not_cut_below(self):
+		# a float product lands just under: 1.835 x 100 / 100 = 1.8349999...
+		self.assertEqual(sr.pure_weight(1.835, 100), 1.835)
+		self.assertEqual(sr.pure_weight(10, 91.75), 9.175)
+		self.assertEqual(sr.pure_weight(0.07, 91.6), 0.064)  # 0.06412
+
+	def test_no_negative_zero(self):
+		self.assertEqual(str(sr.pure_weight(-0.0004, 91.75)), "0.0")
+
+	def test_item_group_total_is_truncated_once(self):
+		rows = [
+			_row(item_code=code, item_group="Metal - V", stock_uom="Gram", qty=qty)
+			for code, qty in (("M-22", 1.0), ("F-22", 1.035))
+		]
+		summary, _total = sr.build_item_group_summary(rows, {"M-22": 91.75, "F-22": 91.75})
+		self.assertEqual(summary[0]["pure_weight"], "1.867")  # not 0.918 + 0.950
+
+	def test_comparison_and_items_use_the_truncated_weight(self):
+		doc = _Doc(
+			meta=_Meta(()),
+			items=[_row(item_code="M-22", qty=0.5)],
+			custom_stock_comparison=[
+				_row(item_code="M-22", qty=1.0, currenty_qty=0.5, child_qty_fetched=1)
+			],
+		)
+		self.stack.enter_context(
+			patch.object(sr, "purity_items", return_value={"M-22": 91.75})
+		)
+		self.stack.enter_context(patch.object(sr, "_has_field", return_value=True))
+		sr.set_reconciliation_summaries(doc)
+		self.assertEqual(doc.items[0].custom_pure_weight, 0.458)
+		self.assertEqual(doc.custom_stock_comparison[0].pure_weight, 0.458)
+
+	def test_physical_reconciliation_rows_too(self):
+		from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation import (
+			physical_stock_reconciliation as ph,
+		)
+
+		doc = SimpleNamespace(items=[_row(item_code="M-22", qty=0.5)])
+		with patch.object(ph, "purity_items", return_value={"M-22": 91.75}):
+			ph.PhysicalStockReconciliation.set_pure_weight(doc)
+		self.assertEqual(doc.items[0].pure_weight, 0.458)
+
+	def test_form_scripts_truncate(self):
+		form = _app_file("public", "js", "doctype_js", "stock_reconciliation.js")
+		self.assertIn("Math.trunc(units / 1e6) / 1e3", form)
+		self.assertNotIn("flt((flt(qty) * flt(purity)) / 100, SR_PRECISION)", form)
+		physical = _app_file(
+			"jewellery_erpnext",
+			"doctype",
+			"physical_stock_reconciliation",
+			"physical_stock_reconciliation.js",
+		)
+		self.assertIn("Math.trunc(units / 1e6) / 1e3", physical)
+
+
+class TestPhysicalMinusStockReconciliation(_Base):
+	"""The difference is Physical Stock Reconciliation qty - Stock Reconciliation qty; positive
+	shows green, negative red."""
+
+	def test_more_counted_is_positive(self):
+		rows = [
+			_row(item_code="A", qty=12.0, currenty_qty=10.0, child_qty_fetched=1),
+			_row(item_code="B", qty=4.0, currenty_qty=7.0, child_qty_fetched=1),
+		]
+		self.assertEqual(sr.difference_summary(rows), (2.0, 3.0))
+		self.assertEqual([r.diff_qty for r in rows], [2.0, -3.0])
+
+	def test_form_uses_the_same_sign_and_colours(self):
+		form = _app_file("public", "js", "doctype_js", "stock_reconciliation.js")
+		self.assertIn("flt(flt(row.qty) - flt(row.currenty_qty), SR_PRECISION)", form)
+		self.assertIn('if (sign === "positive" && v > 0) cls = "text-success";', form)
+		self.assertIn('else if (sign === "negative" && v > 0) cls = "text-danger";', form)
+		self.assertIn(
+			'cls = v > 0 ? "text-success" : v < 0 ? "text-danger" : "";', form
+		)
+
+
+class TestWorkOrderComparisonOnlyForWorkOrders(_Base):
+	def test_form_toggles_the_mwo_comparison(self):
+		form = _app_file("public", "js", "doctype_js", "stock_reconciliation.js")
+		refresh = form[form.index("\trefresh(frm) {") :]
+		refresh = refresh[: refresh.index("\n\t},")]
+		self.assertIn("sr_toggle_mwo_comparison(frm);", refresh)
+		self.assertIn("custom_manufacturing_work_order: sr_toggle_mwo_comparison", form)
+		toggle = form[form.index("function sr_toggle_mwo_comparison") :]
+		toggle = toggle[: toggle.index("\n}\n")]
+		self.assertIn("row.custom_manufacturing_work_order", toggle)
+		self.assertIn('frm.toggle_display("custom_mwo", by_work_order)', toggle)
+
+
+class TestPhysicalStockReconciliationRename(_Base):
+	"""Child Stock Reconcilation is now Physical Stock Reconciliation (the doctype, its button and
+	the Stock Comparison labels); its child tables and every fieldname keep their names."""
+
+	def test_doctype_ships_under_the_new_name(self):
+		import os
+
+		doctype_dir = os.path.join(os.path.dirname(hooks.__file__), "jewellery_erpnext", "doctype")
+		self.assertFalse(os.path.exists(os.path.join(doctype_dir, "child_stock_reconcilation")))
+		meta = json.loads(
+			_app_file(
+				"jewellery_erpnext",
+				"doctype",
+				"physical_stock_reconciliation",
+				"physical_stock_reconciliation.json",
+			)
+		)
+		self.assertEqual(meta["name"], "Physical Stock Reconciliation")
+		fields = {f["fieldname"]: f for f in meta["fields"]}
+		self.assertEqual(fields["amended_from"]["options"], "Physical Stock Reconciliation")
+		self.assertEqual(fields["items"]["options"], "Child Stock Reconcilation Item")
+		self.assertNotIn("Child", json.dumps([f.get("label") for f in meta["fields"]]))
+		self.assertEqual(sr.CHILD_RECONCILIATION, "Physical Stock Reconciliation")
+		previous = json.loads(
+			_app_file(
+				"jewellery_erpnext",
+				"doctype",
+				"previous_child_stock_reconciliation",
+				"previous_child_stock_reconciliation.json",
+			)
+		)
+		self.assertEqual(
+			previous["fields"][1]["options"], "Physical Stock Reconciliation"
+		)
+
+	def test_comparison_and_button_labels(self):
+		meta = json.loads(
+			_app_file("jewellery_erpnext", "doctype", "stock_comparison", "stock_comparison.json")
+		)
+		labels = {f["fieldname"]: f.get("label") for f in meta["fields"]}
+		self.assertEqual(labels["qty"], "Quantity in Physical Reconciliation")
+		self.assertEqual(labels["custom_gross_weight"], "Gross Weight in Physical Reconciliation")
+		self.assertEqual(labels["child_qty_fetched"], "Physical Quantity Fetched")
+		self.assertNotIn("Child", json.dumps(labels))
+		from jewellery_erpnext.patches import rename_child_stock_reconcilation_to_physical as rn
+
+		# the fieldname stays; the label comes from a Property Setter (the gke_customization
+		# fixture re-syncs the Custom Field's old label) and the app's own Custom Field JSON
+		self.assertEqual(rn.BUTTON_FIELD, "custom_get_child_stock_reconcilliation")
+		self.assertEqual(rn.BUTTON_LABEL, "Get Physical Stock Reconciliation")
+		custom = json.loads(_app_file("jewellery_erpnext", "custom_fields", "stock_reconciliation.json"))
+		button = next(
+			f for f in custom["Stock Reconciliation"] if f["fieldname"] == rn.BUTTON_FIELD
+		)
+		self.assertEqual(button["label"], rn.BUTTON_LABEL)
+		form = _app_file("public", "js", "doctype_js", "stock_reconciliation.js")
+		self.assertNotIn("Child Stock Reconcilation", form)
+		self.assertIn('__("Physical Quantities Fetched")', form)
+
+	def test_patches_registered_around_the_model_sync(self):
+		patches = _app_file("patches.txt")
+		pre, post = patches.split("[post_model_sync]", 1)
+		self.assertIn("jewellery_erpnext.patches.rename_child_stock_reconcilation_to_physical", pre)
+		post = post.splitlines()
+		difference = next(
+			i
+			for i, line in enumerate(post)
+			if line.startswith("jewellery_erpnext.patches.set_stock_comparison_physical_difference")
+		)
+		purity = [
+			i
+			for i, line in enumerate(post)
+			if line.startswith("jewellery_erpnext.patches.set_stock_reconciliation_purity_difference")
+		]
+		self.assertGreater(difference, max(purity))
+
+
+class TestRenamePatch(_Base):
+	def setUp(self):
+		super().setUp()
+		from jewellery_erpnext.patches import rename_child_stock_reconcilation_to_physical as rn
+
+		self.rn = rn
+
+	def test_script_code_keeps_the_child_tables(self):
+		code = (
+			"frappe.ui.form.on('Child Stock Reconcilation', {});\n"
+			"frappe.ui.form.on('Child Stock Reconcilation Item', {});\n"
+			'frappe.db.get_value("Child Stock Reconcilation", {"x": 1});\n'
+			"`tabChild Stock Reconcilation`.owner\n"
+			"<th>Not Available in Child Reconciliation</th>\n"
+			"// Map from Child Stock Reconciliation\n"
+		)
+		self.assertEqual(
+			self.rn.renamed_script(code),
+			"frappe.ui.form.on('Physical Stock Reconciliation', {});\n"
+			"frappe.ui.form.on('Child Stock Reconcilation Item', {});\n"
+			'frappe.db.get_value("Physical Stock Reconciliation", {"x": 1});\n'
+			"`tabPhysical Stock Reconciliation`.owner\n"
+			"<th>Not Available in Physical Reconciliation</th>\n"
+			"// Map from Child Stock Reconciliation\n",
+		)
+		once = self.rn.renamed_script(code)
+		self.assertEqual(self.rn.renamed_script(once), once)  # re-runnable
+
+	def test_rewrites_only_the_scripts_that_change(self):
+		scripts = {
+			"Client Script": [
+				_row(name="Child Stock Reconcilation", script="frappe.ui.form.on('Child Stock Reconcilation', {})"),
+				_row(name="Item only", script="frappe.ui.form.on('Child Stock Reconcilation Item', {})"),
+			],
+			"Server Script": [
+				_row(name="Stock Reconciliation Before Save", script='frappe.get_doc("Child Stock Reconcilation", n)'),
+			],
+		}
+		written = []
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda name: True,
+					set_value=lambda *a, **kw: written.append((a, kw)),
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll(
+					{dt: (lambda rows: lambda kw: rows)(rows) for dt, rows in scripts.items()}
+				),
+			)
+		)
+		changed = self.rn.rewrite_scripts()
+		self.assertEqual(
+			changed,
+			[
+				("Client Script", "Child Stock Reconcilation"),
+				("Server Script", "Stock Reconciliation Before Save"),
+			],
+		)
+		self.assertEqual(
+			[a for a, _kw in written],
+			[
+				("Client Script", "Child Stock Reconcilation", "script", "frappe.ui.form.on('Physical Stock Reconciliation', {})"),
+				("Server Script", "Stock Reconciliation Before Save", "script", 'frappe.get_doc("Physical Stock Reconciliation", n)'),
+			],
+		)
+		self.assertTrue(all(kw == {"update_modified": False} for _a, kw in written))
+
+	def test_renames_only_while_the_old_doctype_exists(self):
+		for exists, renamed in (
+			({"Child Stock Reconcilation"}, True),
+			({"Physical Stock Reconciliation"}, False),  # already done
+			({"Child Stock Reconcilation", "Physical Stock Reconciliation"}, False),
+		):
+			with self.subTest(exists=exists), ExitStack() as stack:
+				stack.enter_context(
+					patch.object(
+						frappe,
+						"db",
+						SimpleNamespace(exists=lambda dt, name, exists=exists: name in exists),
+					)
+				)
+				rename = stack.enter_context(patch.object(frappe, "rename_doc"))
+				self.rn.rename_doctype()
+				self.assertEqual(rename.called, renamed)
+				if renamed:
+					self.assertEqual(
+						rename.call_args.args,
+						("DocType", "Child Stock Reconcilation", "Physical Stock Reconciliation"),
+					)
+					self.assertTrue(rename.call_args.kwargs["force"])
+
+
+class TestRenamePatchLabels(_Base):
+	def test_workspace_link_and_button_label(self):
+		from jewellery_erpnext.patches import rename_child_stock_reconcilation_to_physical as rn
+
+		written = []
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda name: True,
+					set_value=lambda *a, **kw: written.append((a, kw)),
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_meta", return_value=_Meta((rn.BUTTON_FIELD,)))
+		)
+		made = self.stack.enter_context(patch.object(rn, "make_property_setter"))
+		rn.rename_workspace_links()
+		rn.set_button_label()
+		self.assertEqual(
+			written,
+			[
+				(
+					(
+						"Workspace Link",
+						{"link_to": "Physical Stock Reconciliation", "label": "Child Stock Reconcilation"},
+						"label",
+						"Physical Stock Reconciliation",
+					),
+					{"update_modified": False},
+				)
+			],
+		)
+		self.assertEqual(
+			made.call_args.args,
+			(
+				"Stock Reconciliation",
+				"custom_get_child_stock_reconcilliation",
+				"label",
+				"Get Physical Stock Reconciliation",
+				"Data",
+			),
+		)
+
+
+class TestPhysicalDifferencePatch(_Base):
+	"""Existing reconciliations: stored differences recomputed as physical - Stock
+	Reconciliation, pure weight truncated, totals and Purity-wise Difference rebuilt."""
+
+	def test_recomputes_stored_rows(self):
+		from jewellery_erpnext.patches import set_stock_comparison_physical_difference as fix
+
+		rows = [
+			# stored with the old sign and a rounded pure weight
+			_row(name="r1", parent="MAT-RECO-1", item_code="M-22", qty=0.5, currenty_qty=0.0,
+				child_qty_fetched=1, diff_qty=-0.5, pure_weight=-0.459),
+			_row(name="r2", parent="MAT-RECO-1", item_code="D-1", qty=2.0, currenty_qty=5.0,
+				child_qty_fetched=1, diff_qty=3.0, pure_weight=0.0),
+			# not counted yet: stays 0, unchanged, not written
+			_row(name="r3", parent="MAT-RECO-2", item_code="M-22", qty=0.0, currenty_qty=4.0,
+				child_qty_fetched=0, diff_qty=0.0, pure_weight=0.0),
+		]
+		written, deleted, inserted = [], [], []
+
+		class _Inserted(SimpleNamespace):
+			def db_insert(self):
+				inserted.append(vars(self))
+
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda name: True,
+					set_value=lambda *a, **kw: written.append((a, kw)),
+					delete=lambda dt, filters: deleted.append(filters["parent"]),
+				),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_meta",
+				return_value=_Meta(("custom_positive_difference_qty", fix.PURITY_FIELD)),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(
+				frappe,
+				"get_all",
+				side_effect=_KeyedGetAll({"Stock Comparison": lambda kw: [frappe._dict(r) for r in rows]}),
+			)
+		)
+		self.stack.enter_context(
+			patch.object(frappe, "get_doc", side_effect=lambda d: _Inserted(**d))
+		)
+		self.stack.enter_context(
+			patch.object(fix, "purity_items", return_value={"M-22": 91.75})
+		)
+		summaries = []
+		self.stack.enter_context(
+			patch.object(
+				fix,
+				"purity_difference_summary",
+				side_effect=lambda rs, purities: summaries.append(
+					[(r.item_code, r.diff_qty) for r in rs]
+				)
+				or [{"purity": "22KT", "uom": "Gram"}],
+			)
+		)
+		fix.execute()
+		self.assertEqual(
+			[a for a, _kw in written if a[0] == "Stock Comparison"],
+			[
+				("Stock Comparison", "r1", {"diff_qty": 0.5, "pure_weight": 0.458}),
+				("Stock Comparison", "r2", {"diff_qty": -3.0, "pure_weight": 0.0}),
+			],
+		)
+		totals = {a[1]: a[2] for a, _kw in written if a[0] == "Stock Reconciliation"}
+		self.assertEqual(
+			totals["MAT-RECO-1"],
+			{"custom_positive_difference_qty": 0.5, "custom_negative_difference_qty": 3.0},
+		)
+		self.assertTrue(all(kw == {"update_modified": False} for _a, kw in written))
+		self.assertEqual(summaries[0], [("M-22", 0.5), ("D-1", -3.0)])
+		self.assertEqual(deleted, ["MAT-RECO-1", "MAT-RECO-2"])
+		self.assertEqual(
+			[(r["parent"], r["parentfield"], r["idx"]) for r in inserted],
+			[("MAT-RECO-1", fix.PURITY_FIELD, 1), ("MAT-RECO-2", fix.PURITY_FIELD, 1)],
+		)
+
+	def test_nothing_to_do_without_the_table(self):
+		from jewellery_erpnext.patches import set_stock_comparison_physical_difference as fix
+
+		self.stack.enter_context(
+			patch.object(frappe, "db", SimpleNamespace(table_exists=lambda name: False))
+		)
+		fix.execute()  # the fail-loud stub would raise on any other call
