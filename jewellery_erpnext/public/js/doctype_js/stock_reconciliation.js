@@ -83,6 +83,8 @@ const SR_SIGN_COLOURS = [
 	["Stock Comparison", "pure_weight", "signed"],
 	["Stock Reconciliation Purity Difference", "positive_difference_qty", "positive"],
 	["Stock Reconciliation Purity Difference", "negative_difference_qty", "negative"], // a magnitude
+	["Stock Reconciliation Purity Difference", "pure_positive_difference_qty", "positive"],
+	["Stock Reconciliation Purity Difference", "pure_negative_difference_qty", "negative"], // a magnitude
 ];
 
 function sr_sign_formatter(sign) {

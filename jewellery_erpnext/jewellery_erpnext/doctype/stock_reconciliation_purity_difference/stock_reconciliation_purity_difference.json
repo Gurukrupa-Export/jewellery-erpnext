@@ -8,11 +8,13 @@
   "purity",
   "uom",
   "positive_difference_qty",
-  "negative_difference_qty"
+  "pure_positive_difference_qty",
+  "negative_difference_qty",
+  "pure_negative_difference_qty"
  ],
  "fields": [
   {
-   "columns": 3,
+   "columns": 1,
    "description": "Metal Touch (22KT, 24KT, ...) for metal and finding items; the Item Group for items without a purity.",
    "fieldname": "purity",
    "fieldtype": "Data",
@@ -21,7 +23,7 @@
    "read_only": 1
   },
   {
-   "columns": 2,
+   "columns": 1,
    "fieldname": "uom",
    "fieldtype": "Link",
    "in_list_view": 1,
@@ -41,6 +43,16 @@
   },
   {
    "columns": 2,
+   "description": "Positive Difference Qty as pure (24KT) weight: each Stock Comparison row's difference x its item's purity %, summed. 0 for rows without a metal purity.",
+   "fieldname": "pure_positive_difference_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Pure Positive Qty",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "columns": 2,
    "description": "Total of the negative Stock Comparison differences, as a magnitude.",
    "fieldname": "negative_difference_qty",
    "fieldtype": "Float",
@@ -48,11 +60,21 @@
    "label": "Negative Difference Qty",
    "precision": "3",
    "read_only": 1
+  },
+  {
+   "columns": 2,
+   "description": "Negative Difference Qty as pure (24KT) weight, as a magnitude: each Stock Comparison row's difference x its item's purity %, summed. 0 for rows without a metal purity.",
+   "fieldname": "pure_negative_difference_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Pure Negative Qty",
+   "precision": "3",
+   "read_only": 1
   }
  ],
  "istable": 1,
  "links": [],
- "modified": "2026-12-17 10:00:00.000000",
+ "modified": "2026-12-18 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Stock Reconciliation Purity Difference",

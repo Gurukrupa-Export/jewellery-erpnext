@@ -174,3 +174,4 @@ jewellery_erpnext.patches.set_child_stock_reconcilation_status #2026-12-15 Child
 jewellery_erpnext.patches.add_stock_reconciliation_purity_difference #2026-12-17 Stock Reconciliation positive / negative difference per purity
 jewellery_erpnext.patches.set_stock_comparison_child_qty_fetched #2026-12-17 Existing Stock Comparison rows count as child quantity fetched
 jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-17 Purity-wise Difference on existing Stock Reconciliations
+jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-18 Pure Positive / Negative Qty on existing Purity-wise Difference rows
