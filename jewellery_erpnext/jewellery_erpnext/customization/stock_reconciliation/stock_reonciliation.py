@@ -408,12 +408,20 @@ def get_child_reconciliation_totals(stock_reconciliation, by_work_order=0):
 	return {"children": children, "rows": rows}
 
 
-def purity_difference_summary(rows):
+def purity_difference_summary(rows, purities=None):
 	"""Positive / negative Stock Comparison difference per purity: one row per Metal Touch
 	(22KT, 24KT, ...) for metal and finding items, one per Item Group for the rest (diamonds,
 	gemstones: carat, never mixed with gram). Uses each row's signed ``diff_qty``; the negative
-	column is a magnitude. Purity rows first, then groups, each by name."""
+	columns are magnitudes. Purity rows first, then groups, each by name.
+
+	The pure columns are the same differences as pure (24KT) weight: each row's difference x its
+	own item's purity % (``pure_weight``), then summed -- one Metal Touch can hold items of more
+	than one purity (91.75 and 91.6 are both 22KT), so the total is never converted with a single
+	purity. A row whose item has no metal purity (``purity_items``: diamonds, gemstones, Alloy)
+	adds 0 there. ``purities`` is ``purity_items`` of the rows' items; read here when not given."""
 	codes = sorted({cstr(r.get("item_code")) for r in rows if r.get("item_code")})
+	if purities is None:
+		purities = purity_items(codes)
 	touch = {}
 	if codes:
 		for attr in frappe.get_all(
@@ -442,19 +450,31 @@ def purity_difference_summary(rows):
 			touch.get(row.item_code) or cstr(details.get("item_group")) or _("Other")
 		)
 		key = (0 if is_purity else 1, label, cstr(details.get("stock_uom")))
-		entry = totals.setdefault(key, [0.0, 0.0])
+		entry = totals.setdefault(key, [0.0, 0.0, 0.0, 0.0])
+		pure = (
+			pure_weight(diff, purities[row.item_code]) if row.item_code in purities else 0.0
+		)
 		if diff > 0:
 			entry[0] += diff
+			entry[2] += pure
 		else:
 			entry[1] -= diff
+			entry[3] -= pure
 	return [
 		{
 			"purity": label,
 			"uom": uom or None,
 			"positive_difference_qty": flt(positive, PRECISION),
 			"negative_difference_qty": flt(negative, PRECISION),
+			"pure_positive_difference_qty": flt(pure_positive, PRECISION),
+			"pure_negative_difference_qty": flt(pure_negative, PRECISION),
 		}
-		for (_kind, label, uom), (positive, negative) in sorted(totals.items())
+		for (_kind, label, uom), (
+			positive,
+			negative,
+			pure_positive,
+			pure_negative,
+		) in sorted(totals.items())
 	]
 
 
@@ -465,6 +485,8 @@ def _purity_summary_key(rows):
 			cstr(row.get("uom")),
 			flt(row.get("positive_difference_qty"), PRECISION),
 			flt(row.get("negative_difference_qty"), PRECISION),
+			flt(row.get("pure_positive_difference_qty"), PRECISION),
+			flt(row.get("pure_negative_difference_qty"), PRECISION),
 		)
 		for row in rows
 	]
@@ -548,7 +570,7 @@ def set_reconciliation_summaries(self, method=None):
 		self.custom_positive_difference_qty = positive
 		self.custom_negative_difference_qty = negative
 	if self.meta.has_field("custom_purity_difference_summary"):
-		summary = purity_difference_summary(comparison)
+		summary = purity_difference_summary(comparison, purities)
 		if _purity_summary_key(
 			self.get("custom_purity_difference_summary") or []
 		) != _purity_summary_key(summary):
