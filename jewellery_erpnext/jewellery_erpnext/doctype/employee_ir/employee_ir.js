@@ -72,13 +72,15 @@ frappe.ui.form.on("Employee IR", {
 				};
 			});
 		}
-		frm.set_query("employee", function (doc) {
+		// Array filters with explicit blanks: Frappe drops a blank value from dict filters,
+		// which would list every employee of the department until Operation is picked.
+		frm.set_query("employee", function () {
 			return {
-				filters: {
-					department: frm.doc.department,
-					custom_operation: frm.doc.operation,
-					status: "Active",
-				},
+				filters: [
+					["Employee", "department", "=", frm.doc.department || ""],
+					["Employee", "custom_operation", "=", frm.doc.operation || ""],
+					["Employee", "status", "=", "Active"],
+				],
 			};
 		});
 		frm.set_query("manufacturing_operation", "employee_ir_operations", function (doc, cdt, cdn) {
