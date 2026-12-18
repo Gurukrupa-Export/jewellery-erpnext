@@ -2,6 +2,7 @@
 jewellery_erpnext.patches.rename_mould_no_to_mould_id
 jewellery_erpnext.patches.dedupe_mould_item_code
 jewellery_erpnext.patches.rename_is_main_slip_required_to_is_raw_material
+jewellery_erpnext.patches.rename_child_stock_reconcilation_to_physical #2026-12-18 Child Stock Reconcilation -> Physical Stock Reconciliation (before the doctype sync)
 
 [post_model_sync]
 # jewellery_erpnext.patches.sed_copy_to_mop
@@ -183,3 +184,4 @@ jewellery_erpnext.patches.move_warehouse_msl_tracking_below_transit #2026-12-02 
 jewellery_erpnext.patches.add_refinery_work_order_fields #2026-11-24 Manufacturer Refinery Department for the PMO Refinery Work Order
 jewellery_erpnext.patches.add_department_voucher_viewer_role #2026-12-12 read-only role narrowed to the viewer's department on Department IR, Employee IR and Stock Entry
 jewellery_erpnext.patches.ensure_read_path_indexes
+jewellery_erpnext.patches.set_stock_comparison_physical_difference #2026-12-18 Stock Comparison difference = physical - Stock Reconciliation, pure weight truncated

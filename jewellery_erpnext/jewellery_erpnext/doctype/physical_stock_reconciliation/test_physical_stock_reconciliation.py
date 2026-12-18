@@ -5,5 +5,5 @@
 from frappe.tests.utils import FrappeTestCase
 
 
-class TestChildStockReconcilation(FrappeTestCase):
+class TestPhysicalStockReconciliation(FrappeTestCase):
 	pass

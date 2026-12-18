@@ -15,7 +15,7 @@
    "fieldtype": "Button",
    "insert_after": "sb9",
    "is_system_generated": 1,
-   "label": "Get Child Stock Reconcilliation",
+   "label": "Get Physical Stock Reconciliation",
    "module": "Jewellery Erpnext"
   },
   {
