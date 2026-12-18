@@ -2566,7 +2566,7 @@ _RESOLVE = (
 )
 _RECALC = (
 	"jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_tracking."
-	"recalculate_msl_tracking"
+	"_recalculate_msl_tracking"
 )
 _QUEUE = (
 	"jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_tracking."
@@ -2712,7 +2712,7 @@ class TestEmployeeIRMSLTracking(IntegrationTestCase):
 				"Warehouse Issue/Receive",
 				lambda: warehouse_stock_entry._refresh_tracking("MSL-WH"),
 				"jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_stock_entry."
-				"recalculate_msl_tracking",
+				"_recalculate_msl_tracking",
 			),
 		):
 			with self.subTest(label):
@@ -2810,7 +2810,7 @@ _MSI_PATH = "jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.
 
 
 class TestMainSlipInjectMetalResolution(IntegrationTestCase):
-	@patch(f"{_MSI_PATH}.get_item_from_attribute")
+	@patch(f"{_MSI_PATH}._get_item_from_attribute")
 	@patch(f"{_MSI_PATH}.frappe.get_cached_value")
 	def test_single_colour_emits_one_item(self, mock_get_value, mock_get_item):
 		mock_get_value.return_value = {
@@ -2827,7 +2827,7 @@ class TestMainSlipInjectMetalResolution(IntegrationTestCase):
 		self.assertEqual(items[0]["item_code"], "M-G-18KT-Y")
 		self.assertEqual(items[0]["qty"], 2.0)
 
-	@patch(f"{_MSI_PATH}.get_item_from_attribute")
+	@patch(f"{_MSI_PATH}._get_item_from_attribute")
 	@patch(f"{_MSI_PATH}.frappe.get_cached_value")
 	def test_multicolour_even_splits(self, mock_get_value, mock_get_item):
 		mock_get_value.return_value = {
@@ -2864,7 +2864,7 @@ class TestMainSlipInjectMetalResolution(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			msi._resolve_inject_metal_items("MWO-1", 2.0)
 
-	@patch(f"{_MSI_PATH}.get_item_from_attribute", return_value=None)
+	@patch(f"{_MSI_PATH}._get_item_from_attribute", return_value=None)
 	@patch(f"{_MSI_PATH}.frappe.get_cached_value")
 	def test_throws_when_metal_item_not_resolvable(self, mock_get_value, mock_get_item):
 		mock_get_value.return_value = {
@@ -2928,7 +2928,7 @@ class TestMainSlipInjectStockCheck(IntegrationTestCase):
 class TestFallbackInjectSegments(IntegrationTestCase):
 	@patch(f"{_MSI_PATH}._resolve_source_warehouse_raw_material", return_value="WH-Emp")
 	@patch(f"{_MSI_PATH}._get_bin_qty", return_value=100.0)
-	@patch(f"{_MSI_PATH}.get_item_from_attribute", return_value="M-G-18KT-Y")
+	@patch(f"{_MSI_PATH}._get_item_from_attribute", return_value="M-G-18KT-Y")
 	@patch(f"{_MSI_PATH}.frappe.get_cached_value")
 	def test_sufficient_alloy_stock_uses_transfer_mode(self, mock_get_value, *_):
 		mock_get_value.return_value = {
@@ -2949,7 +2949,7 @@ class TestFallbackInjectSegments(IntegrationTestCase):
 
 	@patch(f"{_MSI_PATH}._resolve_source_warehouse_raw_material", return_value="WH-Emp")
 	@patch(f"{_MSI_PATH}._get_bin_qty", return_value=0.0)
-	@patch(f"{_MSI_PATH}.get_item_from_attribute", return_value="M-G-18KT-Y")
+	@patch(f"{_MSI_PATH}._get_item_from_attribute", return_value="M-G-18KT-Y")
 	@patch(f"{_MSI_PATH}._pure_metal_item_for_mwo", return_value="M-G-24KT")
 	@patch(f"{_MSI_PATH}._get_item_metal_purity")
 	@patch(f"{_MSI_PATH}.frappe.get_cached_value")
@@ -2998,7 +2998,7 @@ class TestFallbackInjectSegments(IntegrationTestCase):
 
 		with (
 			patch(f"{_MSI_PATH}.frappe.get_cached_value", return_value=mwo_row),
-			patch(f"{_MSI_PATH}.get_item_from_attribute", return_value="M-G-18KT-Y"),
+			patch(f"{_MSI_PATH}._get_item_from_attribute", return_value="M-G-18KT-Y"),
 			patch(f"{_MSI_PATH}._get_bin_qty", side_effect=_bin_qty),
 			patch(f"{_MSI_PATH}._pure_metal_item_for_mwo", return_value="M-G-24KT"),
 			patch(f"{_MSI_PATH}._get_item_metal_purity") as mock_purity,
@@ -4388,14 +4388,14 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 
 	def test_first_ever_receive_is_not_a_repeat(self):
 		doc = _eir_worker(rows=[_row_worker()])
-		with patch.object(employee_ir, "get_repeat_work_orders", return_value=[]):
+		with patch.object(employee_ir, "_get_repeat_work_orders", return_value=[]):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 
 	def test_prior_submitted_receive_flags_it(self):
 		doc = _eir_worker(rows=[_row_worker()])
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=["MWO-0001"]
+			employee_ir, "_get_repeat_work_orders", return_value=["MWO-0001"]
 		):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 1)
@@ -4407,14 +4407,14 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 			rows=[_row_worker("MWO-NEW", "MOP-1"), _row_worker("MWO-OLD", "MOP-2")]
 		)
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=["MWO-OLD"]
+			employee_ir, "_get_repeat_work_orders", return_value=["MWO-OLD"]
 		):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 1)
 
 	def test_issue_never_asks_and_clears_any_value(self):
 		doc = _eir_worker(type="Issue", rows=[_row_worker()], worker_performance="YES")
-		with patch.object(employee_ir, "get_repeat_work_orders") as resolver:
+		with patch.object(employee_ir, "_get_repeat_work_orders") as resolver:
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 		self.assertIsNone(doc.worker_performance)
@@ -4424,7 +4424,7 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 		# The earlier Receive got cancelled after somebody answered; a hidden field
 		# must not keep a verdict that is no longer being asked for.
 		doc = _eir_worker(rows=[_row_worker()], worker_performance="YES")
-		with patch.object(employee_ir, "get_repeat_work_orders", return_value=[]):
+		with patch.object(employee_ir, "_get_repeat_work_orders", return_value=[]):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 		self.assertIsNone(doc.worker_performance)
@@ -4432,14 +4432,14 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 	def test_answer_survives_on_a_genuine_repeat(self):
 		doc = _eir_worker(rows=[_row_worker()], worker_performance="YES")
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=["MWO-0001"]
+			employee_ir, "_get_repeat_work_orders", return_value=["MWO-0001"]
 		):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.worker_performance, "YES")
 
 	def test_empty_grid_is_not_a_repeat(self):
 		doc = _eir_worker(rows=[])
-		with patch.object(employee_ir, "get_repeat_work_orders", return_value=[]):
+		with patch.object(employee_ir, "_get_repeat_work_orders", return_value=[]):
 			doc.set_repeat_receive_flag()
 		self.assertEqual(doc.is_repeat_receive, 0)
 
@@ -4448,7 +4448,7 @@ class TestSetRepeatReceiveFlag(IntegrationTestCase):
 			operation="Setting", name="EMP-IR-99", rows=[_row_worker("MWO-5", "MOP-5")]
 		)
 		with patch.object(
-			employee_ir, "get_repeat_work_orders", return_value=[]
+			employee_ir, "_get_repeat_work_orders", return_value=[]
 		) as resolver:
 			doc.set_repeat_receive_flag()
 		ops, operation, name = resolver.call_args[0]

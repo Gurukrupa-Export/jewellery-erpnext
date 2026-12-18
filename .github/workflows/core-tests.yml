@@ -122,3 +122,4 @@ jobs:
           # NOT registered here on purpose: tests.test_current_operation_race. It spawns processes,
           # holds row locks and COMMITS fixture worlds, so it only runs on a disposable site with
           #   CURRENT_OPERATION_RACE_TESTS=1 bench --site <disposable> run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_current_operation_race
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_whitelist_permissions

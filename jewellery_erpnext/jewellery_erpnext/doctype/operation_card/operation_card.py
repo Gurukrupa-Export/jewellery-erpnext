@@ -7,6 +7,8 @@ from frappe.model.mapper import get_mapped_doc
 from frappe.query_builder.custom import ConstantColumn
 from frappe.utils import flt, get_link_to_form
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+
 
 class OperationCard(Document):
 	def autoname(self):
@@ -170,6 +172,7 @@ def make_stock_return(source_name, target_doc=None):
 	"""
 	Create Stock Return Entry.
 	"""
+	require_doc_perm("Operation Card", source_name)
 	# warehouse = frappe.db.get_value('Operation Warehouse', {'parent': source_name}, 'warehouse')
 	OperationWarehouse = frappe.qb.DocType("Operation Warehouse")
 	OperationCard = frappe.qb.DocType("Operation Card")
@@ -221,6 +224,8 @@ def make_stock_return(source_name, target_doc=None):
 
 @frappe.whitelist()
 def make_operation_card_transfer(operation, operation_card):
+	require_doctype_perm("Operation Card Transfer", "create")
+	require_doc_perm("Operation Card", operation_card)
 	# Make Operation Card For Next Operation
 	new_oct = frappe.new_doc("Operation Card Transfer")
 	new_oct.operation_card = operation_card

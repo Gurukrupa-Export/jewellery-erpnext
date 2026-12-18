@@ -9,7 +9,8 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import flt
 
-from jewellery_erpnext.utils import get_item_from_attribute
+from jewellery_erpnext.permissions import require_doc_perm
+from jewellery_erpnext.utils import _get_item_from_attribute
 
 
 class Refining(Document):
@@ -219,6 +220,7 @@ class Refining(Document):
 
 @frappe.whitelist()
 def get_manufacturing_operations(source_name, target_doc=None):
+	require_doc_perm("Manufacturing Operation", source_name)
 	if not target_doc:
 		target_doc = frappe.new_doc("Refining")
 	elif isinstance(target_doc, str):
@@ -527,9 +529,7 @@ def get_item_based_on_purity(self):
 		"Attribute Value", {"name": self.metal_purity}, "metal_touch"
 	)
 
-	recovered_item = get_item_from_attribute(
-		"Gold", metal_touch, self.metal_purity, "Yellow"
-	)
+	recovered_item = _get_item_from_attribute("Gold", metal_touch, self.metal_purity, "Yellow")
 
 	recovered_item = recovered_item if recovered_item else "Refined Gold - Test"
 

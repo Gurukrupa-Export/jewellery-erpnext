@@ -175,10 +175,10 @@ def get_customer_goods_receipt_se_types():
 
 	try:
 		from jewellery_erpnext.customer_subcontracting.doctype.subcontracting_settings.subcontracting_settings import (
-			get_customer_gold_receipt_type,
+			_get_customer_gold_receipt_type,
 		)
 
-		configured = get_customer_gold_receipt_type()
+		configured = _get_customer_gold_receipt_type()
 	except Exception:
 		configured = None
 

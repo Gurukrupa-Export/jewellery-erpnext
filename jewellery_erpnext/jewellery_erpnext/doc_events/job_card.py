@@ -5,6 +5,7 @@ from frappe.query_builder.custom import ConstantColumn
 from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import flt, get_link_to_form
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
 from jewellery_erpnext.utils import get_variant_of_item
 
 
@@ -116,6 +117,7 @@ def add_qc_params(self):
 
 @frappe.whitelist()
 def set_warehouse(operation, company):
+	require_doctype_perm("Job Card", "read")
 	if operation:
 		warehouse = frappe.get_all(
 			"Operation Warehouse",
@@ -139,6 +141,8 @@ def create_new_job_card(
 	workstation,
 	employee,
 ):
+	require_doctype_perm("Job Card", "create")
+	require_doc_perm("Work Order", work_order)
 	doc = frappe.new_doc("Job Card")
 	doc.company = company
 	doc.posting_date = posting_date
@@ -196,6 +200,9 @@ def create_stock_entry(
 	to_job_card=None,
 	next_operation=None,
 ):
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
+	require_doc_perm("Job Card", from_job_card)
 	doc = frappe.new_doc("Stock Entry")
 	doc.stock_entry_type = "Material Transfer for Manufacture"
 	doc.company = company
@@ -234,6 +241,9 @@ def create_stock_entry_material_receipt(
 	to_job_card=None,
 	next_operation=None,
 ):
+	require_doctype_perm("Stock Entry", "create")
+	require_doctype_perm("Stock Entry", "submit")
+	require_doc_perm("Job Card", from_job_card)
 	doc = frappe.new_doc("Stock Entry")
 	doc.stock_entry_type = "Material Receipt"
 	doc.company = company
@@ -273,6 +283,13 @@ def create_internal_transfer(
 	next_operation=None,
 	balance_gross=None,
 ):
+	require_doctype_perm("Job Card Internal Transfer", "create")
+	if from_job_card:
+		require_doc_perm("Job Card", from_job_card)
+	if from_combine_job_card:
+		require_doc_perm("Combine Job Card", from_combine_job_card)
+	if to_job_card:
+		require_doc_perm("Job Card", to_job_card, "write")
 	if balance_gross < gross_wt:
 		return frappe.throw(_("Gross Weight Greater Than Balance Gross !"))
 	doc = frappe.new_doc("Job Card Internal Transfer")
@@ -1099,6 +1116,7 @@ def set_total_out_weight_fields(self):
 
 @frappe.whitelist()
 def stock_entry_detail(item):
+	require_doc_perm("Job Card", item)
 	job_card = frappe.get_doc("Job Card", item)
 
 	JobCard = frappe.qb.DocType("Job Card")
