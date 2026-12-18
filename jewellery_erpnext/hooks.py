@@ -567,6 +567,8 @@ doc_events = {
 		"autoname": "jewellery_erpnext.jewellery_erpnext.customization.batch.batch.autoname",
 	},
 	"Stock Reconciliation": {
+		# Rows can't change while it is in Send For Approval (also its children's, on their side).
+		"before_validate": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_items_locked_in_approval",
 		"validate": [
 			# Empty Department -> the current user's Employee department.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_department_from_employee",
@@ -575,6 +577,8 @@ doc_events = {
 			# 100 rows (queued by ERPNext) fails before it is queued, not in the background job.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_pending_transit",
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_department",
+			# A group warehouse on a row saves but fails on Approve (stock ledger): refuse it on save.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_group_warehouse_rows",
 			# Item Group summary, pure weight, signed Stock Comparison difference and its totals.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_reconciliation_summaries",
 		],
@@ -588,9 +592,17 @@ doc_events = {
 		# reverses the stock value and the GL on cancel; without this the ledger kept the
 		# event, overstating the liability the settlement JE is computed from. A no-op for
 		# every Stock Reconciliation that wrote no customer gold events.
-		"on_cancel": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
+		"on_cancel": [
+			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
+			# Cancels its submitted Child Stock Reconcilations (before Frappe's back-link check)
+			# and shows them the Cancelled status.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.cancel_child_reconciliations",
+		],
 		# Submits the draft Child Stock Reconcilations of this Stock Reconciliation.
 		"on_submit": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.submit_child_reconciliations",
+		# Its Child Stock Reconcilations show its status (Draft, Send For Approval, Submitted...).
+		"on_update": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.sync_child_reconciliation_status",
+		"on_update_after_submit": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.sync_child_reconciliation_status",
 	},
 	"Payment Entry": {
 		"on_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.payment_entry.on_submit",

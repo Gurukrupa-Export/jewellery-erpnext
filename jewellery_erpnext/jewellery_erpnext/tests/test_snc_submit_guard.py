@@ -14,6 +14,19 @@ from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events import (
 	utils as batch_utils,
 )
 
+# Create SNC also refuses unless every work order of the PMO is in the last department
+# (snc._throw_unless_all_in_last_department, covered by test_create_snc_last_department).
+# The work orders here are mocks with no PMO on the site, so that check is switched off.
+_last_department_check = patch.object(snc, "_throw_unless_all_in_last_department")
+
+
+def setUpModule():
+	_last_department_check.start()
+
+
+def tearDownModule():
+	_last_department_check.stop()
+
 
 class _Doc(SimpleNamespace):
 	"""SimpleNamespace that also supports Frappe-style ``.get()`` access."""
