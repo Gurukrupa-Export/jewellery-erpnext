@@ -1,4 +1,20 @@
 import frappe
+from frappe.utils import cint
+
+
+def skip_pure_gold_calculation(company):
+	"""True when Company."Calculate Pure Gold Qty" is unticked.
+
+	A company that does not manufacture (e.g. a hallmarking centre) unticks it, so
+	metal rows skip the Manufacturing Setting Pure Gold Item lookup instead of
+	blocking the save. A missing field (before migrate) or no company reads as
+	ticked and keeps the old behaviour.
+	"""
+	if not company:
+		return False
+
+	value = frappe.get_cached_value("Company", company, "custom_calculate_pure_gold_qty")
+	return value is not None and not cint(value)
 
 
 def get_purity_percentage(item):

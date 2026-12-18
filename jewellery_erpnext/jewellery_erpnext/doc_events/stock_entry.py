@@ -19,6 +19,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.up
 )
 from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
 	get_purity_percentage,
+	skip_pure_gold_calculation,
 )
 from jewellery_erpnext.utils import get_item_from_attribute, get_variant_of_item, update_existing, group_aggregate_with_concat
 
@@ -32,6 +33,9 @@ def before_validate(self, method):
 		self.update_batches()
 
 	pure_item_purity = None
+
+	# Company."Calculate Pure Gold Qty" unticked -> metal rows skip the Pure Gold Item lookup.
+	skip_pure_gold = skip_pure_gold_calculation(self.company)
 
 	dir_staus_data = frappe._dict()
 
@@ -50,7 +54,7 @@ def before_validate(self, method):
 				frappe.throw(
 					_("Stock Entry not allowed for {0} in between transit").format(row.manufacturing_operation)
 				)
-		if row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in ['Customer Goods Transfer','Customer Goods Issue','Customer Goods Received']:
+		if not skip_pure_gold and row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in ['Customer Goods Transfer','Customer Goods Issue','Customer Goods Received']:
 			if not pure_item_purity:
 				# pure_item = frappe.db.get_value("Manufacturing Setting", self.company, "pure_gold_item")
 
