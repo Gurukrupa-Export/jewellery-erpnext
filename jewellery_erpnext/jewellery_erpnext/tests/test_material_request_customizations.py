@@ -1401,3 +1401,49 @@ class TestValidateAlternativeItemWarehouse(IntegrationTestCase):
 	def test_new_request_is_not_checked(self, *mocks):
 		mr = self._mr(None, "Waxing RSV - GEPL", is_new=True)
 		mr_before_validate.validate_alternative_item_warehouse(mr)
+
+
+@patch(_MR_BV + ".prefetch_purity_percentages")
+class TestCompanyPureGoldSwitch(IntegrationTestCase):
+	"""Company "Calculate Pure Gold Qty" unticked: metal rows skip the Pure Gold Item."""
+
+	@patch("frappe.db.get_value", return_value=None)
+	def test_unticked_saves_metal_rows_and_keeps_totals(
+		self, mock_get_value, _prefetch
+	):
+		mr = _totals_mr(
+			[
+				_totals_row(qty=1.008, pcs="1", variant="M", item_code="M-G-24KT"),
+				_totals_row(qty=0.5, pcs="2"),
+			]
+		)
+		mr.company = "HALLMARK-CO"
+		mr.items[0].custom_pure_qty = 3  # a client-supplied value must not survive
+		with patch.object(
+			mr_before_validate, "skip_pure_gold_calculation", return_value=True
+		) as skip:
+			mr_before_validate.update_pure_qty(mr)
+		skip.assert_called_once_with("HALLMARK-CO")
+		mock_get_value.assert_not_called()  # no Manufacturing Setting lookup
+		self.assertEqual(mr.items[0].custom_pure_qty, 0)
+		self.assertAlmostEqual(mr.custom_total_quantity, 1.508, places=3)
+		self.assertEqual(mr.custom_total_pcs, 3)
+
+	@patch("frappe.db.get_value", return_value=None)
+	def test_ticked_still_needs_the_pure_gold_item(self, _get_value, _prefetch):
+		mr = _totals_mr([_totals_row(qty=1.008, variant="M", item_code="M-G-24KT")])
+		mr.company = "HALLMARK-CO"
+		with patch.object(
+			mr_before_validate, "skip_pure_gold_calculation", return_value=False
+		), self.assertRaises(frappe.ValidationError) as ctx:
+			mr_before_validate.update_pure_qty(mr)
+		self.assertIn("Select Manufacturer", str(ctx.exception))
+
+	def test_unticked_prefetches_nothing(self, mock_prefetch):
+		mr = _totals_mr([_totals_row(qty=1.0, variant="M", item_code="M-G-24KT")])
+		mr.company = "HALLMARK-CO"
+		with patch.object(
+			mr_before_validate, "skip_pure_gold_calculation", return_value=True
+		):
+			mr_before_validate.update_pure_qty(mr)
+		self.assertEqual(list(mock_prefetch.call_args[0][0]), [])
