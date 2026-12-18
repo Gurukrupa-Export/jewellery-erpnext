@@ -299,42 +299,46 @@ def tax(self):
 				if self.tax_category == "In-State":
 					if not self.is_reverse_charge:
 						tax = frappe.db.sql(
-							f"""select tax_type,tax_rate
+							"""select tax_type,tax_rate
 								from `tabItem Tax Template Detail`
-								where parent = '{item_tax_template}'
-									and tax_type not like '%IGST%'
-									and tax_type like 'Output%'
-									and tax_type not like '%RCM%'""",
+								where parent = %(item_tax_template)s
+									and tax_type not like '%%IGST%%'
+									and tax_type like 'Output%%'
+									and tax_type not like '%%RCM%%'""",
+							{"item_tax_template": item_tax_template},
 							as_dict=1,
 						)
 					else:
 						tax = frappe.db.sql(
-							f"""select tax_type,tax_rate
+							"""select tax_type,tax_rate
 								from `tabItem Tax Template Detail`
-								where parent = '{item_tax_template}'
-									and (tax_type like '%RCM%' or (tax_type like 'Output%' and tax_type not like 'Input%'))
-									and tax_type not like '%IGST%'""",
+								where parent = %(item_tax_template)s
+									and (tax_type like '%%RCM%%' or (tax_type like 'Output%%' and tax_type not like 'Input%%'))
+									and tax_type not like '%%IGST%%'""",
+							{"item_tax_template": item_tax_template},
 							as_dict=1,
 						)
 
 				else:
 					if not self.is_reverse_charge:
 						tax = frappe.db.sql(
-							f"""select tax_type,tax_rate
+							"""select tax_type,tax_rate
 								from `tabItem Tax Template Detail`
-								where parent = '{item_tax_template}'
-									and tax_type like '%IGST%'
-									and tax_type like 'Output%'
-									and tax_type not like '%RCM%'""",
+								where parent = %(item_tax_template)s
+									and tax_type like '%%IGST%%'
+									and tax_type like 'Output%%'
+									and tax_type not like '%%RCM%%'""",
+							{"item_tax_template": item_tax_template},
 							as_dict=1,
 						)
 					else:
 						tax = frappe.db.sql(
-							f"""select tax_type,tax_rate
+							"""select tax_type,tax_rate
 								from `tabItem Tax Template Detail`
-								where parent = '{item_tax_template}'
-									and (tax_type like '%RCM%' or tax_type like 'Output%')
-									and tax_type like '%IGST%'""",
+								where parent = %(item_tax_template)s
+									and (tax_type like '%%RCM%%' or tax_type like 'Output%%')
+									and tax_type like '%%IGST%%'""",
+							{"item_tax_template": item_tax_template},
 							as_dict=1,
 						)
 					# frappe.throw(f"{tax}")
