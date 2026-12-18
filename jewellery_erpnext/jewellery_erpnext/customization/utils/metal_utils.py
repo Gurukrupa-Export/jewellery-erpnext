@@ -1,4 +1,33 @@
 import frappe
+from frappe.utils import cint
+
+#: Company Check field (patch add_company_calculate_pure_gold_qty_field), ticked by default.
+PURE_GOLD_SWITCH = "custom_calculate_pure_gold_qty"
+
+
+def skip_pure_gold_calculation(company):
+	"""True when Company."Calculate Pure Gold Qty" is unticked.
+
+	A company that does not manufacture (a hallmarking centre, say) keeps no Manufacturing
+	Setting Pure Gold Item, so its metal rows would stop the Stock Entry / Material Request
+	save. Unticking the box skips that lookup and leaves Pure Qty blank. A missing field
+	(before migrate), an unknown company or no company reads as ticked: today's behaviour.
+	"""
+	if not company or not isinstance(company, str):
+		return False
+	if not frappe.db.has_column("Company", PURE_GOLD_SWITCH):
+		return False
+
+	# A query-builder read, not get_value / get_cached_value: the Stock Entry and Material
+	# Request saves (and their tests, which stub get_value wholesale) must not depend on
+	# what get_value returns for unrelated doctypes.
+	company_table = frappe.qb.DocType("Company")
+	rows = (
+		frappe.qb.from_(company_table)
+		.select(company_table[PURE_GOLD_SWITCH])
+		.where(company_table.name == company)
+	).run()
+	return bool(rows) and rows[0][0] is not None and not cint(rows[0][0])
 
 
 def _fetch_purity_percentages(items):
