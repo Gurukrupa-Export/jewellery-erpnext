@@ -2,6 +2,7 @@
 jewellery_erpnext.patches.rename_mould_no_to_mould_id
 jewellery_erpnext.patches.dedupe_mould_item_code
 jewellery_erpnext.patches.rename_is_main_slip_required_to_is_raw_material
+jewellery_erpnext.patches.rename_child_stock_reconcilation_to_physical #2026-12-18 Child Stock Reconcilation -> Physical Stock Reconciliation (before the doctype sync)
 
 [post_model_sync]
 # jewellery_erpnext.patches.sed_copy_to_mop
@@ -175,3 +176,4 @@ jewellery_erpnext.patches.add_stock_reconciliation_purity_difference #2026-12-17
 jewellery_erpnext.patches.set_stock_comparison_child_qty_fetched #2026-12-17 Existing Stock Comparison rows count as child quantity fetched
 jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-17 Purity-wise Difference on existing Stock Reconciliations
 jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-18 Pure Positive / Negative Qty on existing Purity-wise Difference rows
+jewellery_erpnext.patches.set_stock_comparison_physical_difference #2026-12-18 Stock Comparison difference = physical - Stock Reconciliation, pure weight truncated
