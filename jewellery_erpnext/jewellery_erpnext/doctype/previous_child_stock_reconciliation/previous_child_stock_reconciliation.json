@@ -21,13 +21,13 @@
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "Stock Reconciliation Number",
-   "options": "Child Stock Reconcilation"
+   "options": "Physical Stock Reconciliation"
   }
  ],
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2024-04-24 18:43:25.781665",
+ "modified": "2026-12-18 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Previous Child Stock Reconciliation",

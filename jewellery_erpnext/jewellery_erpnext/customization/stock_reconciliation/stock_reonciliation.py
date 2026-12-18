@@ -1,4 +1,5 @@
 import json
+from decimal import ROUND_DOWN, Decimal
 
 import frappe
 from erpnext.stock.doctype.stock_reconciliation.stock_reconciliation import (
@@ -18,7 +19,6 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import 
 	prefetch_purity_percentages,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import (
-	pure_weight,
 	purity_of,
 )
 from jewellery_erpnext.utils import bulk_map
@@ -156,9 +156,32 @@ def validate_department(self, method=None):
 # ------------------------------------------------------------------------------------------------
 
 
+PURE_WEIGHT_STEP = Decimal("0.001")
+
+
+def pure_weight_exact(qty, purity):
+	"""qty x purity % / 100, exact: Decimals built from the numbers' shortest text, so 2.035 x
+	91.75 is 1.8671125 (a float product can land just under a cut-off and lose 0.001)."""
+	return Decimal(repr(flt(qty))) * Decimal(repr(flt(purity))) / 100
+
+
+def truncate_pure_weight(value):
+	"""A pure weight to 3 decimals, cut toward zero, never rounded up: 0.45875 -> 0.458,
+	-1.146875 -> -1.146. Pure gold is never shown above what the metal holds."""
+	return float(Decimal(value).quantize(PURE_WEIGHT_STEP, rounding=ROUND_DOWN)) or 0.0
+
+
+def pure_weight(qty, purity):
+	"""Pure (24KT) weight of ``qty`` at ``purity`` %, truncated to 3 decimals. A total is the sum
+	of the rows' exact values (``pure_weight_exact``), truncated once: summing rows already cut
+	(or rounded) drifts it by 0.001 per row."""
+	return truncate_pure_weight(pure_weight_exact(qty, purity))
+
+
 def format_pure_weight(value):
-	"""The summary's Pure Weight text: 3 decimals, or "" (no pure weight for the group)."""
-	return "" if value is None else f"{flt(value, PRECISION):.{PRECISION}f}"
+	"""The summary's Pure Weight text: 3 decimals (truncated), or "" (no pure weight for the
+	group)."""
+	return "" if value is None else f"{truncate_pure_weight(value):.{PRECISION}f}"
 
 
 def build_item_group_summary(rows, purities=None):
@@ -168,8 +191,8 @@ def build_item_group_summary(rows, purities=None):
 	Returns ``(summary_rows, grand_total_gram)``. Carat is converted at carat x 0.2 (carat / 5);
 	UOMs without a gram value (Nos, ...) get 0 and stay out of the grand total. ``pure_weight`` is
 	the sum of qty x purity % / 100 over the group's metal and finding rows (``purities``:
-	``{item_code: purity %}``), as text; it is "" for Alloy and for groups with no such rows (a
-	Float column cannot stay empty: Frappe saves None as 0).
+	``{item_code: purity %}``), truncated once, as text; it is "" for Alloy and for groups with no
+	such rows (a Float column cannot stay empty: Frappe saves None as 0).
 	"""
 	purities = purities or {}
 	totals, pure = {}, {}
@@ -179,11 +202,10 @@ def build_item_group_summary(rows, purities=None):
 		key = (cstr(row.get("item_group")), cstr(row.get("stock_uom")))
 		totals[key] = totals.get(key, 0.0) + flt(row.get("qty"))
 		if key[0] not in NO_PURE_WEIGHT_GROUPS and row.item_code in purities:
-			# Unrounded, rounded once per group (format_pure_weight): rounding every row first
+			# Exact, truncated once per group (format_pure_weight): cutting every row first
 			# drifted the total (646 Finding rows: 3117.253 instead of 3397.539 x 91.75% = 3117.242).
-			pure[key] = (
-				pure.get(key, 0.0)
-				+ flt(row.get("qty")) * flt(purities[row.item_code]) / 100
+			pure[key] = pure.get(key, Decimal(0)) + pure_weight_exact(
+				row.get("qty"), purities[row.item_code]
 			)
 
 	summary, grand_total = [], 0.0
@@ -204,24 +226,24 @@ def build_item_group_summary(rows, purities=None):
 
 
 def _child_qty_known(row):
-	"""Whether a Stock Comparison row's child quantity is a count: "Get Child Stock
-	Reconcilliation" fetched it (``child_qty_fetched``), or it is non-zero (typed in). A row Save
+	"""Whether a Stock Comparison row's physical quantity is a count: "Get Physical Stock
+	Reconciliation" fetched it (``child_qty_fetched``), or it is non-zero (typed in). A row Save
 	added from Items before the children's quantities were fetched has 0 there, which means "not
 	counted yet"."""
 	return bool(cint(row.get("child_qty_fetched")) or flt(row.get("qty")))
 
 
 def difference_summary(rows):
-	"""Set each Stock Comparison row's signed ``diff_qty`` (Stock Reconciliation qty - Child Stock
-	Reconciliation qty) and return ``(positive_total, negative_total)``; the negative total is a
-	magnitude. A row not counted yet (``_child_qty_known``) has no difference: it stays out of the
+	"""Set each Stock Comparison row's signed ``diff_qty`` (Physical Stock Reconciliation qty -
+	Stock Reconciliation qty: positive = more counted than this reconciliation holds) and return
+	``(positive_total, negative_total)``; the negative total is a magnitude. A row not counted yet (``_child_qty_known``) has no difference: it stays out of the
 	totals, the pure weight and the Purity-wise Difference, and the site's "Adjust Qty" Server
 	Script (which reads ``diff_qty``) does not flag the reconciliation for approval because of
 	it."""
 	positive = negative = 0.0
 	for row in rows:
 		diff = (
-			flt(flt(row.get("currenty_qty")) - flt(row.get("qty")), PRECISION)
+			flt(flt(row.get("qty")) - flt(row.get("currenty_qty")), PRECISION)
 			if _child_qty_known(row)
 			else 0.0
 		)
@@ -243,7 +265,7 @@ PURITY_ATTRIBUTE = "Metal Touch"
 
 def _comparison_by_work_order(items):
 	"""Stock Comparison rows are keyed by Manufacturing Work Order when any Items row has one,
-	else by Item Code (the rule of the "Get Child Stock Reconcilliation" button since it began)."""
+	else by Item Code (the rule of the "Get Physical Stock Reconciliation" button since it began)."""
 	return any(row.get("custom_manufacturing_work_order") for row in items)
 
 
@@ -271,10 +293,10 @@ def sync_comparison_from_items(doc):
 	(qty, custom_gross_weight) and Qty to Adjust are never touched here.
 
 	Every save while the comparison is editable (``_comparison_editable``: the Draft -> Send For
-	Approval save still copies the final Items), whether or not a Child Stock Reconcilation exists
-	yet. A row added here has no child quantity yet (``child_qty_fetched`` 0), so it shows no
-	difference -- and gives the site's "Adjust Qty" Server Script nothing to flag -- until "Get
-	Child Stock Reconcilliation" fetches the children's quantities (``difference_summary``)."""
+	Approval save still copies the final Items), whether or not a Physical Stock Reconciliation
+	exists yet. A row added here has no physical quantity yet (``child_qty_fetched`` 0), so it shows
+	no difference -- and gives the site's "Adjust Qty" Server Script nothing to flag -- until "Get
+	Physical Stock Reconciliation" fetches the counted quantities (``difference_summary``)."""
 	if not doc.meta.has_field("custom_stock_comparison") or not _comparison_editable(doc):
 		return
 	items = doc.get("items") or []
@@ -355,8 +377,8 @@ def sync_comparison_from_items(doc):
 
 @frappe.whitelist()
 def get_child_reconciliation_totals(stock_reconciliation, by_work_order=0):
-	"""The children's side of Stock Comparison: the quantities and gross weight every Child Stock
-	Reconcilation of ``stock_reconciliation`` (not cancelled) counted, summed per key (Manufacturing
+	"""The physical side of Stock Comparison: the quantities and gross weight every Physical Stock
+	Reconciliation of ``stock_reconciliation`` (not cancelled) counted, summed per key (Manufacturing
 	Work Order when ``by_work_order``, else Item Code). Totals, so fetching again never
 	double-counts."""
 	frappe.has_permission(
@@ -415,9 +437,10 @@ def purity_difference_summary(rows, purities=None):
 	columns are magnitudes. Purity rows first, then groups, each by name.
 
 	The pure columns are the same differences as pure (24KT) weight: each row's difference x its
-	own item's purity % (``pure_weight``), then summed -- one Metal Touch can hold items of more
-	than one purity (91.75 and 91.6 are both 22KT), so the total is never converted with a single
-	purity. A row whose item has no metal purity (``purity_items``: diamonds, gemstones, Alloy)
+	own item's purity %, summed exactly and truncated once (``pure_weight_exact``) -- one Metal
+	Touch can hold items of more than one purity (91.75 and 91.6 are both 22KT), so the total is
+	never converted with a single purity, and summing rows already rounded put it 0.001 high
+	(22KT 1.000 + 1.035 at 91.75: 0.918 + 0.950 = 1.868, but 2.035 x 91.75% = 1.867). A row whose item has no metal purity (``purity_items``: diamonds, gemstones, Alloy)
 	adds 0 there. ``purities`` is ``purity_items`` of the rows' items; read here when not given."""
 	codes = sorted({cstr(r.get("item_code")) for r in rows if r.get("item_code")})
 	if purities is None:
@@ -450,9 +473,11 @@ def purity_difference_summary(rows, purities=None):
 			touch.get(row.item_code) or cstr(details.get("item_group")) or _("Other")
 		)
 		key = (0 if is_purity else 1, label, cstr(details.get("stock_uom")))
-		entry = totals.setdefault(key, [0.0, 0.0, 0.0, 0.0])
+		entry = totals.setdefault(key, [0.0, 0.0, Decimal(0), Decimal(0)])
 		pure = (
-			pure_weight(diff, purities[row.item_code]) if row.item_code in purities else 0.0
+			pure_weight_exact(diff, purities[row.item_code])
+			if row.item_code in purities
+			else Decimal(0)
 		)
 		if diff > 0:
 			entry[0] += diff
@@ -466,8 +491,8 @@ def purity_difference_summary(rows, purities=None):
 			"uom": uom or None,
 			"positive_difference_qty": flt(positive, PRECISION),
 			"negative_difference_qty": flt(negative, PRECISION),
-			"pure_positive_difference_qty": flt(pure_positive, PRECISION),
-			"pure_negative_difference_qty": flt(pure_negative, PRECISION),
+			"pure_positive_difference_qty": truncate_pure_weight(pure_positive),
+			"pure_negative_difference_qty": truncate_pure_weight(pure_negative),
 		}
 		for (_kind, label, uom), (
 			positive,
@@ -525,12 +550,12 @@ def _summary_key(rows):
 
 def set_reconciliation_summaries(self, method=None):
 	"""validate: Item Group summary (with its pure weight), the rows' pure weight and the signed
-	Stock Comparison difference with its positive / negative totals. Each field is set only when it exists, so code
-	deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save.
+	Stock Comparison difference (physical - this reconciliation) with its positive / negative
+	totals. Each field is set only when it exists, so code deployed ahead of ``add_stock_reconciliation_summary_fields`` does not break the save.
 
 	Each draft save first takes this reconciliation's own quantities into Stock Comparison from
-	Items (``sync_comparison_from_items``); the children's side comes from "Get Child Stock
-	Reconcilliation", and a row shows a difference only once that side is known. The positive /
+	Items (``sync_comparison_from_items``); the children's side comes from "Get Physical Stock
+	Reconciliation", and a row shows a difference only once that side is known. The positive /
 	negative difference is also summarised per purity."""
 	items = self.get("items") or []
 	sync_comparison_from_items(self)
@@ -1002,15 +1027,15 @@ def set_department_from_employee(self, method=None):
 		self.custom_department = department
 
 
-CHILD_RECONCILIATION = "Child Stock Reconcilation"
+CHILD_RECONCILIATION = "Physical Stock Reconciliation"
 CHILD_STATUS_FIELD = "stock_reconciliation_status"
-# The Stock Reconciliation workflow state a Child Stock Reconcilation may be linked in.
+# The Stock Reconciliation workflow state a Physical Stock Reconciliation may be linked in.
 DRAFT_STATE = "Draft"
 DOCSTATUS_LABELS = {0: "Draft", 1: "Submitted", 2: "Cancelled"}
 
 
 def reconciliation_status(workflow_state, docstatus):
-	"""What a Child Stock Reconcilation shows as its Stock Reconciliation's status: the workflow
+	"""What a Physical Stock Reconciliation shows as its Stock Reconciliation's status: the workflow
 	state, else Draft / Submitted / Cancelled from the docstatus.
 
 	A cancelled document is always "Cancelled": a cancel made in code (doc.cancel(), a script, a
@@ -1129,7 +1154,7 @@ def validate_items_locked_in_approval(self, method=None):
 
 
 def set_child_reconciliation_status(name, status):
-	"""Write ``status`` on every Child Stock Reconcilation of Stock Reconciliation ``name``. Their
+	"""Write ``status`` on every Physical Stock Reconciliation of Stock Reconciliation ``name``. Their
 	modified / modified_by move too, so "Last Edited" shows when the parent's state moved them."""
 	if not name or not _has_field(CHILD_RECONCILIATION, CHILD_STATUS_FIELD):
 		return
@@ -1150,7 +1175,7 @@ def sync_child_reconciliation_status(self, method=None):
 
 
 def cancel_child_reconciliations(self, method=None):
-	"""on_cancel: cancel the submitted Child Stock Reconcilations of this Stock Reconciliation and
+	"""on_cancel: cancel the submitted Physical Stock Reconciliations of this Stock Reconciliation and
 	show them its Cancelled status (drafts keep docstatus 0). Runs before Frappe's back-link check,
 	so the submitted children do not block the cancel. A child that fails stops the cancel."""
 	for name in frappe.get_all(
@@ -1165,10 +1190,10 @@ def cancel_child_reconciliations(self, method=None):
 			child.cancel()
 		except frappe.ValidationError as e:
 			frappe.throw(
-				_("Child Stock Reconcilation {0} could not be cancelled: {1}").format(
+				_("Physical Stock Reconciliation {0} could not be cancelled: {1}").format(
 					frappe.bold(name), cstr(e)
 				),
-				title=_("Child Stock Reconcilation Not Cancelled"),
+				title=_("Physical Stock Reconciliation Not Cancelled"),
 			)
 	sync_child_reconciliation_status(self)
 
@@ -1178,7 +1203,7 @@ def cancel_child_reconciliations(self, method=None):
 def draft_stock_reconciliation_query(
 	doctype, txt, searchfield, start, page_len, filters
 ):
-	"""Link options for Child Stock Reconcilation.stock_reconcillation: the Stock Reconciliations
+	"""Link options for Physical Stock Reconciliation.stock_reconcillation: the Stock Reconciliations
 	in Draft, of the child's department when it has one (``filters.department``)."""
 	filters = frappe._dict(filters or {})
 	conditions = {"docstatus": 0}
@@ -1201,24 +1226,24 @@ def draft_stock_reconciliation_query(
 
 
 def submit_child_reconciliations(self, method=None):
-	"""on_submit: submit every draft Child Stock Reconcilation of this Stock Reconciliation. A
+	"""on_submit: submit every draft Physical Stock Reconciliation of this Stock Reconciliation. A
 	child that fails stops the submit (same transaction), so nothing is left half-submitted."""
 	for name in frappe.get_all(
-		"Child Stock Reconcilation",
+		CHILD_RECONCILIATION,
 		filters={"stock_reconcillation": self.name, "docstatus": 0},
 		pluck="name",
 		order_by="name asc",
 	):
-		child = frappe.get_doc("Child Stock Reconcilation", name)
+		child = frappe.get_doc(CHILD_RECONCILIATION, name)
 		child.flags.ignore_permissions = True
 		try:
 			child.submit()
 		except frappe.ValidationError as e:
 			frappe.throw(
-				_("Child Stock Reconcilation {0} could not be submitted: {1}").format(
+				_("Physical Stock Reconciliation {0} could not be submitted: {1}").format(
 					frappe.bold(name), cstr(e)
 				),
-				title=_("Child Stock Reconcilation Not Submitted"),
+				title=_("Physical Stock Reconciliation Not Submitted"),
 			)
 
 
