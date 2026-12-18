@@ -170,3 +170,7 @@ jewellery_erpnext.patches.audit_customer_gold_items_removal
 jewellery_erpnext.patches.backfill_customer_gold_gl_narration #2026-11-17 Customer Gold GL narration for receipts, returns and settlement JEs
 jewellery_erpnext.patches.set_customer_gold_rate_precision_3 #2026-11-25 Customer Gold rate fields at 3 decimals
 jewellery_erpnext.patches.add_sales_order_item_ownership_amount_fields
+jewellery_erpnext.patches.set_child_stock_reconcilation_status #2026-12-15 Child Stock Reconcilation shows its Stock Reconciliation's status
+jewellery_erpnext.patches.add_stock_reconciliation_purity_difference #2026-12-17 Stock Reconciliation positive / negative difference per purity
+jewellery_erpnext.patches.set_stock_comparison_child_qty_fetched #2026-12-17 Existing Stock Comparison rows count as child quantity fetched
+jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-17 Purity-wise Difference on existing Stock Reconciliations
