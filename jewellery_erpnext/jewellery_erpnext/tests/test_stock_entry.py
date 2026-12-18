@@ -1162,6 +1162,63 @@ class TestBeforeValidate(_StockEntryTestCase):
 		self.assertTrue(raised)
 		self.assertIn("Pure Gold Item", throw.call_args[0][0])
 
+	# ---- Company "Calculate Pure Gold Qty" (metal_utils.skip_pure_gold_calculation)
+
+	def _no_pure_item(self, skip):
+		"""Pipeline where the Pure Gold Item lookup finds nothing (it throws if reached)."""
+		return self._patched_pipeline(
+			get_value=patch.object(se_events.frappe.db, "get_value", return_value=None),
+			get_all=patch.object(se_events.frappe, "get_all", return_value=[]),
+			MANUFACTURER=patch.object(se_events, "MANUFACTURER", None),
+			skip=patch.object(
+				se_events, "skip_pure_gold_calculation", return_value=skip
+			),
+		)
+
+	def test_unticked_company_saves_metal_row_without_pure_gold_item(self):
+		row = self._row(custom_variant_of="M", qty=1.008, custom_pure_qty=3)
+		se = self._make_se([row], company="HALLMARK-CO")
+		ctx = self._no_pure_item(skip=True)
+		with ctx["validate_ir"], ctx["validate_loss_ownership_carried"], ctx[
+			"validate_pcs"
+		], ctx["allow_zero_valuation"], ctx["bulk_map"], ctx["get_value"], ctx[
+			"get_all"
+		] as get_all, ctx["MANUFACTURER"], ctx["skip"] as skip:
+			se_events.before_validate(se, method=None)
+		skip.assert_called_once_with("HALLMARK-CO")
+		get_all.assert_not_called()  # no Manufacturing Setting lookup at all
+		# Blank, and a client-supplied value does not survive.
+		self.assertEqual(row.custom_pure_qty, 0)
+		# The rest of the row loop still runs.
+		self.assertEqual(row.inventory_type, "Regular Stock")
+
+	def test_ticked_company_still_needs_the_pure_gold_item(self):
+		row = self._row(custom_variant_of="M", qty=1.008)
+		se = self._make_se([row], company="HALLMARK-CO")
+		ctx = self._no_pure_item(skip=False)
+		with ctx["validate_ir"], ctx["validate_loss_ownership_carried"], ctx[
+			"validate_pcs"
+		], ctx["allow_zero_valuation"], ctx["bulk_map"], ctx["get_value"], ctx[
+			"get_all"
+		], ctx["MANUFACTURER"], ctx["skip"]:
+			raised, throw = _capture_throw(se_events.before_validate, se, method=None)
+		self.assertTrue(raised)
+		self.assertIn("Pure Gold Item", throw.call_args[0][0])
+
+	def test_unticked_company_leaves_non_metal_rows_alone(self):
+		row = self._row(
+			item_code="D-1", custom_variant_of="D", qty=2, custom_pure_qty=None
+		)
+		se = self._make_se([row], company="HALLMARK-CO")
+		ctx = self._no_pure_item(skip=True)
+		with ctx["validate_ir"], ctx["validate_loss_ownership_carried"], ctx[
+			"validate_pcs"
+		], ctx["allow_zero_valuation"], ctx["bulk_map"], ctx["get_value"], ctx[
+			"get_all"
+		], ctx["MANUFACTURER"], ctx["skip"]:
+			se_events.before_validate(se, method=None)
+		self.assertIsNone(row.custom_pure_qty)
+
 	def test_pure_qty_zero(self):
 		row = self._row(custom_variant_of="M", qty=0)
 		se = self._pure_se(row)
@@ -4431,6 +4488,8 @@ class TestMwoMopLinkAgainstRealRows(IntegrationTestCase):
 		self.assertEqual(refs(self.mwo_a), (self.pmo, self.mop_a))
 		self.assertEqual(refs(stale), (self.pmo, None))
 		self.assertEqual(refs(child), (self.pmo, None))
+
+
 class TestPureQtyExcludedTypes(IntegrationTestCase):
 	"""``_pure_qty_excluded_types`` — the Customer Gold flag's only effect here.
 
@@ -5034,3 +5093,36 @@ class TestCreateParentBatchesPurchaseReceiptLeg(TestCreateParentBatches):
 		doc = self._pr()
 		doc.items[0].customer = None
 		self.assertEqual(self._run(doc), [])
+
+
+# ------------------------------------------- metal_utils.skip_pure_gold_calculation
+class TestSkipPureGoldCalculation(IntegrationTestCase):
+	"""Company "Calculate Pure Gold Qty": only an explicit 0 skips the Pure Gold Item."""
+
+	def _skip(self, company, value=None, has_column=True, found=True):
+		from jewellery_erpnext.jewellery_erpnext.customization.utils import metal_utils
+
+		qb = MagicMock()
+		run = qb.from_.return_value.select.return_value.where.return_value.run
+		run.return_value = [(value,)] if found else []
+		with patch.object(
+			metal_utils.frappe.db, "has_column", return_value=has_column
+		), patch.object(metal_utils.frappe, "qb", qb):
+			return metal_utils.skip_pure_gold_calculation(company)
+
+	def test_unticked_skips(self):
+		self.assertTrue(self._skip("HALLMARK-CO", value=0))
+
+	def test_ticked_does_not_skip(self):
+		self.assertFalse(self._skip("GE", value=1))
+
+	def test_missing_field_before_migrate_does_not_skip(self):
+		self.assertFalse(self._skip("GE", value=0, has_column=False))
+
+	def test_unknown_company_or_null_value_does_not_skip(self):
+		self.assertFalse(self._skip("NO-SUCH-CO", found=False))
+		self.assertFalse(self._skip("GE", value=None))
+
+	def test_no_company_does_not_skip(self):
+		self.assertFalse(self._skip(None, value=0))
+		self.assertFalse(self._skip(MagicMock(), value=0))
