@@ -9,17 +9,20 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.bom_weights import 
 from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
 	get_purity_percentage,
 	prefetch_purity_percentages,
+	skip_pure_gold_calculation,
 )
 
 
-def _is_pure_qty_row(self, row):
+def _is_pure_qty_row(self, row, skip_pure_gold=False):
 	"""Rows whose pure quantity is derived from metal purity.
 
 	Written once and used by both the prefetch and the loop below so the two can never come
-	to select different rows.
+	to select different rows. ``skip_pure_gold``: Company."Calculate Pure Gold Qty" is
+	unticked, so no row is (``skip_pure_gold_calculation``).
 	"""
 	return (
-		row.custom_variant_of in ["M", "F"]
+		not skip_pure_gold
+		and row.custom_variant_of in ["M", "F"]
 		and self.custom_transfer_type != "Transfer To Branch"
 	)
 
@@ -28,6 +31,8 @@ def update_pure_qty(self):
 	self.custom_total_quantity = 0
 	self.custom_total_pcs = 0
 	pure_item_purity = None
+	# Company."Calculate Pure Gold Qty" unticked: no Pure Gold Item lookup, Pure Qty blank.
+	skip_pure_gold = skip_pure_gold_calculation(getattr(self, "company", None))
 
 	# One query for every purity this document needs, rather than one per distinct item.
 	# ``get_purity_percentage`` is request-cached, so priming it here also serves the Stock
@@ -36,7 +41,7 @@ def update_pure_qty(self):
 	prefetch_purity_percentages(
 		row.custom_alternative_item or row.item_code
 		for row in self.items
-		if _is_pure_qty_row(self, row)
+		if _is_pure_qty_row(self, row, skip_pure_gold)
 	)
 
 	for row in self.items:
@@ -49,7 +54,11 @@ def update_pure_qty(self):
 		# Stock Entry Detail.pcs.
 		self.custom_total_pcs += cint(row.pcs)
 
-		if _is_pure_qty_row(self, row):
+		if skip_pure_gold and row.custom_variant_of in ["M", "F"]:
+			# Nothing is computed for this company; never keep a client-supplied value.
+			row.custom_pure_qty = 0
+
+		if _is_pure_qty_row(self, row, skip_pure_gold):
 			if not pure_item_purity:
 				# pure_item = frappe.db.get_value("Manufacturing Setting", self.company, "pure_gold_item")
 

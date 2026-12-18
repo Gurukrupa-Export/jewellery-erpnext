@@ -19,6 +19,7 @@ from frappe.utils import cint, flt
 # )
 from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import (
 	get_purity_percentage,
+	skip_pure_gold_calculation,
 )
 from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership import (
 	validate_loss_ownership_carried,
@@ -144,6 +145,9 @@ def before_validate(self, method):
 		self.update_batches()
 
 	pure_item_purity = None
+	# Company."Calculate Pure Gold Qty" unticked (a company that does not manufacture):
+	# metal rows skip the Pure Gold Item lookup below and Pure Qty stays blank.
+	skip_pure_gold = skip_pure_gold_calculation(getattr(self, "company", None))
 
 	dir_staus_data = frappe._dict()
 
@@ -186,11 +190,20 @@ def before_validate(self, method):
 						row.manufacturing_operation
 					)
 				)
-		if row.custom_variant_of in ["M", "F"] and self.stock_entry_type not in [
-			"Customer Goods Transfer",
-			"Customer Goods Issue",
-			"Customer Goods Received",
-		]:
+		if skip_pure_gold and row.custom_variant_of in ["M", "F"]:
+			# Nothing is computed for this company; never keep a client-supplied value.
+			row.custom_pure_qty = 0
+
+		if (
+			not skip_pure_gold
+			and row.custom_variant_of in ["M", "F"]
+			and self.stock_entry_type
+			not in [
+				"Customer Goods Transfer",
+				"Customer Goods Issue",
+				"Customer Goods Received",
+			]
+		):
 			if not pure_item_purity:
 				if self.stock_entry_type == "Material Transfer":
 					manufacturer = None
