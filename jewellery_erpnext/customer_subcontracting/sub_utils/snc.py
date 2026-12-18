@@ -207,6 +207,7 @@ def create_snc(mwo):
 		frappe.throw(
 			_("Create SNC is not available for this Manufacturing Work Order.")
 		)
+	_throw_unless_all_in_last_department(mwo)
 
 	original_transfer = _get_original_material_transfer(mwo.name)
 	pmo_is_customer_gold = _is_customer_gold(mwo)
@@ -419,6 +420,53 @@ def create_snc(mwo):
 # regular gold, first the very batch the Outwork order just returned -- by a Material
 # Transfer (WORK ORDER). Only the SAME item is taken this way: a conversion's mirror leg must
 # run where its owner leg runs, which a lender's stock cannot promise.
+
+
+def _throw_unless_all_in_last_department(mwo):
+	"""Create SNC runs only once every work order of the PMO has reached the last department
+	(Tagging), checked before anything is created. Same rule and query as the serial-number
+	work order's submit (``ManufacturingWorkOrder.validate_other_work_orders``); the clicked
+	work order counts too. The serial-number (FG) work order is left out: it stays in the
+	Serial Number department."""
+	last_department, pending = _mwos_not_in_last_department(mwo)
+	if pending:
+		frappe.throw(
+			_(
+				"Create SNC needs every Manufacturing Work Order of {0} in {1}. "
+				"Not there yet:<br>{2}"
+			).format(
+				frappe.bold(mwo.manufacturing_order),
+				frappe.bold(last_department),
+				"<br>".join(f"- <b>{name}</b>" for name in pending),
+			),
+			title=_("Work Orders Not in {0}").format(last_department),
+		)
+
+
+def _mwos_not_in_last_department(mwo):
+	"""``(last department, MWOs of the PMO not in it)``: not cancelled, not split; the
+	serial-number (FG) work order is left out."""
+	last_department = frappe.db.get_value(
+		"Department Operation",
+		{"is_last_operation": 1, "manufacturer": mwo.manufacturer},
+		"department",
+	)
+	if not last_department:
+		frappe.throw(_("Please set last operation first in Department Operation"))
+	pending = frappe.get_all(
+		"Manufacturing Work Order",
+		filters={
+			"manufacturing_order": mwo.manufacturing_order,
+			"docstatus": ["!=", 2],
+			"department": ["!=", last_department],
+			"has_split_mwo": 0,
+			# The serial-number work order stays in Serial Number, never in Tagging.
+			"for_fg": 0,
+		},
+		pluck="name",
+		order_by="name asc",
+	)
+	return last_department, pending
 
 
 def _deferred_receive_warehouse(mwo, warehouses):
