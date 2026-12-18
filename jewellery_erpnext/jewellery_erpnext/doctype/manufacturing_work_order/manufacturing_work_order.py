@@ -373,11 +373,9 @@ class ManufacturingWorkOrder(Document):
 		for name in mops:
 			mop = frappe.get_doc("Manufacturing Operation", name)
 			mop.status = "Finished"
-			if mop.department == "Computer Aided Manufacturing - GEPL":
-				# CAM operations may reference a Manufacturing Plan that no longer exists
+			if mop.department in ["Computer Aided Manufacturing - GEPL","Computer Aided Designing - GEPL"]:
 				mop.flags.ignore_links = True
 			mop.save()
-		# closed MWO can no longer be used in Employee IR
 		self.db_set("status", "Closed")
 		frappe.msgprint(
 			_("{0} Manufacturing Operation(s) marked as Finished.").format(len(mops))
