@@ -34,6 +34,7 @@ frappe.ui.form.on("Stock Reconciliation", {
 
 	refresh(frm) {
 		sr_toggle_employee_button(frm);
+		sr_toggle_mwo_comparison(frm);
 		// A meta re-sync re-runs the DB Client Script, which adds its button handler again.
 		sr_take_over_get_child_button();
 		// onload runs once per document per session, but a reload (Reload, save, submit, reopening
@@ -64,8 +65,22 @@ frappe.ui.form.on("Stock Reconciliation Item", {
 	qty: sr_schedule_recalculate,
 	item_group: sr_schedule_recalculate,
 	stock_uom: sr_schedule_recalculate,
-	items_remove: sr_schedule_recalculate,
+	items_remove(frm) {
+		sr_schedule_recalculate(frm);
+		sr_toggle_mwo_comparison(frm);
+	},
+	custom_manufacturing_work_order: sr_toggle_mwo_comparison,
 });
+
+// "Manufacturing Work Order Comparison" (custom_mwo, drawn by the DB Client Script "Stock
+// Reconciliation Get work Order"): only on a work-order reconciliation, i.e. when an Items row has a
+// Manufacturing Work Order (the rule that keys Stock Comparison by work order,
+// stock_reonciliation._comparison_by_work_order). An item reconciliation has nothing to compare there.
+function sr_toggle_mwo_comparison(frm) {
+	if (!frm.fields_dict.custom_mwo) return;
+	const by_work_order = (frm.doc.items || []).some((row) => row.custom_manufacturing_work_order);
+	frm.toggle_display("custom_mwo", by_work_order);
+}
 
 frappe.ui.form.on("Stock Comparison", {
 	qty: sr_schedule_recalculate,
@@ -73,7 +88,8 @@ frappe.ui.form.on("Stock Comparison", {
 	custom_stock_comparison_remove: sr_schedule_recalculate,
 });
 
-// Positive amounts green, negative red (zero stays neutral). Display only: a formatter on the
+// Positive amounts green, negative red (zero stays neutral). The difference is physical - this
+// reconciliation, so positive = more counted than the books hold. Display only: a formatter on the
 // docfield, used by the read-only header totals and the Stock Comparison grid.
 const SR_SIGN_COLOURS = [
 	// [doctype, fieldname, which sign the stored value means]
@@ -83,6 +99,8 @@ const SR_SIGN_COLOURS = [
 	["Stock Comparison", "pure_weight", "signed"],
 	["Stock Reconciliation Purity Difference", "positive_difference_qty", "positive"],
 	["Stock Reconciliation Purity Difference", "negative_difference_qty", "negative"], // a magnitude
+	["Stock Reconciliation Purity Difference", "pure_positive_difference_qty", "positive"],
+	["Stock Reconciliation Purity Difference", "pure_negative_difference_qty", "negative"], // a magnitude
 ];
 
 function sr_sign_formatter(sign) {
@@ -136,11 +154,23 @@ async function sr_purities(frm, item_codes) {
 	return cache;
 }
 
-function sr_pure_weight(qty, purity) {
-	return purity ? flt((flt(qty) * flt(purity)) / 100, SR_PRECISION) : 0;
+// qty x purity % / 100 in whole units of 1e-9 (qty in 0.001, purity in 0.0001): exact, so a sum
+// of rows is exact too and 1.835 never becomes 1.834 (stock_reonciliation.pure_weight_exact).
+function sr_pure_units(qty, purity) {
+	return Math.round(flt(qty) * 1e3) * Math.round(flt(purity) * 1e4);
 }
 
-// The child quantity is a count once Get Child fetched it, or when it is non-zero (typed in);
+// Pure weight units cut (never rounded up) to 3 decimals: 0.45875 -> 0.458, -1.146875 -> -1.146
+// (stock_reonciliation.truncate_pure_weight).
+function sr_truncate_pure_units(units) {
+	return Math.trunc(units / 1e6) / 1e3 || 0;
+}
+
+function sr_pure_weight(qty, purity) {
+	return purity ? sr_truncate_pure_units(sr_pure_units(qty, purity)) : 0;
+}
+
+// The physical quantity is a count once Get Physical fetched it, or when it is non-zero (typed in);
 // stock_reonciliation._child_qty_known.
 function sr_child_qty_known(row) {
 	return Boolean(cint(row.child_qty_fetched) || flt(row.qty));
@@ -172,8 +202,8 @@ async function sr_recalculate(frm) {
 			const key = JSON.stringify([row.item_group || "", row.stock_uom || ""]);
 			totals[key] = (totals[key] || 0) + flt(row.qty);
 			if (!SR_NO_PURE_WEIGHT_GROUPS.includes(row.item_group) && purity[row.item_code]) {
-				// Unrounded, rounded once per group below (as on the server).
-				pure[key] = (pure[key] || 0) + (flt(row.qty) * flt(purity[row.item_code])) / 100;
+				// Exact, truncated once per group below (as on the server).
+				pure[key] = (pure[key] || 0) + sr_pure_units(row.qty, purity[row.item_code]);
 			}
 		});
 		frm.clear_table("custom_item_group_summary");
@@ -190,19 +220,22 @@ async function sr_recalculate(frm) {
 				row.uom = uom || null;
 				row.total_qty = flt(totals[key], SR_PRECISION);
 				row.total_qty_in_gram = in_gram;
-				row.pure_weight = key in pure ? flt(pure[key], SR_PRECISION).toFixed(SR_PRECISION) : "";
+				row.pure_weight =
+					key in pure ? sr_truncate_pure_units(pure[key]).toFixed(SR_PRECISION) : "";
 			});
 		frm.doc.custom_grand_total_gram = flt(grand_total, SR_PRECISION);
 	}
 
-	// Signed difference (Stock Reconciliation qty - Child Stock Reconciliation qty) and its totals
+	// Signed difference (Physical Stock Reconciliation qty - Stock Reconciliation qty) and its totals
 	let positive = 0;
 	let negative = 0;
 	const comparison_pure_weight = frappe.meta.has_field("Stock Comparison", "pure_weight");
 	comparison.forEach((row) => {
-		// A row not counted yet (Save added it before Get Child) has no difference, as on the
+		// A row not counted yet (Save added it before Get Physical) has no difference, as on the
 		// server.
-		row.diff_qty = sr_child_qty_known(row) ? flt(flt(row.currenty_qty) - flt(row.qty), SR_PRECISION) : 0;
+		row.diff_qty = sr_child_qty_known(row)
+			? flt(flt(row.qty) - flt(row.currenty_qty), SR_PRECISION)
+			: 0;
 		if (row.diff_qty > 0) positive += row.diff_qty;
 		if (row.diff_qty < 0) negative -= row.diff_qty;
 		if (comparison_pure_weight) {
@@ -322,8 +355,8 @@ function sr_get_items_dialog(frm) {
 	dialog.show();
 }
 
-// The Get Items dialog's warehouse is the Default Warehouse (set_warehouse), which a Child Stock
-// Reconcilation fetches from its Stock Reconciliation: set when chosen, replaced when changed,
+// The Get Items dialog's warehouse is the Default Warehouse (set_warehouse), which a Physical Stock
+// Reconciliation fetches from its Stock Reconciliation: set when chosen, replaced when changed,
 // cleared when emptied. Set directly, not with frm.set_value: ERPNext's set_warehouse handler
 // (autofill_warehouse) would rewrite the warehouse of every row already in the table.
 function sr_set_default_warehouse(frm, warehouse) {
@@ -489,7 +522,7 @@ function sr_lock_items_for_approval(frm) {
 		const base = frappe.meta.get_docfield(frm.doctype, fieldname);
 		frm.set_df_property(fieldname, "read_only", locked ? 1 : cint(base?.read_only));
 	});
-	// "Get Child Stock Reconcilliation" fills Stock Comparison.
+	// "Get Physical Stock Reconciliation" fills Stock Comparison.
 	if (frm.fields_dict.custom_get_child_stock_reconcilliation) {
 		const base = frappe.meta.get_docfield(frm.doctype, "custom_get_child_stock_reconcilliation");
 		frm.toggle_display("custom_get_child_stock_reconcilliation", !locked && !cint(base?.hidden));
@@ -504,10 +537,10 @@ function sr_lock_items_for_approval(frm) {
 	frappe.after_ajax(() => setTimeout(remove_row_buttons, 0));
 }
 
-// "Get Child Stock Reconcilliation": the children's side of Stock Comparison. This
+// "Get Physical Stock Reconciliation": the physical side of Stock Comparison. This
 // reconciliation's own quantities are put there on save
 // (stock_reonciliation.sync_comparison_from_items), as rows "not counted yet" (child_qty_fetched
-// 0, no difference); this button adds what every Child Stock Reconcilation (not cancelled)
+// 0, no difference); this button adds what every Physical Stock Reconciliation (not cancelled)
 // counted, as totals, so pressing it again never double-counts, and marks every row fetched. It
 // replaces the handler of the DB Client Script "Stock Reconciliation Get work Order" (one child at
 // a time, both sides at once); the rest of that script is untouched.
@@ -538,7 +571,7 @@ async function sr_get_child_quantities(frm) {
 		{ stock_reconciliation: frm.doc.name, by_work_order: by_work_order ? 1 : 0 }
 	);
 	if (!children.length) {
-		frappe.msgprint(__("No Child Stock Reconcilation is linked to {0}.", [frm.doc.name]));
+		frappe.msgprint(__("No Physical Stock Reconciliation is linked to {0}.", [frm.doc.name]));
 		return;
 	}
 	const key = (row) => (by_work_order ? row.custom_manufacturing_work_order : row.item_code) || "";
@@ -592,9 +625,9 @@ async function sr_get_child_quantities(frm) {
 	await sr_recalculate(frm);
 	frm.dirty();
 	frappe.msgprint({
-		title: __("Child Quantities Fetched"),
+		title: __("Physical Quantities Fetched"),
 		message: __(
-			"Quantities counted in {0} Child Stock Reconcilation(s): {1}. Save to update the Purity-wise Difference.",
+			"Quantities counted in {0} Physical Stock Reconciliation(s): {1}. Save to update the Purity-wise Difference.",
 			[children.length, children.join(", ")]
 		),
 		indicator: "green",
