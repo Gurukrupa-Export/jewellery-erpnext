@@ -77,6 +77,7 @@ frappe.ui.form.on("Employee IR", {
 				filters: {
 					department: frm.doc.department,
 					custom_operation: frm.doc.operation,
+					status: "Active",
 				},
 			};
 		});
