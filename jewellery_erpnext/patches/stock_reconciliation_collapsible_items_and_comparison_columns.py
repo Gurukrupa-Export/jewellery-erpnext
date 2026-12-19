@@ -1,16 +1,11 @@
-"""Stock Reconciliation: collapsible Items section, fixed Stock Comparison columns.
+"""Stock Reconciliation: Stock Comparison columns in code.
 
 ITEMS SECTION
 -------------
-A Stock Reconciliation can carry thousands of item rows, and the Stock Comparison sits
-below them. ``sb9`` (the ERPNext section holding ``items``, the "Get Physical Stock
-Reconciliation" button and the Item Group summary) becomes a collapsible "Items" section,
-like the sections of the Parent Manufacturing Order form. It stays open while the table is
-empty, so the button is in reach on a new document, and is collapsed once items are in.
-
-``sb9`` is an ERPNext field, so this is Property Setters, not a JSON change. A new custom
-Section Break around ``items`` is not an option: ``Meta.sort_fields`` moves a custom Section
-Break to the END of the section named in ``insert_after``.
+This patch used to make ERPNext's whole items section (``sb9``) collapsible. Only the
+Items table is meant to collapse, so that moved to
+``stock_reconciliation_collapsible_items_table``, which also removes the ``sb9`` Property
+Setters this patch wrote on the sites where it already ran.
 
 STOCK COMPARISON COLUMNS
 ------------------------
@@ -29,33 +24,13 @@ Idempotent.
 import json
 
 import frappe
-from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.model.utils.user_settings import clear_user_settings_cache, sync_user_settings
 
 PARENT = "Stock Reconciliation"
 GRID = "Stock Comparison"
 
-ITEMS_SECTION = {
-	"label": ("Items", "Data"),
-	"collapsible": ("1", "Check"),
-	"collapsible_depends_on": ("eval:!(doc.items || []).length", "Code"),
-}
-
 
 def execute():
-	if not frappe.get_meta(PARENT).has_field("sb9"):
-		return
-
-	for prop, (value, property_type) in ITEMS_SECTION.items():
-		make_property_setter(
-			PARENT,
-			"sb9",
-			prop,
-			value,
-			property_type,
-			validate_fields_for_doctype=False,
-		)
-
 	frappe.db.delete(
 		"Property Setter",
 		{
