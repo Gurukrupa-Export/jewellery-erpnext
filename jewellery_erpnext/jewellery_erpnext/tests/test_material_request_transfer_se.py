@@ -219,6 +219,79 @@ class TestCreateTransferSEIdempotency(IntegrationTestCase):
 		new_se.submit.assert_called_once()
 		mock_lookup.assert_called_once_with("MR-001")
 
+	def _transfer_with_alternative(self, reserved_item, item_code, alternative):
+		"""Run _create_transfer_se for one reserve row; return (new_se row, set_value mock)."""
+		mr = MagicMock()
+		mr.custom_reserve_se = "SE-RESERVE"
+		mr.get = MagicMock(return_value=None)
+		mr.items = [
+			SimpleNamespace(
+				name="MRI-1", item_code=item_code, custom_alternative_item=alternative
+			)
+		]
+		row = SimpleNamespace(
+			material_request_item="MRI-1",
+			item_code=reserved_item,
+			batch_no="BATCH-RESERVED",
+			s_warehouse="WH-SOURCE",
+			t_warehouse="WH-RSV",
+			serial_and_batch_bundle="SABB-1",
+		)
+		new_se = MagicMock()
+		new_se.items = [row]
+		with patch(f"{_MR}.frappe.get_doc", side_effect=[mr, MagicMock()]), patch(
+			f"{_MR}.frappe.copy_doc", return_value=new_se
+		), patch(f"{_MR}.get_submitted_from_reserve_se", return_value=None), patch(
+			f"{_MR}._entry_belongs_to", return_value=True
+		), patch(
+			f"{_MR}.mri_warehouse_map", return_value={"MRI-1": "WH-SET"}
+		), patch(f"{_MR}.frappe.db.set_value") as set_value:
+			mr_mod._create_transfer_se("MR-001")
+		new_se.submit.assert_called_once()
+		return row, set_value, mr.items[0]
+
+	def test_alternative_set_after_reservation_moves_the_reserved_item(self):
+		"""KGJPL-MR-MF-26-66012: 6B reserved with its own batch, alternative 4 set afterwards.
+		The copy swapped in 4 and kept the 6B batch: "Batch ... does not belong to Item"."""
+		row, set_value, mr_row = self._transfer_with_alternative(
+			reserved_item="D-6B", item_code="D-6B", alternative="D-4"
+		)
+
+		self.assertEqual(row.item_code, "D-6B")
+		self.assertEqual(row.batch_no, "BATCH-RESERVED")
+		self.assertEqual((row.s_warehouse, row.t_warehouse), ("WH-RSV", "WH-SET"))
+		set_value.assert_called_once_with(
+			"Material Request Item",
+			"MRI-1",
+			"custom_alternative_item",
+			"D-6B",
+			update_modified=False,
+		)
+		self.assertEqual(mr_row.custom_alternative_item, "D-6B")
+
+	def test_alternative_changed_again_after_reservation_follows_the_reserved_one(self):
+		row, set_value, _mr_row = self._transfer_with_alternative(
+			reserved_item="D-ALT-A", item_code="D-ORIG", alternative="D-ALT-B"
+		)
+
+		self.assertEqual(row.item_code, "D-ALT-A")
+		set_value.assert_called_once_with(
+			"Material Request Item",
+			"MRI-1",
+			"custom_alternative_item",
+			"D-ALT-A",
+			update_modified=False,
+		)
+
+	def test_alternative_reserved_as_chosen_is_left_alone(self):
+		row, set_value, mr_row = self._transfer_with_alternative(
+			reserved_item="D-4", item_code="D-6B", alternative="D-4"
+		)
+
+		self.assertEqual(row.item_code, "D-4")
+		set_value.assert_not_called()
+		self.assertEqual(mr_row.custom_alternative_item, "D-4")
+
 	def tearDown(self):
 		return super().tearDown()
 
