@@ -142,12 +142,73 @@ class TestWarehouseMSLTrackingLayout(UnitTestCase):
 		)
 
 
+# GK live's saved field_order (Customize Form, 2026-12-18): the section is listed, so
+# Frappe uses this order and ignores the section's insert_after.
+LIVE_FIELD_ORDER = list(CUSTOMIZED_FIELD_ORDER)
+LIVE_FIELD_ORDER.insert(LIVE_FIELD_ORDER.index(IN_TRANSIT), MSL_SECTION)
+
+
 class TestMoveWarehouseMSLTrackingPatch(UnitTestCase):
 	def test_reapplies_the_fixed_definition_and_clears_the_cache(self):
 		with (
 			patch.object(move_patch, "ensure_warehouse_msl_tracking_field") as ensure,
+			patch.object(move_patch, "move_msl_fields_in_field_order") as move,
 			patch.object(move_patch.frappe, "clear_cache") as clear_cache,
 		):
 			move_patch.execute()
 		ensure.assert_called_once_with()
+		move.assert_called_once_with()
 		clear_cache.assert_called_once_with(doctype="Warehouse")
+
+	def test_saved_field_order_overrides_the_fixed_insert_after(self):
+		"""Guards the test itself: on GK live's order the fixed insert_after alone still hides it."""
+		order, fields = _layout(_msl_custom_fields(), LIVE_FIELD_ORDER)
+		self.assertEqual(_section_of(IN_TRANSIT, order, fields), MSL_SECTION)
+
+	def test_moved_field_order_gives_the_field_back_to_transit(self):
+		fixed = move_patch.msl_after_in_transit(LIVE_FIELD_ORDER)
+		order, fields = _layout(_msl_custom_fields(), fixed)
+		self.assertEqual(_section_of(IN_TRANSIT, order, fields), "transit_section")
+		at = fixed.index(IN_TRANSIT)
+		self.assertEqual(fixed[at + 1], MSL_SECTION)
+		self.assertEqual(sorted(fixed), sorted(LIVE_FIELD_ORDER))
+
+	def test_both_msl_fields_follow_the_in_transit_field_in_their_order(self):
+		saved = [MSL_TABLE, "warehouse_type", MSL_SECTION, IN_TRANSIT, "tree_details"]
+		self.assertEqual(
+			move_patch.msl_after_in_transit(saved),
+			["warehouse_type", IN_TRANSIT, MSL_SECTION, MSL_TABLE, "tree_details"],
+		)
+
+	def test_nothing_to_change(self):
+		in_place = ["warehouse_type", IN_TRANSIT, MSL_SECTION, MSL_TABLE, "tree_details"]
+		for label, saved in {
+			"already in place": in_place,
+			"no MSL field listed": CUSTOMIZED_FIELD_ORDER,
+			"no in-transit field listed": ["warehouse_type", MSL_SECTION],
+			"empty": [],
+		}.items():
+			with self.subTest(label):
+				self.assertIsNone(move_patch.msl_after_in_transit(saved))
+
+	def test_updates_only_the_saved_field_order(self):
+		ps = frappe._dict(name="Warehouse-main-field_order", value=json.dumps(LIVE_FIELD_ORDER))
+		with (
+			patch.object(move_patch.frappe.db, "get_value", return_value=ps),
+			patch.object(move_patch.frappe.db, "set_value") as set_value,
+		):
+			move_patch.move_msl_fields_in_field_order()
+		set_value.assert_called_once_with(
+			"Property Setter",
+			ps.name,
+			"value",
+			json.dumps(move_patch.msl_after_in_transit(LIVE_FIELD_ORDER)),
+		)
+
+	def test_no_saved_field_order_is_left_alone(self):
+		with (
+			patch.object(move_patch.frappe.db, "get_value", return_value=None),
+			patch.object(move_patch.frappe.db, "set_value") as set_value,
+		):
+			move_patch.move_msl_fields_in_field_order()
+		set_value.assert_not_called()
