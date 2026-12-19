@@ -479,6 +479,56 @@ class TestLockWaitClause(IntegrationTestCase):
 		return super().tearDown()
 
 
+class TestUpdateByPrimaryKey(IntegrationTestCase):
+	"""update_by_primary_key: set_value with a filter dict, but locking only the rows it changes
+	(a filtered UPDATE no index serves locks the whole table under REPEATABLE READ)."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def test_reads_the_names_then_updates_them_by_primary_key(self):
+		filters = {"docstatus": 2, "manufacturing_operation": "MOP-9"}
+		with (
+			patch.object(
+				lock_order.frappe.db, "get_values", return_value=["R-2", "R-1", "R-2"]
+			) as read,
+			patch.object(lock_order.frappe.db, "set_value") as write,
+		):
+			names = lock_order.update_by_primary_key(
+				"Department IR Operation", filters, "manufacturing_operation", None
+			)
+		self.assertEqual(names, ["R-1", "R-2"])
+		read.assert_called_once_with(
+			"Department IR Operation", filters, "name", pluck=True, order_by="name asc"
+		)
+		write.assert_called_once_with(
+			"Department IR Operation",
+			{
+				"docstatus": 2,
+				"manufacturing_operation": "MOP-9",
+				"name": ("in", ["R-1", "R-2"]),
+			},
+			"manufacturing_operation",
+			None,
+			update_modified=True,
+		)
+		self.assertEqual(filters, {"docstatus": 2, "manufacturing_operation": "MOP-9"})
+
+	def test_nothing_matching_writes_nothing(self):
+		with (
+			patch.object(lock_order.frappe.db, "get_values", return_value=[]),
+			patch.object(lock_order.frappe.db, "set_value") as write,
+		):
+			self.assertEqual(
+				lock_order.update_by_primary_key("Thing", {"a": 1}, "b", 2), []
+			)
+		write.assert_not_called()
+
+	def tearDown(self):
+		return super().tearDown()
+
+
 class TestLockRowsByName(IntegrationTestCase):
 	"""_lock_rows_by_name and its two callers (lock_manufacturing_operations, lock_work_orders):
 	one primary-key FOR UPDATE per distinct row, in sorted order, returning the locking reads."""
