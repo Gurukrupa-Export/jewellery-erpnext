@@ -3061,6 +3061,18 @@ def create_test_data():
 
 			_stock_reconciliation_item_code_optional_for_work_orders()
 
+			from jewellery_erpnext.patches.set_child_stock_reconcilation_status import (
+				execute as _set_child_stock_reconcilation_status,
+			)
+
+			_set_child_stock_reconcilation_status()
+
+			from jewellery_erpnext.patches.add_stock_reconciliation_purity_difference import (
+				execute as _add_stock_reconciliation_purity_difference,
+			)
+
+			_add_stock_reconciliation_purity_difference()
+
 			from jewellery_erpnext.patches.add_mr_is_free_item_field import (
 				execute as _ensure_mr_is_free_item_field,
 			)

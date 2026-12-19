@@ -215,11 +215,19 @@ doc_events = {
 			# Fills inventory_type / customer from the source batch, so the SLE this row
 			# writes carries a lane instead of NULL. See the module docstring.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.inventory_dimension.set_sales_inventory_type",
+			# After the line above, so the Sales Type decides the lane: Outright is Regular
+			# Stock, Outwork is Customer Goods. Delivery Note only.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.delivery_note.set_row_inventory_dimension",
 		],
 		# C12/CG-T139: entitlement must BLOCK before any SLE exists. before_submit is the only
 		# slot both late enough to see the batch and early enough to stop the movement -- see
 		# validate_customer_gold_entitlement for why validate and on_submit are not.
-		"before_submit": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.validate_customer_gold_entitlement",
+		"before_submit": [
+			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.validate_customer_gold_entitlement",
+			# Outright / Outwork fix the row lane, so name the pieces that are in stock in the
+			# other lane before ERPNext refuses them with its generic message.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.delivery_note.validate_serial_lane",
+		],
 		# C12: a Delivery Note ALWAYS posts stock -- there is no update_stock field on it --
 		# so every submitted DN is a physical fulfilment and gets a customer-gold event.
 		# Delivery Note previously had no on_submit hook at all.
@@ -621,6 +629,8 @@ doc_events = {
 		"autoname": "jewellery_erpnext.jewellery_erpnext.customization.batch.batch.autoname",
 	},
 	"Stock Reconciliation": {
+		# Rows can't change while it is in Send For Approval (also its children's, on their side).
+		"before_validate": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_items_locked_in_approval",
 		"validate": [
 			# Empty Department -> the current user's Employee department.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_department_from_employee",
@@ -629,6 +639,8 @@ doc_events = {
 			# 100 rows (queued by ERPNext) fails before it is queued, not in the background job.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_pending_transit",
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_department",
+			# A group warehouse on a row saves but fails on Approve (stock ledger): refuse it on save.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.validate_no_group_warehouse_rows",
 			# Item Group summary, pure weight, signed Stock Comparison difference and its totals.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.set_reconciliation_summaries",
 		],
@@ -642,9 +654,17 @@ doc_events = {
 		# reverses the stock value and the GL on cancel; without this the ledger kept the
 		# event, overstating the liability the settlement JE is computed from. A no-op for
 		# every Stock Reconciliation that wrote no customer gold events.
-		"on_cancel": "jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
-		# Submits the draft Child Stock Reconcilations of this Stock Reconciliation.
+		"on_cancel": [
+			"jewellery_erpnext.customer_subcontracting.customer_gold_fulfilment.reverse_revaluation",
+			# Cancels its submitted Physical Stock Reconciliations (before Frappe's back-link check)
+			# and shows them the Cancelled status.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.cancel_child_reconciliations",
+		],
+		# Submits the draft Physical Stock Reconciliations of this Stock Reconciliation.
 		"on_submit": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.submit_child_reconciliations",
+		# Its Physical Stock Reconciliations show its status (Draft, Send For Approval, Submitted...).
+		"on_update": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.sync_child_reconciliation_status",
+		"on_update_after_submit": "jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation.sync_child_reconciliation_status",
 	},
 	"Payment Entry": {
 		"on_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.payment_entry.on_submit",

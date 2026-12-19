@@ -20,6 +20,7 @@
   "qty",
   "pure_weight",
   "diff_qty",
+  "child_qty_fetched",
   "qty_to_adjust",
   "valuation_rate",
   "amount",
@@ -104,7 +105,7 @@
    "fieldname": "qty",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Quantity in Child Reconciliation"
+   "label": "Quantity in Physical Reconciliation"
   },
   {
    "fieldname": "valuation_rate",
@@ -258,10 +259,20 @@
   },
   {
    "columns": 1,
+   "description": "Quantity in Physical Reconciliation - Quantity in Stock Reconciliation: positive when more was counted.",
    "fieldname": "diff_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "Difference ",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "description": "Set by Get Physical Stock Reconciliation. Until then a row with no physical quantity is not counted yet, so it shows no difference.",
+   "fieldname": "child_qty_fetched",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Physical Quantity Fetched",
    "read_only": 1
   },
   {
@@ -288,7 +299,7 @@
   {
    "fieldname": "custom_gross_weight",
    "fieldtype": "Float",
-   "label": "Gross Weight in Child Reconciliation"
+   "label": "Gross Weight in Physical Reconciliation"
   },
   {
    "fieldname": "gross_weight_in_stock_reconciliation",

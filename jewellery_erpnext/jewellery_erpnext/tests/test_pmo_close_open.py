@@ -1565,8 +1565,30 @@ class TestNextCloseStep(_Base):
 					self._step(doc, frappe._dict(entries=[], stopped=[]))
 
 
-def _sed(mr, se, mop=None):
-	return frappe._dict(material_request=mr, parent=se, manufacturing_operation=mop)
+def _sed(mr, se, mop=None, item=None, batch=None, s=None, t=None, qty=0):
+	return frappe._dict(
+		material_request=mr,
+		parent=se,
+		manufacturing_operation=mop,
+		item_code=item,
+		batch_no=batch,
+		s_warehouse=s,
+		t_warehouse=t,
+		transfer_qty=qty,
+	)
+
+
+# PMO-KGJPL-MU00196-004-0003's request: to reserve, from reserve into Setting's reserve, then a
+# department transfer back to Diamond Bagging RM.
+RM, RSV, SET_RSV = "Diamond Bagging RM", "Diamond Bagging RSV", "Diamond Setting RSV"
+
+
+def _round_trip(mr, entries=("SE-1", "SE-2", "SE-3"), batch="B-1", qty=0.07, back=RM):
+	legs = ((RM, RSV), (RSV, SET_RSV), (SET_RSV, back))
+	return [
+		_sed(mr, se, item="D-NT", batch=batch, s=s, t=t, qty=qty)
+		for se, (s, t) in zip(entries, legs)
+	]
 
 
 class TestCloseStockPlan(_Base):
@@ -1663,6 +1685,110 @@ class TestCloseStockPlan(_Base):
 			},
 		]
 		self.assertEqual(TestProblems._problems(self, "Close", docs, moved=moved), [])
+
+	def test_a_department_transfer_back_to_where_it_started_keeps_its_chain(self):
+		"""PMO-KGJPL-MU00196-004-0003: cancelling MAT-STE-56629 took 0.07 out of Diamond
+		Bagging RM a second time, a negative-batch error."""
+		plan, asked = self._plan(_round_trip("MR-A") + [_sed("MR-B", "SE-4")])
+		self.assertEqual(plan.entries, ["SE-4"])
+		self.assertEqual(plan.returned, ["MR-A"])
+		self.assertEqual(plan.issued, [])
+		self.assertEqual(asked["stopped_from"], ["MR-B"])
+
+	def test_every_batch_back_where_it_started_leaves_nothing_to_cancel(self):
+		rows = _round_trip("MR-A", batch="B-1", qty=0.27) + _round_trip(
+			"MR-A", batch="B-2", qty=0.335
+		)
+		plan, asked = self._plan(rows)
+		self.assertEqual(plan.entries, [])
+		self.assertEqual(plan.returned, ["MR-A"])
+		self.assertNotIn("stopped_from", asked)
+
+	def test_stock_still_in_another_department_is_cancelled_as_before(self):
+		plan, _asked = self._plan(_round_trip("MR-A")[:2])
+		self.assertEqual(plan.entries, ["SE-2", "SE-1"])
+		self.assertEqual(plan.returned, [])
+
+	def test_a_transfer_to_a_third_warehouse_is_not_a_return(self):
+		plan, _asked = self._plan(_round_trip("MR-A", back="Diamond Setting RM"))
+		self.assertEqual(plan.entries, ["SE-3", "SE-2", "SE-1"])
+		self.assertEqual(plan.returned, [])
+
+	def test_one_batch_back_and_one_still_out_is_cancelled(self):
+		rows = (
+			_round_trip("MR-A", batch="B-1")
+			+ _round_trip("MR-A", entries=("SE-1", "SE-2"), batch="B-2")[:2]
+		)
+		plan, _asked = self._plan(rows)
+		self.assertEqual(plan.entries, ["SE-3", "SE-2", "SE-1"])
+		self.assertEqual(plan.returned, [])
+
+	def test_batches_are_not_netted_against_each_other(self):
+		# Out with B-1, back with B-2: the same quantity, but not the same stock.
+		rows = [
+			_sed("MR-A", "SE-1", item="D-NT", batch="B-1", s=RM, t=RSV, qty=0.07),
+			_sed("MR-A", "SE-2", item="D-NT", batch="B-2", s=RSV, t=RM, qty=0.07),
+		]
+		plan, _asked = self._plan(rows)
+		self.assertEqual(plan.returned, [])
+		self.assertEqual(plan.entries, ["SE-2", "SE-1"])
+
+	def test_a_request_sharing_an_entry_with_a_returned_one_is_left_too(self):
+		rows = _round_trip("MR-A") + [
+			_sed("MR-B", "SE-3", item="D-X", batch="B-9", s=SET_RSV, t=RM, qty=1),
+			_sed("MR-C", "SE-5", item="D-Y", batch="B-8", s=RM, t=RSV, qty=1),
+		]
+		plan, _asked = self._plan(rows)
+		self.assertEqual(plan.returned, ["MR-A", "MR-B"])
+		self.assertEqual(plan.entries, ["SE-5"])
+
+	def test_issued_wins_over_returned_in_the_message(self):
+		rows = _round_trip("MR-A") + [
+			_sed(
+				"MR-A",
+				"SE-4",
+				mop="MOP-1",
+				item="D-NT",
+				batch="B-1",
+				s=RM,
+				t="WIP",
+				qty=0,
+			)
+		]
+		plan, _asked = self._plan(rows)
+		self.assertEqual(plan.issued, ["MR-A"])
+		self.assertEqual(plan.returned, [])
+		self.assertEqual(plan.entries, [])
+
+	def test_returned_stock_does_not_block_the_synchronous_close(self):
+		docs = _docs(mrs=[_mr("MR-A", "Material Transferred", docstatus=1)])
+		moved = [dict(r) for r in _round_trip("MR-A")]
+		self.assertEqual(TestProblems._problems(self, "Close", docs, moved=moved), [])
+
+	def test_the_queued_close_names_the_returned_requests(self):
+		plan = frappe._dict(entries=["SE-4"], stopped=[], issued=[], returned=["MR-A"])
+		doc = _FakePMO(state="Submitted")
+		p = TestCheckActionAndEnqueue._patches(self, doc, plan)
+		with (
+			p[0],
+			p[1],
+			p[2],
+			p[3],
+			p[4],
+			p[5],
+			p[6],
+			patch(f"{CO}._check_close_rights"),
+			patch(f"{CO}.apply_workflow"),
+			patch("frappe.enqueue"),
+			patch("frappe.msgprint") as msgprint,
+		):
+			close_open.enqueue_close("PMO-1", "Customer cancelled")
+		message = msgprint.call_args.args[0]
+		self.assertIn(
+			"Material Request MR-A moved its stock back to the warehouse it came from",
+			message,
+		)
+		self.assertNotIn("issued stock to work orders", message)
 
 	def test_the_queued_close_and_the_dialog_name_the_requests_left_as_they_are(self):
 		plan = frappe._dict(entries=["SE-4"], stopped=[], issued=["MR-A"])

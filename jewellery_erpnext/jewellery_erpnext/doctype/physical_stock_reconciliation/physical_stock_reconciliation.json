@@ -10,6 +10,7 @@
  "field_order": [
   "naming_series",
   "stock_reconcillation",
+  "stock_reconciliation_status",
   "company",
   "purpose",
   "col1",
@@ -57,6 +58,17 @@
    "fieldtype": "Link",
    "label": "Stock Reconcillation",
    "options": "Stock Reconciliation"
+  },
+  {
+   "allow_on_submit": 1,
+   "description": "Status of the linked Stock Reconciliation, kept in step with it.",
+   "fieldname": "stock_reconciliation_status",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Stock Reconciliation Status",
+   "no_copy": 1,
+   "read_only": 1
   },
   {
    "fetch_from": "stock_reconcillation.company",
@@ -202,19 +214,19 @@
   {
    "fieldname": "get_previous_child_stock_reconcilliation_number",
    "fieldtype": "Button",
-   "label": "Get Previous Child Stock Reconcilliation Number "
+   "label": "Get Previous Physical Stock Reconciliation Number"
   },
   {
    "default": "0",
    "fieldname": "previous_child_stock_reconciliation",
    "fieldtype": "Check",
-   "label": "Previous Child Stock Reconciliation"
+   "label": "Previous Physical Stock Reconciliation"
   },
   {
    "depends_on": "eval:doc.previous_child_stock_reconciliation ==1;",
    "fieldname": "previous_child_stock",
    "fieldtype": "Table",
-   "label": "Previous Child Stock",
+   "label": "Previous Physical Stock",
    "options": "Previous Child Stock Reconciliation"
   },
   {
@@ -222,7 +234,7 @@
    "fieldtype": "Link",
    "label": "Amended From",
    "no_copy": 1,
-   "options": "Child Stock Reconcilation",
+   "options": "Physical Stock Reconciliation",
    "print_hide": 1,
    "read_only": 1,
    "search_index": 1
@@ -250,10 +262,10 @@
  "icon": "fa fa-upload-alt",
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-11 12:00:00.000000",
+ "modified": "2026-12-18 15:00:00.000000",
  "modified_by": "shubham_k@gkexport.com",
  "module": "Jewellery Erpnext",
- "name": "Child Stock Reconcilation",
+ "name": "Physical Stock Reconciliation",
  "naming_rule": "By \"Naming Series\" field",
  "owner": "Administrator",
  "permissions": [
