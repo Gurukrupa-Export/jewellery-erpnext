@@ -711,8 +711,26 @@ class TestBeforeInsert(IntegrationTestCase):
 	def _insert(self, doc, db=None, abbr_rows=()):
 		db = db or _db_mock()
 		qb = _QB({"attribute_value": [(CONSUMABLES_GROUP,)], "abbr": abbr_rows})
+		real_get_all = item_events.frappe.get_all
+
+		def get_all(*args, **kwargs):
+			# before_insert reads every attribute's abbreviation in one get_all: answer it
+			# from the same db stand-in the case set up, and pass anything else through.
+			doctype = args[0] if args else kwargs.get("doctype")
+			if doctype != "Attribute Value":
+				return real_get_all(*args, **kwargs)
+			return [
+				(
+					name,
+					db.get_value("Attribute Value", name, "custom_batch_abbreviation"),
+				)
+				for name in kwargs["filters"]["name"][1]
+			]
+
 		with patch.object(item_events.frappe, "qb", qb), patch.object(
 			item_events.frappe, "db", db
+		), patch.object(
+			item_events.frappe, "get_all", side_effect=get_all
 		), patch.object(item_events, "datetime", _fixed_clock()):
 			item_events.before_insert(doc, None)
 		return doc
@@ -965,7 +983,9 @@ class TestDateCodeHelpers(IntegrationTestCase):
 		for year, expected_code in expected_codes.items():
 			with self.subTest(year=year):
 				mock_dt = SimpleNamespace()
-				mock_dt.datetime = SimpleNamespace(now=lambda: SimpleNamespace(year=MockYear(year)))
+				mock_dt.datetime = SimpleNamespace(
+					now=lambda: SimpleNamespace(year=MockYear(year))
+				)
 				with patch.object(item_events, "datetime", mock_dt):
 					self.assertEqual(item_events.get_year_code(), expected_code)
 
@@ -993,9 +1013,11 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 			wax_to_gold_22=13.0,
 			wax_to_silver=14.0,
 		)
-		get_doc = patch.object(item_events.frappe, "get_doc", return_value=settings)
-		get_doc.start()
-		self.addCleanup(get_doc.stop)
+		get_settings = patch.object(
+			item_events.frappe, "get_cached_doc", return_value=settings
+		)
+		get_settings.start()
+		self.addCleanup(get_settings.stop)
 
 	def test_estimated_weights_follow_the_settings_ratios(self):
 		doc = item_events.calculate_item_wt_details({"cad_weight": 100.0})
@@ -1047,10 +1069,16 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		Currently fails because implementation raises ZeroDivisionError instead.
 		Once doc_events/item.py is fixed to validate settings, this test will pass.
 		"""
-		settings = SimpleNamespace(cad_to_rpt=0, rpt_to_wax=2.0,
-			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
-			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		settings = SimpleNamespace(
+			cad_to_rpt=0,
+			rpt_to_wax=2.0,
+			wax_to_gold_10=10.0,
+			wax_to_gold_14=11.0,
+			wax_to_gold_18=12.0,
+			wax_to_gold_22=13.0,
+			wax_to_silver=14.0,
+		)
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(frappe.ValidationError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
@@ -1060,10 +1088,16 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		This test documents the known defect. When the implementation is fixed to
 		raise ValidationError, this test should be removed.
 		"""
-		settings = SimpleNamespace(cad_to_rpt=0, rpt_to_wax=2.0,
-			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
-			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		settings = SimpleNamespace(
+			cad_to_rpt=0,
+			rpt_to_wax=2.0,
+			wax_to_gold_10=10.0,
+			wax_to_gold_14=11.0,
+			wax_to_gold_18=12.0,
+			wax_to_gold_22=13.0,
+			wax_to_silver=14.0,
+		)
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(ZeroDivisionError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
@@ -1074,10 +1108,16 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		Currently fails because implementation raises ZeroDivisionError instead.
 		Once doc_events/item.py is fixed to validate settings, this test will pass.
 		"""
-		settings = SimpleNamespace(cad_to_rpt=5.0, rpt_to_wax=0,
-			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
-			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		settings = SimpleNamespace(
+			cad_to_rpt=5.0,
+			rpt_to_wax=0,
+			wax_to_gold_10=10.0,
+			wax_to_gold_14=11.0,
+			wax_to_gold_18=12.0,
+			wax_to_gold_22=13.0,
+			wax_to_silver=14.0,
+		)
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(frappe.ValidationError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 
@@ -1087,10 +1127,16 @@ class TestCalculateItemWeightDetails(IntegrationTestCase):
 		This test documents the known defect. When the implementation is fixed to
 		raise ValidationError, this test should be removed.
 		"""
-		settings = SimpleNamespace(cad_to_rpt=5.0, rpt_to_wax=0,
-			wax_to_gold_10=10.0, wax_to_gold_14=11.0, wax_to_gold_18=12.0,
-			wax_to_gold_22=13.0, wax_to_silver=14.0)
-		with patch.object(item_events.frappe, "get_doc", return_value=settings):
+		settings = SimpleNamespace(
+			cad_to_rpt=5.0,
+			rpt_to_wax=0,
+			wax_to_gold_10=10.0,
+			wax_to_gold_14=11.0,
+			wax_to_gold_18=12.0,
+			wax_to_gold_22=13.0,
+			wax_to_silver=14.0,
+		)
+		with patch.object(item_events.frappe, "get_cached_doc", return_value=settings):
 			with self.assertRaises(ZeroDivisionError):
 				item_events.calculate_item_wt_details({"cad_weight": 100.0})
 

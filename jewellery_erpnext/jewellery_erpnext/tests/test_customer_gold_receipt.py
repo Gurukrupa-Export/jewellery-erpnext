@@ -58,26 +58,63 @@ def _entry(**overrides):
 	return doc
 
 
-def _db_get_value(doctype, name, fieldname=None, as_dict=False):
+BATCHES = {
+	BATCH: {"custom_customer": CUSTOMER, "custom_inventory_type": "Customer Goods"},
+	"FOREIGN-BATCH": {
+		"custom_customer": OTHER_CUSTOMER,
+		"custom_inventory_type": "Customer Goods",
+	},
+	"REGULAR-BATCH": {
+		"custom_customer": None,
+		"custom_inventory_type": "Regular Stock",
+	},
+}
+
+# The module under test reads only these doctypes. The fakes below answer them and pass
+# every other call through UNCHANGED: Frappe loads DocType meta through
+# frappe.db.get_value(filters=...) and translations through frappe.get_all, and a fake
+# that swallowed or re-mapped those calls broke these tests on a cold cache.
+_OWNED_GET_VALUE = ("Stock Entry Type", "Batch")
+_real_get_all = frappe.get_all
+
+
+def _real_get_value(*args, **kwargs):
+	# The class method, not frappe.db.get_value, which is the patched instance attribute.
+	return type(frappe.local.db).get_value(frappe.local.db, *args, **kwargs)
+
+
+def _db_get_value(*args, **kwargs):
+	doctype = args[0] if args else kwargs.get("doctype")
+	if doctype not in _OWNED_GET_VALUE or len(args) < 2 or "filters" in kwargs:
+		return _real_get_value(*args, **kwargs)
 	if doctype == "Stock Entry Type":
 		return "Material Receipt"
-	if doctype == "Batch":
-		if name == BATCH:
-			return frappe._dict(
-				custom_customer=CUSTOMER, custom_inventory_type="Customer Goods"
-			)
-		if name == "FOREIGN-BATCH":
-			return frappe._dict(
-				custom_customer=OTHER_CUSTOMER, custom_inventory_type="Customer Goods"
-			)
-		if name == "REGULAR-BATCH":
-			return frappe._dict(
-				custom_customer=None, custom_inventory_type="Regular Stock"
-			)
-		return None
-	return None
+	batch = BATCHES.get(args[1])
+	return frappe._dict(batch) if batch else None
 
 
+def _get_all(*args, **kwargs):
+	doctype = args[0] if args else kwargs.get("doctype")
+	if doctype != "Batch":
+		return _real_get_all(*args, **kwargs)
+	names = kwargs["filters"]["name"][1]
+	fields = kwargs["fields"]
+	return [
+		frappe._dict({f: name if f == "name" else BATCHES[name].get(f) for f in fields})
+		for name in names
+		if name in BATCHES
+	]
+
+
+def _batch_get_value_calls():
+	return [c for c in frappe.db.get_value.call_args_list if c.args[:1] == ("Batch",)]
+
+
+def _batch_get_all_calls():
+	return [c for c in frappe.get_all.call_args_list if c.args[:1] == ("Batch",)]
+
+
+@patch(f"{MOD}.frappe.get_all", side_effect=_get_all)
 @patch(f"{MOD}.frappe.db.get_value", side_effect=_db_get_value)
 @patch(f"{MOD}.get_customer_gold_settings", return_value=SETTINGS)
 @patch(f"{MOD}.is_customer_gold_enabled", return_value=True)
@@ -151,6 +188,22 @@ class TestCustomerGoldReceiptRules(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError):
 			validate_customer_gold_batches(doc)
 
+	def test_batches_are_read_in_one_query(self, *_mocks):
+		"""Every row's batch comes from ONE bulk read, never a per-row lookup."""
+		doc = _entry(items=[_item_row(idx=i) for i in range(1, 6)])
+		validate_customer_gold_batches(doc)
+		self.assertEqual(len(_batch_get_all_calls()), 1)
+		self.assertEqual(_batch_get_value_calls(), [])
+
+	def test_batch_missing_from_bulk_read_falls_back_and_blocks(self, *_mocks):
+		"""A batch the bulk read does not return is looked up singly, as before."""
+		doc = _entry(items=[_item_row(), _item_row(idx=2, batch_no="NO-SUCH-BATCH")])
+		with self.assertRaisesRegex(frappe.ValidationError, "NO-SUCH-BATCH"):
+			validate_customer_gold_batches(doc)
+		self.assertEqual(
+			[c.args[1] for c in _batch_get_value_calls()], ["NO-SUCH-BATCH"]
+		)
+
 	def test_other_stock_entry_type_is_untouched(self, *_mocks):
 		"""A different Stock Entry Type must not be validated, even with the flag on."""
 		doc = _entry(stock_entry_type="Material Transfer (WORK ORDER)", _customer=None)
@@ -158,6 +211,7 @@ class TestCustomerGoldReceiptRules(IntegrationTestCase):
 		validate_customer_gold_batches(doc)
 
 
+@patch(f"{MOD}.frappe.get_all", side_effect=_get_all)
 @patch(f"{MOD}.frappe.db.get_value", side_effect=_db_get_value)
 @patch(f"{MOD}.get_customer_gold_settings", return_value=SETTINGS)
 @patch(f"{MOD}.is_customer_gold_enabled", return_value=False)
