@@ -9,22 +9,21 @@ by ``customization/batch/doc_events/utils.update_inventory_dimentions``).
 
 The rule: in an **Outwork** or **Hybrid** order (never Outright), a finding whose Finding
 Category -- narrowed to a Finding Sub-Category when the settings row names one -- is listed in
-``Subcontracting Settings.hybrid_finding_categories`` may be issued only from a batch that is
+``Subcontracting Settings.hybrid_finding_categories`` is issued from the order customer's
+Customer Goods (``custom_customer == PMO.customer``), preferring the batch received for the
+order's end customer (``custom_ref_customer == PMO.ref_customer``; compared literally, blank
+matching blank). ``batch_rank`` orders what may stand in when that runs out:
 
-* ``Customer Goods``,
-* owned by the order's customer (``custom_customer == PMO.customer``, the existing lane), and
-* received for the order's end customer (``custom_ref_customer == PMO.ref_customer``). Compared
-  literally, blank matching blank: an order with no Ref Customer takes only batches received
-  without one, never another end customer's.
-
-Two fallbacks, tried in this order after the order's own batch (``batch_rank``):
-
-1. A Customer Goods batch of the order's customer received WITHOUT a Ref Customer -- stock
-   received before the Ref Customer field existed -- unless the
-   ``refuse_untagged_customer_findings`` setting is ticked. Never another end customer's batch.
-2. Outwork orders only: company (Regular Stock) when the order's manufacturer allows "regular
+1. A batch of the order's customer received WITHOUT a Ref Customer -- stock received before the
+   Ref Customer field existed -- unless ``refuse_untagged_customer_findings`` is ticked. Kept.
+2. A batch of the order's customer received for ANOTHER Ref Customer. Create SNC swaps it, by Ref
+   Customer: that end customer's finding goes back to store and the order's own Ref Customer's
+   comes in (``needs_ref_swap``); with none of the order's own in store, Create SNC refuses.
+3. Outwork orders only: company (Regular Stock) when the order's manufacturer allows "regular
    goods instead of customer goods". Create SNC swaps it back later. Hybrid orders never take it
    (client test HY05).
+
+Another batch customer's goods are never issued (client test HY04).
 
 The other half, for **Hybrid** orders only: a finding that is NOT listed may be issued only from a
 company batch -- never Customer Goods or Customer Stock, whoever owns it. Outright and Outwork
@@ -85,7 +84,8 @@ COMPANY_MODE = "company"
 #: ``batch_rank`` answers, best first.
 OWN_BATCH_RANK = 0
 UNTAGGED_BATCH_RANK = 1
-COMPANY_BATCH_RANK = 2
+OTHER_REF_BATCH_RANK = 2
+COMPANY_BATCH_RANK = 3
 CUSTOMER_GOODS = "Customer Goods"
 FINDING_SUB_CATEGORY_ATTRIBUTE = "Finding Sub-Category"
 RULES_FIELD = "hybrid_finding_categories"
@@ -424,6 +424,7 @@ def hybrid_requirement(doc, row):
 		finding_category=category,
 		finding_sub_category=sub_category,
 		allow_untagged=_untagged_allowed(doc),
+		allow_other_ref=True,
 		allow_company=not problem and _company_allowed(doc, pmos),
 	)
 
@@ -435,9 +436,11 @@ def batch_rank(batch_info, requirement):
 
 	* ``OWN_BATCH_RANK`` -- the order customer's Customer Goods, received for its Ref Customer. The
 	  Ref Customer is compared literally, blank matching blank: an order with no Ref Customer
-	  takes batches received without one, and never another end customer's;
+	  takes batches received without one;
 	* ``UNTAGGED_BATCH_RANK`` -- the same customer's Customer Goods received without a Ref
 	  Customer, for an order that has one, while ``allow_untagged``;
+	* ``OTHER_REF_BATCH_RANK`` -- the same customer's Customer Goods received for another Ref
+	  Customer, while ``allow_other_ref`` (issuing only; Create SNC swaps it by Ref Customer);
 	* ``COMPANY_BATCH_RANK`` -- a batch that is no customer's, while ``allow_company``.
 
 	Company mode: ``OWN_BATCH_RANK`` for any batch that is no customer's (Customer Goods or
@@ -462,6 +465,8 @@ def batch_rank(batch_info, requirement):
 			return OWN_BATCH_RANK
 		if batch_ref is None and requirement.get("allow_untagged"):
 			return UNTAGGED_BATCH_RANK
+		if batch_ref is not None and requirement.get("allow_other_ref"):
+			return OTHER_REF_BATCH_RANK
 		return None
 	if not is_customers and requirement.get("allow_company"):
 		return COMPANY_BATCH_RANK
@@ -485,13 +490,13 @@ def foreign_finding_message():
 
 
 def is_foreign_customer_batch(batch_info, requirement):
-	"""True when the batch is Customer Goods, but another customer's or another Ref Customer's."""
+	"""True when the batch is Customer Goods of another batch customer than the order's (HY04)."""
 	info = batch_info or {}
 	return bool(
 		requirement
 		and requirement.get("mode") != COMPANY_MODE
 		and info.get("custom_inventory_type") == CUSTOMER_GOODS
-		and not batch_is_eligible(info, requirement)
+		and info.get("custom_customer") != requirement.customer
 	)
 
 
@@ -524,8 +529,7 @@ def shortfall_hint(requirement):
 			frappe.bold(_finding_label(requirement)),
 		)
 	hint = _(
-		"Order {0}: only Customer Goods batches received for Ref Customer {1} can be used for "
-		"{2} findings."
+		"Order {0}: {2} findings come from Customer Goods batches received for Ref Customer {1}."
 	).format(
 		frappe.bold(requirement.pmo),
 		frappe.bold(requirement.ref_customer),
@@ -540,6 +544,12 @@ def _fallback_note(requirement):
 	if requirement.get("allow_untagged"):
 		notes.append(
 			_("batches of {0} received without a Ref Customer").format(
+				frappe.bold(requirement.customer)
+			)
+		)
+	if requirement.get("allow_other_ref"):
+		notes.append(
+			_("another Ref Customer's batch of {0} (swapped back by Create SNC)").format(
 				frappe.bold(requirement.customer)
 			)
 		)
@@ -845,7 +855,8 @@ def hybrid_settlement_context(pmo_name, item_codes):
 	# Not ``items``: on a _dict that name is the dict method, so ``context.items`` never
 	# reaches the key.
 	# ``allow_untagged`` as issuing has it, so a finding issued from an untagged batch is not
-	# swapped straight back out. Never ``allow_company``: company stock is no customer's.
+	# swapped straight back out. Never ``allow_company`` or ``allow_other_ref``: those are
+	# settled, not kept (``needs_ref_swap``).
 	return frappe._dict(
 		pmo=pmo.name,
 		customer=pmo.customer,
@@ -855,18 +866,61 @@ def hybrid_settlement_context(pmo_name, item_codes):
 	)
 
 
+def _held_batch_info(row):
+	"""A ``snc._get_receivable_gold_rows`` row's batch ownership, shaped like a Batch row."""
+	return {
+		"custom_inventory_type": _get(row, "inventory_type"),
+		"custom_customer": _get(row, "batch_customer"),
+		BATCH_REF_CUSTOMER_FIELD: _get(row, "batch_ref_customer"),
+	}
+
+
 def is_own_hybrid_finding(context, row):
-	"""True when an operation's held row is the Outwork / Hybrid order's own customer finding.
+	"""True when an operation's held row is the Outwork / Hybrid order's own customer finding:
+	its own Ref Customer's batch, or an untagged one while that fallback is on.
 
 	``row`` is a ``snc._get_receivable_gold_rows`` row: ownership read off the batch master.
 	"""
 	if not context or _get(row, "item_code") not in context.item_codes:
 		return False
-	return batch_is_eligible(
-		{
-			"custom_inventory_type": _get(row, "inventory_type"),
-			"custom_customer": _get(row, "batch_customer"),
-			BATCH_REF_CUSTOMER_FIELD: _get(row, "batch_ref_customer"),
-		},
-		context,
+	return batch_rank(_held_batch_info(row), context) in (
+		OWN_BATCH_RANK,
+		UNTAGGED_BATCH_RANK,
 	)
+
+
+def needs_ref_swap(context, row):
+	"""True when Create SNC must swap a held listed finding by Ref Customer.
+
+	The row is the order customer's Customer Goods, but received for ANOTHER Ref Customer: that
+	end customer's finding goes back to store and the order's own Ref Customer's replaces it. A
+	batch received without a Ref Customer has no end customer to go back to and is kept (see
+	``is_own_hybrid_finding``).
+	"""
+	if not context or _get(row, "item_code") not in context.item_codes:
+		return False
+	if _get(row, "inventory_type") != CUSTOMER_GOODS:
+		return False
+	if _get(row, "batch_customer") != context.customer:
+		return False
+	batch_ref = _get(row, "batch_ref_customer") or None
+	return batch_ref is not None and batch_ref != (context.ref_customer or None)
+
+
+def ref_owner_batch_names(customer, item_code, ref_customer):
+	"""``customer``'s enabled Customer Goods batches of ``item_code`` received for
+	``ref_customer``, oldest first. A blank ``ref_customer`` means the batches received without
+	one.
+
+	What Create SNC may swap in for a ``needs_ref_swap`` row.
+	"""
+	if not customer or not item_code or not batch_has_ref_customer_field():
+		return []
+	filters = {
+		"item": item_code,
+		"custom_customer": customer,
+		"custom_inventory_type": CUSTOMER_GOODS,
+		"disabled": 0,
+		BATCH_REF_CUSTOMER_FIELD: ref_customer if ref_customer else ["is", "not set"],
+	}
+	return frappe.get_all("Batch", filters=filters, pluck="name", order_by="creation asc")

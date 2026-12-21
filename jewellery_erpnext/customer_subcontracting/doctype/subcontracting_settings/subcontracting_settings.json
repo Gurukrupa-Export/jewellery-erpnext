@@ -141,7 +141,7 @@
    "label": "Outwork and Hybrid Orders"
   },
   {
-   "description": "<b>Outwork and Hybrid orders:</b> a finding of a category (or sub-category) listed here is issued from a <b>Customer Goods</b> batch whose <b>Ref Customer</b> is the order's Ref Customer, never another end customer's. The batch gets its Ref Customer from the Customer Goods Received entry; an order without a Ref Customer uses batches received without one. When the order's own batches run out, the fallback below is used, and for Outwork orders whose manufacturer allows regular goods instead of customer goods, company stock last (swapped back by Create SNC). <b>Hybrid orders:</b> a finding NOT listed here may be issued only from company (Regular Stock) batches. <b>Outright orders</b> are not restricted. Leave the table empty to switch both rules off. Applies to Material Transfer (DEPARTMENT), Material transfer to Reserve and Material Transfer (WORK ORDER) entries made by hand or by FIFO; the automatic copies of a Reserve entry are not re-checked.",
+   "description": "<b>Outwork and Hybrid orders:</b> a finding of a category (or sub-category) listed here is issued from the order customer's <b>Customer Goods</b>, the batch whose <b>Ref Customer</b> is the order's Ref Customer first. The batch gets its Ref Customer from the Customer Goods Received entry; an order without a Ref Customer prefers batches received without one. After those come, in order: batches received without a Ref Customer (see below), batches of another Ref Customer, and for Outwork orders whose manufacturer allows regular goods instead of customer goods, company stock. <b>Create SNC</b> swaps another Ref Customer's finding for one of the order's own Ref Customer, and refuses while none is in store. <b>Hybrid orders:</b> a finding NOT listed here may be issued only from company (Regular Stock) batches. <b>Outright orders</b> are not restricted. Leave the table empty to switch both rules off. Applies to Material Transfer (DEPARTMENT), Material transfer to Reserve and Material Transfer (WORK ORDER) entries made by hand or by FIFO; the automatic copies of a Reserve entry are not re-checked.",
    "fieldname": "hybrid_finding_categories",
    "fieldtype": "Table",
    "label": "Customer Batch Only Finding Categories",
@@ -160,7 +160,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-21 11:15:49.411475",
+ "modified": "2026-12-21 11:32:20.910299",
  "modified_by": "Administrator",
  "module": "Customer Subcontracting",
  "name": "Subcontracting Settings",

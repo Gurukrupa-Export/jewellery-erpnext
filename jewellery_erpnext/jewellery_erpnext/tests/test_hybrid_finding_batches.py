@@ -100,6 +100,8 @@ OWN = "GJCU0009-2F09-F-CHA-17"
 OTHER = "GJCU0009-2F09-F-CHA-18"
 NO_REF = "GJCU0009-2F09-F-CHA-19"
 COMPANY = "KG2F094-FCHA-A1"
+# Another BATCH customer's chain -- never issued to a GK Export order (client test HY04).
+FOREIGN = "KACU0043-2F09-F-CHA-01"
 
 BATCHES = {
 	OWN: frappe._dict(
@@ -125,6 +127,12 @@ BATCHES = {
 		custom_inventory_type="Regular Stock",
 		custom_customer=None,
 		custom_ref_customer=None,
+	),
+	FOREIGN: frappe._dict(
+		name=FOREIGN,
+		custom_inventory_type="Customer Goods",
+		custom_customer="KACU0043",
+		custom_ref_customer=REF,
 	),
 }
 
@@ -429,13 +437,17 @@ class TestHybridRequirement(_Case):
 		)[0]
 		self.assertFalse(shared.allow_company)
 
-	def test_a_listed_finding_of_an_outwork_order_needs_the_ref_customers_batch(self):
+	def test_a_listed_finding_of_an_outwork_order_ranks_its_ref_customers_batch_first(self):
 		requirement = self._requirement(_row(pmo=OUTWORK_PMO))[0]
 		self.assertEqual(requirement.pmo, OUTWORK_PMO)
 		self.assertEqual(requirement.ref_customer, REF)
-		self.assertTrue(H.batch_is_eligible(BATCHES[OWN], requirement))
-		self.assertFalse(H.batch_is_eligible(BATCHES[OTHER], requirement))
+		self.assertEqual(H.batch_rank(BATCHES[OWN], requirement), H.OWN_BATCH_RANK)
+		# Another Ref Customer's chain may be issued; Create SNC swaps it by Ref Customer.
+		self.assertEqual(
+			H.batch_rank(BATCHES[OTHER], requirement), H.OTHER_REF_BATCH_RANK
+		)
 		self.assertFalse(H.batch_is_eligible(BATCHES[COMPANY], requirement))
+		self.assertFalse(H.batch_is_eligible(BATCHES[FOREIGN], requirement))
 
 	def test_other_sales_types_are_left_alone(self):
 		self.assertIsNone(self._requirement(_row(pmo=OUTRIGHT_PMO))[0])
@@ -484,14 +496,17 @@ class TestHybridRequirement(_Case):
 			on_mwo = self._requirement(row, entry=entry)[0]
 		self.assertEqual(on_mwo.ref_customer, REF)
 
-	def test_an_order_without_ref_customer_takes_only_batches_without_one(self):
+	def test_an_order_without_ref_customer_prefers_batches_without_one(self):
 		"""KGGK-SO-26-00417 / KGJPL-SE-CGR-26-00002: both blank, and blank matches blank."""
 		requirement = self._requirement(_row(pmo=NO_REF_PMO))[0]
 		self.assertIsNone(requirement.problem)
 		self.assertIsNone(requirement.ref_customer)
-		self.assertTrue(H.batch_is_eligible(BATCHES[NO_REF], requirement))
-		self.assertFalse(H.batch_is_eligible(BATCHES[OWN], requirement))
-		self.assertFalse(H.batch_is_eligible(BATCHES[OTHER], requirement))
+		self.assertEqual(H.batch_rank(BATCHES[NO_REF], requirement), H.OWN_BATCH_RANK)
+		# A tagged batch is another end customer's: issuable, swapped back by Create SNC.
+		for batch in (OWN, OTHER):
+			self.assertEqual(
+				H.batch_rank(BATCHES[batch], requirement), H.OTHER_REF_BATCH_RANK
+			)
 		self.assertFalse(H.batch_is_eligible(BATCHES[COMPANY], requirement))
 
 	def test_a_row_for_two_orders_of_different_ref_customers_matches_nothing(self):
@@ -515,17 +530,25 @@ class TestBatchEligibility(_Case):
 		self.assertFalse(H.batch_is_eligible(BATCHES[COMPANY], requirement))
 		self.assertFalse(H.batch_is_eligible(None, requirement))
 
-	def test_ranks_own_then_untagged_then_company(self):
-		requirement = _requirement(allow_untagged=True, allow_company=True)
+	def test_ranks_own_then_untagged_then_other_ref_then_company(self):
+		requirement = _requirement(
+			allow_untagged=True, allow_other_ref=True, allow_company=True
+		)
 		self.assertEqual(H.batch_rank(BATCHES[OWN], requirement), H.OWN_BATCH_RANK)
 		self.assertEqual(
 			H.batch_rank(BATCHES[NO_REF], requirement), H.UNTAGGED_BATCH_RANK
 		)
 		self.assertEqual(
+			H.batch_rank(BATCHES[OTHER], requirement), H.OTHER_REF_BATCH_RANK
+		)
+		self.assertEqual(
 			H.batch_rank(BATCHES[COMPANY], requirement), H.COMPANY_BATCH_RANK
 		)
-		# Another end customer's batch is never a fallback.
-		self.assertIsNone(H.batch_rank(BATCHES[OTHER], requirement))
+		# Another BATCH customer's goods are never a fallback (HY04).
+		self.assertIsNone(H.batch_rank(BATCHES[FOREIGN], requirement))
+		# Without the issuing flag (Create SNC's own context) another Ref Customer's is no
+		# fallback either: SNC swaps it instead of keeping it.
+		self.assertIsNone(H.batch_rank(BATCHES[OTHER], _requirement()))
 		customer_stock = frappe._dict(
 			BATCHES[COMPANY], custom_inventory_type="Customer Stock"
 		)
@@ -565,10 +588,17 @@ class TestValidator(_Case):
 		self.assertIn(COMPANY, message)
 		self.assertIn(REF, message)
 
-	def test_another_ref_customers_batch_is_rejected(self):
+	def test_another_ref_customers_batch_passes_for_create_snc_to_swap(self):
+		self._validate(_entry([_row(batch_no=OTHER)]))
+		self._validate(_entry([_row(batch_no=OTHER, pmo=OUTWORK_PMO)]))
+
+	def test_another_batch_customers_finding_is_rejected(self):
+		"""Client HY04: the client's own wording leads the message."""
 		with self.assertRaises(frappe.ValidationError) as raised:
-			self._validate(_entry([_row(batch_no=OTHER)]))
-		self.assertIn(OTHER_REF, str(raised.exception))
+			self._validate(_entry([_row(batch_no=FOREIGN, pmo=OUTWORK_PMO)]))
+		message = str(raised.exception)
+		self.assertIn(H.foreign_finding_message(), message)
+		self.assertIn(FOREIGN, message)
 
 	def test_a_row_with_no_batch_is_rejected(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -577,10 +607,8 @@ class TestValidator(_Case):
 	def test_an_order_without_ref_customer_passes_with_a_batch_without_one(self):
 		self._validate(_entry([_row(batch_no=NO_REF, pmo=NO_REF_PMO)]))
 
-	def test_an_order_without_ref_customer_rejects_another_end_customers_batch(self):
-		with self.assertRaises(frappe.ValidationError) as raised:
-			self._validate(_entry([_row(batch_no=OWN, pmo=NO_REF_PMO)]))
-		self.assertIn("has no Ref Customer", str(raised.exception))
+	def test_an_order_without_ref_customer_takes_a_tagged_batch_for_create_snc_to_swap(self):
+		self._validate(_entry([_row(batch_no=OWN, pmo=NO_REF_PMO)]))
 
 	def test_the_reserve_entry_is_checked_too(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -632,21 +660,21 @@ class TestValidator(_Case):
 		self._validate(
 			_entry([_row(batch_no=COMPANY, pmo=OUTWORK_PMO)]), manufacturer_allows=True
 		)
-		# Never a Hybrid order (HY05), and never another end customer's batch.
+		# Never a Hybrid order (HY05), and never another batch customer's goods (HY04).
 		with self.assertRaises(frappe.ValidationError):
 			self._validate(_entry([_row(batch_no=COMPANY)]), manufacturer_allows=True)
 		with self.assertRaises(frappe.ValidationError):
 			self._validate(
-				_entry([_row(batch_no=OTHER, pmo=OUTWORK_PMO)]),
+				_entry([_row(batch_no=FOREIGN, pmo=OUTWORK_PMO)]),
 				untagged=True,
 				manufacturer_allows=True,
 			)
 
 	def test_the_auto_created_copy_of_a_reserve_is_not_re_judged(self):
 		"""A reserve made before a settings change still reaches its MOP."""
-		self._validate(_entry([_row(batch_no=OTHER)], auto_created=1))
+		self._validate(_entry([_row(batch_no=COMPANY)], auto_created=1))
 		with self.assertRaises(frappe.ValidationError):
-			self._validate(_entry([_row(batch_no=OTHER)], auto_created=0))
+			self._validate(_entry([_row(batch_no=COMPANY)], auto_created=0))
 
 	def test_a_hybrid_orders_unlisted_finding_rejects_a_customer_batch(self):
 		with self.assertRaises(frappe.ValidationError) as raised:
@@ -695,7 +723,7 @@ class TestPicker(_Case):
 		self.assertEqual(result, self.ERPNEXT_LIST)
 		self.assertEqual(dict(passed), {"item_code": CHAIN, "warehouse": "WH"})
 
-	def test_a_hybrid_finding_lists_only_its_customers_batches(self):
+	def test_a_hybrid_finding_lists_its_customers_batches_own_ref_first(self):
 		result, passed = self._pick(
 			{
 				"item_code": CHAIN,
@@ -706,11 +734,12 @@ class TestPicker(_Case):
 				"manufacturing_work_order": None,
 			}
 		)
-		self.assertEqual(result, [(OWN, 5.0)])
+		# Its own Ref Customer's first; another Ref Customer's after (Create SNC swaps it).
+		self.assertEqual(result, [(OWN, 5.0), (OTHER, 3.0)])
 		# The context keys never reach ERPNext's query.
 		self.assertEqual(dict(passed), {"item_code": CHAIN, "warehouse": "WH"})
 
-	def test_an_outwork_finding_lists_only_its_customers_batches(self):
+	def test_an_outwork_finding_lists_its_customers_batches_own_ref_first(self):
 		result, _passed = self._pick(
 			{
 				"item_code": CHAIN,
@@ -719,9 +748,9 @@ class TestPicker(_Case):
 				"parent_manufacturing_order": OUTWORK_PMO,
 			}
 		)
-		self.assertEqual(result, [(OWN, 5.0)])
+		self.assertEqual(result, [(OWN, 5.0), (OTHER, 3.0)])
 
-	def test_the_list_is_ranked_own_then_untagged_then_company(self):
+	def test_the_list_is_ranked_own_then_untagged_then_other_ref_then_company(self):
 		result, _passed = self._pick(
 			{
 				"item_code": CHAIN,
@@ -729,11 +758,19 @@ class TestPicker(_Case):
 				"stock_entry_type": MT_WO,
 				"parent_manufacturing_order": OUTWORK_PMO,
 			},
-			erpnext_list=[(COMPANY, 9.0), (NO_REF, 4.0), (OTHER, 3.0), (OWN, 5.0)],
+			erpnext_list=[
+				(COMPANY, 9.0),
+				(FOREIGN, 2.0),
+				(NO_REF, 4.0),
+				(OTHER, 3.0),
+				(OWN, 5.0),
+			],
 			untagged=True,
 			manufacturer_allows=True,
 		)
-		self.assertEqual(result, [(OWN, 5.0), (NO_REF, 4.0), (COMPANY, 9.0)])
+		self.assertEqual(
+			result, [(OWN, 5.0), (NO_REF, 4.0), (OTHER, 3.0), (COMPANY, 9.0)]
+		)
 
 	def test_a_hybrid_orders_unlisted_finding_lists_only_company_batches(self):
 		result, _passed = self._pick(
@@ -768,7 +805,8 @@ class TestPicker(_Case):
 				"manufacturing_work_order": "MWO-1",
 			}
 		)
-		self.assertEqual(result, [(NO_REF, 4.0)])
+		# Its own (untagged) first, then the tagged ones Create SNC would swap back.
+		self.assertEqual(result, [(NO_REF, 4.0), (OWN, 5.0), (OTHER, 3.0)])
 
 
 class TestFifo(_Case):
@@ -854,7 +892,7 @@ class TestFifo(_Case):
 		lanes = self._allocate([(COMPANY, 5.0), (OTHER, 5.0), (OWN, 5.0)])
 		self.assertEqual(lanes, {OWN: ("Customer Goods", GK_EXPORT)})
 
-	def test_an_outwork_finding_skips_another_ref_customers_batch(self):
+	def test_an_outwork_finding_prefers_its_own_ref_customers_batch(self):
 		# Customer gold alone would take OTHER: same owner (GJCU0009), another Ref Customer.
 		for customer_gold in (0, 1):
 			lanes = self._allocate(
@@ -873,9 +911,20 @@ class TestFifo(_Case):
 		self.assertEqual(list(lanes), [OWN, NO_REF])
 		self.assertEqual(lanes[NO_REF], ("Customer Goods", GK_EXPORT))
 
+	def test_another_ref_customers_finding_comes_after_the_orders_own(self):
+		lanes = self._allocate(
+			[(OTHER, 5.0), (COMPANY, 5.0), (OWN, 2.0)],
+			pmo=OUTWORK_PMO,
+			customer_gold=1,
+			qty=4.0,
+			manufacturer_allows=True,
+		)
+		self.assertEqual(list(lanes), [OWN, OTHER])
+		self.assertEqual(lanes[OTHER], ("Customer Goods", GK_EXPORT))
+
 	def test_an_outwork_order_falls_back_to_company_stock_last(self):
 		lanes = self._allocate(
-			[(COMPANY, 5.0), (OTHER, 5.0), (OWN, 2.0)],
+			[(COMPANY, 5.0), (FOREIGN, 5.0), (OWN, 2.0)],
 			pmo=OUTWORK_PMO,
 			customer_gold=1,
 			qty=4.0,
@@ -922,7 +971,7 @@ class TestFifo(_Case):
 
 	def test_a_shortfall_names_the_ref_customer(self):
 		with self.assertRaises(frappe.ValidationError) as raised:
-			self._allocate([(COMPANY, 5.0), (OTHER, 5.0)], throw=True)
+			self._allocate([(COMPANY, 5.0), (FOREIGN, 5.0)], throw=True)
 		self.assertIn(REF, str(raised.exception))
 
 
@@ -1305,3 +1354,301 @@ class TestSncExemption(_Case):
 				H.hybrid_settlement_context(HYBRID_PMO, ["M-G-22KT-91.75-Y"])
 			)
 		rules.assert_not_called()
+
+
+class TestRefCustomerSwap(_Case):
+	"""Create SNC swaps a listed finding by Ref Customer (client: MHCU0012 order, TNCU0022 chain).
+
+	The order customer is GK Export on every KGGK batch, so the end customer is what decides:
+	another Ref Customer's chain goes back to store and the order's own Ref Customer's comes in;
+	with none of the order's own in store, Create SNC refuses.
+	"""
+
+	MWO = _Doc(
+		name="MWO-OUTWORK-1",
+		docstatus=1,
+		manufacturing_order=OUTWORK_PMO,
+		manufacturing_operation="MOP-1",
+		customer=GK_EXPORT,
+		company="KG GK Jewellers Private Limited",
+		snc_done=0,
+	)
+
+	@staticmethod
+	def _held(item_code, batch_ref_customer, batch_customer=GK_EXPORT, qty=1.0):
+		return {
+			"item_code": item_code,
+			"batch_no": f"B-{item_code}-{batch_ref_customer}",
+			"qty": qty,
+			"custom_pure_qty": round(qty * 0.9175, 3),
+			"inventory_type": "Customer Goods" if batch_customer else "Regular Stock",
+			"batch_customer": batch_customer,
+			"customer": batch_customer,
+			"batch_voucher_type": "Customer Subcontracting",
+			"batch_ref_customer": batch_ref_customer,
+			"s_warehouse": "Waxing WO - KGJPL",
+		}
+
+	def _context(self, pmo=OUTWORK_PMO, untagged=False):
+		with ExitStack() as stack:
+			_site(stack, untagged=untagged)
+			stack.enter_context(
+				patch(
+					"frappe.db.get_value",
+					side_effect=_keyed_get_value(
+						{"Parent Manufacturing Order": lambda *a, **k: PMOS[pmo]}
+					),
+				)
+			)
+			return H.hybrid_settlement_context(pmo, [CHAIN, POST])
+
+	def test_needs_ref_swap_matrix(self):
+		context = self._context()
+		self.assertTrue(H.needs_ref_swap(context, self._held(CHAIN, OTHER_REF)))
+		# The order's own Ref Customer's chain: no swap.
+		self.assertFalse(H.needs_ref_swap(context, self._held(CHAIN, REF)))
+		# Untagged: no end customer to give it back to, kept.
+		self.assertFalse(H.needs_ref_swap(context, self._held(CHAIN, None)))
+		# An unlisted finding is not swapped by Ref Customer.
+		self.assertFalse(H.needs_ref_swap(context, self._held(POST, OTHER_REF)))
+		# Another batch customer's goods are the plain customer settlement's business.
+		self.assertFalse(
+			H.needs_ref_swap(
+				context, self._held(CHAIN, OTHER_REF, batch_customer="KACU0043")
+			)
+		)
+		# Company stock is no customer's.
+		self.assertFalse(
+			H.needs_ref_swap(context, self._held(CHAIN, None, batch_customer=None))
+		)
+		# An order without a Ref Customer swaps any tagged batch for an untagged one.
+		no_ref = frappe._dict(context, ref_customer=None)
+		self.assertTrue(H.needs_ref_swap(no_ref, self._held(CHAIN, REF)))
+		self.assertFalse(H.needs_ref_swap(no_ref, self._held(CHAIN, None)))
+		self.assertFalse(H.needs_ref_swap(None, self._held(CHAIN, OTHER_REF)))
+
+	def _needs_settlement(self, held, pmo=OUTWORK_PMO, customer_gold=1):
+		with ExitStack() as stack:
+			_site(stack)
+			stack.enter_context(
+				patch(
+					"frappe.db.get_value",
+					side_effect=_keyed_get_value(
+						{"Parent Manufacturing Order": lambda *a, **k: PMOS[pmo]}
+					),
+				)
+			)
+			stack.enter_context(patch.object(snc, "_get_mwo", return_value=self.MWO))
+			stack.enter_context(
+				patch.object(snc, "_is_customer_gold", return_value=customer_gold)
+			)
+			stack.enter_context(
+				patch.object(snc, "_get_receivable_gold_rows", return_value=held)
+			)
+			return snc._mwo_needs_settlement(self.MWO)
+
+	def test_a_customer_gold_outwork_order_settles_another_ref_customers_chain(self):
+		"""Before: batch customer GK Export == order customer, so never settled."""
+		self.assertTrue(self._needs_settlement([self._held(CHAIN, OTHER_REF)]))
+		self.assertFalse(self._needs_settlement([self._held(CHAIN, REF)]))
+		# Unlisted findings keep the batch-customer rule: GK Export's own, nothing to settle.
+		self.assertFalse(self._needs_settlement([self._held(POST, OTHER_REF)]))
+
+	def test_a_hybrid_order_settles_another_ref_customers_chain(self):
+		self.assertTrue(
+			self._needs_settlement(
+				[self._held(CHAIN, OTHER_REF)], pmo=HYBRID_PMO, customer_gold=0
+			)
+		)
+
+	def _create_snc(self, held, pmo=OUTWORK_PMO, customer_gold=1, found=True):
+		mwo = _Doc(**dict(vars(self.MWO), manufacturing_order=pmo))
+		calls = frappe._dict(finder=[], transfer=None, receive=None)
+
+		def finder(owner, item_code, qty, **kwargs):
+			calls.finder.append((owner, item_code, kwargs.get("batch_nos")))
+			if not found:
+				return None
+			return {
+				"batch_no": "B-OWN-REF",
+				"item_code": item_code,
+				"warehouse": "Store RM - KGJPL",
+				"qty": qty,
+				"available_qty": 5.0,
+			}
+
+		def transfer(_mwo, _original, rows, owner_customer=None):
+			calls.transfer = (rows, owner_customer)
+			return "MAT-STE-SNC-T"
+
+		def receive(_mwo, warehouse, receive_items=None):
+			calls.receive = receive_items
+			return "MAT-STE-SNC-R"
+
+		with ExitStack() as stack:
+			_site(stack)
+			stack.enter_context(
+				patch(
+					"frappe.db.get_value",
+					side_effect=_keyed_get_value(
+						{"Parent Manufacturing Order": lambda *a, **k: PMOS[pmo]}
+					),
+				)
+			)
+			for name, value in (
+				("_get_mwo", mwo),
+				("_throw_if_already_settled", None),
+				("validate_button_visibility", True),
+				("_throw_unless_all_in_last_department", None),
+				("_get_original_material_transfer", _Doc(company="KG", branch="B")),
+				("_is_customer_gold", customer_gold),
+				("_get_receivable_gold_rows", held),
+				("_get_snc_source_warehouses", ["Store RM - KGJPL"]),
+				("_prelock_settlement_counters", None),
+			):
+				stack.enter_context(patch.object(snc, name, return_value=value))
+			stack.enter_context(
+				patch.object(
+					snc,
+					"ref_owner_batch_names",
+					side_effect=lambda customer, item, ref: [f"B-{item}-{ref}"],
+				)
+			)
+			stack.enter_context(
+				patch.object(snc, "find_owner_rm_warehouse", side_effect=finder)
+			)
+			stack.enter_context(
+				patch.object(snc, "_consumable_batch_qty_map", return_value={})
+			)
+			stack.enter_context(
+				patch.object(snc, "trigger_make_receive", side_effect=receive)
+			)
+			stack.enter_context(
+				patch.object(
+					snc, "create_material_transfer_work_order", side_effect=transfer
+				)
+			)
+			stack.enter_context(patch("frappe.db.set_value"))
+			snc.create_snc(mwo.name)
+		return calls
+
+	def test_create_snc_swaps_in_the_orders_own_ref_customers_chain(self):
+		calls = self._create_snc([self._held(CHAIN, OTHER_REF)])
+		# Searched only among the order's own Ref Customer's batches.
+		self.assertEqual(calls.finder, [(GK_EXPORT, CHAIN, [f"B-{CHAIN}-{REF}"])])
+		# TNCU0022's chain goes back to store; MHCU0012's comes in.
+		self.assertEqual(calls.receive[0]["batch_no"], f"B-{CHAIN}-{OTHER_REF}")
+		rows, _owner = calls.transfer
+		self.assertEqual(rows[0]["batch_no"], "B-OWN-REF")
+		self.assertEqual(rows[0]["owner_customer"], GK_EXPORT)
+
+	def test_create_snc_on_a_hybrid_order_brings_the_chain_in_the_customers_lane(self):
+		calls = self._create_snc(
+			[self._held(CHAIN, OTHER_REF)], pmo=HYBRID_PMO, customer_gold=0
+		)
+		rows, header_owner = calls.transfer
+		# The Hybrid order's header owner is Regular Stock; the swapped chain is GK Export's.
+		self.assertIsNone(header_owner)
+		self.assertEqual(rows[0]["owner_customer"], GK_EXPORT)
+
+	def test_create_snc_refuses_when_the_orders_own_ref_customer_has_none(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._create_snc([self._held(CHAIN, OTHER_REF)], found=False)
+		message = str(raised.exception)
+		self.assertIn(REF, message)
+		self.assertIn(OTHER_REF, message)
+
+	def test_the_transfer_stamps_each_rows_own_owner(self):
+		appended = []
+		se = MagicMock()
+		with (
+			patch("frappe.new_doc", return_value=se),
+			patch.object(snc, "_append_item", side_effect=lambda _se, v: appended.append(v)),
+			patch.object(snc, "_submit_consuming_stock_entry"),
+		):
+			snc.create_material_transfer_work_order(
+				self.MWO,
+				_Doc(company="KG", branch="B"),
+				[
+					{
+						"item_code": CHAIN,
+						"qty": 1.0,
+						"custom_pure_qty": 0.918,
+						"batch_no": "B-OWN-REF",
+						"s_warehouse": "Store RM - KGJPL",
+						"t_warehouse": "Waxing WO - KGJPL",
+						"owner_customer": GK_EXPORT,
+					},
+					{
+						"item_code": "M-G-22KT-91.75-Y",
+						"qty": 1.0,
+						"custom_pure_qty": 0.918,
+						"batch_no": "B-REG",
+						"s_warehouse": "Store RM - KGJPL",
+						"t_warehouse": "Waxing WO - KGJPL",
+					},
+				],
+				None,
+			)
+		self.assertEqual(
+			[(v["inventory_type"], v["customer"]) for v in appended],
+			[("Customer Goods", GK_EXPORT), ("Regular Stock", None)],
+		)
+
+	def test_another_ref_customers_chain_is_never_lent_to_a_third_order(self):
+		"""An Outwork order holding TNCU0022's chain settles it by Ref Customer itself; a third
+		order short of GK Export stock must not take it as plain customer stock."""
+		lender = _Doc(**dict(vars(self.MWO), name="MWO-LENDER-1"))
+		borrower = _Doc(**dict(vars(self.MWO), name="MWO-BORROWER-1"))
+
+		def lenders(held_item, held_ref):
+			held = [self._held(held_item, held_ref)]
+			with ExitStack() as stack:
+				_site(stack)
+				stack.enter_context(
+					patch(
+						"frappe.db.get_value",
+						side_effect=_keyed_get_value(
+							{
+								"Parent Manufacturing Order": lambda *a, **k: PMOS[
+									OUTWORK_PMO
+								],
+								"Manufacturing Operation": lambda *a, **k: "WIP",
+							}
+						),
+					)
+				)
+				stack.enter_context(
+					patch.object(
+						snc,
+						"_owner_batch_names",
+						return_value=[row["batch_no"] for row in held],
+					)
+				)
+				stack.enter_context(
+					patch.object(
+						snc,
+						"_active_sre_holders",
+						return_value=[frappe._dict(mwo=lender.name)],
+					)
+				)
+				stack.enter_context(
+					patch(
+						"frappe.get_all",
+						side_effect=lambda doctype, **kw: [lender.name]
+						if doctype == "Manufacturing Work Order"
+						else _keyed_get_all(PMOS, BATCHES)(doctype, **kw),
+					)
+				)
+				stack.enter_context(patch.object(snc, "_get_mwo", return_value=lender))
+				stack.enter_context(
+					patch.object(snc, "_get_receivable_gold_rows", return_value=held)
+				)
+				stack.enter_context(
+					patch.object(snc, "_is_customer_gold", return_value=0)
+				)
+				return snc._owner_lenders(borrower, GK_EXPORT, held_item)
+
+		self.assertEqual(lenders(CHAIN, OTHER_REF), [])
+		# A plain borrowed customer finding (unlisted) is still lendable, as before.
+		self.assertEqual(len(lenders(POST, OTHER_REF)), 1)

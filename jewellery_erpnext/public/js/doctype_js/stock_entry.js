@@ -1993,8 +1993,9 @@ erpnext.show_serial_batch_selector = function (frm, d, callback, on_close, show_
 // own setup, which runs before this file's, so it is wrapped rather than replaced: its filters are
 // kept, and on the Stock Entry Types listed in hybrid_findings.HYBRID_FINDING_SE_TYPES the query
 // goes through hybrid_findings.get_batch_no with the row's order. The server narrows the list to
-// the customer's batches for an Outwork / Hybrid order's listed finding, to company batches for a
-// Hybrid order's unlisted finding, and returns erpnext's list unchanged for everything else.
+// the order customer's batches, own Ref Customer first, for an Outwork / Hybrid order's listed
+// finding, to company batches for a Hybrid order's unlisted finding, and returns erpnext's list
+// unchanged for everything else.
 function set_hybrid_finding_batch_query(frm) {
 	const hybrid_finding_se_types = [
 		"Material Transfer (DEPARTMENT)",

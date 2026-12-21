@@ -11,6 +11,8 @@ from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
 	get_batch_ref_customer_map,
 	hybrid_settlement_context,
 	is_own_hybrid_finding,
+	needs_ref_swap,
+	ref_owner_batch_names,
 )
 from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils import (
 	snc_settlement_conversion,
@@ -76,13 +78,12 @@ def _mwo_needs_settlement(mwo):
 
 
 def _hybrid_finding_context(mwo, rows, pmo_is_customer_gold):
-	"""Context for the Hybrid exemption in ``_row_needs_settlement``, or ``None``.
+	"""Context for the listed-finding rules in ``_row_needs_settlement``, or ``None``.
 
-	Built only where it can change an answer: a regular (not customer-gold) order holding a
-	customer-owned row. A customer-gold order already treats its own customer's batch as owned.
+	Built for any Outwork / Hybrid order holding a customer-owned row, customer gold or not:
+	the Ref Customer swap (``needs_ref_swap``) applies to both. ``pmo_is_customer_gold`` is kept
+	for the callers' signature.
 	"""
-	if pmo_is_customer_gold:
-		return None
 	return hybrid_settlement_context(
 		mwo.manufacturing_order,
 		[row.get("item_code") for row in rows if row.get("batch_customer")],
@@ -120,10 +121,13 @@ def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	regardless of order type or batch ownership (business rule): repair gold is
 	returned as-is, so no owner gold is owed against it.
 
-	An Outwork / Hybrid order's listed finding drawn from its own customer's batch (Customer Goods
-	received for the order's Ref Customer) is not borrowed either: ``hybrid_findings``
-	requires exactly that batch, so settling it would swap the customer's finding back out.
-	``hybrid`` is ``_hybrid_finding_context``.
+	An Outwork / Hybrid order's listed finding (``hybrid`` is ``_hybrid_finding_context``) is
+	judged by its Ref Customer, not the batch customer -- every KGGK batch belongs to GJCU0009:
+
+	* received for ANOTHER Ref Customer -> settled (``needs_ref_swap``): that end customer's
+	  finding goes back to store and the order's own Ref Customer's comes in;
+	* the order's own Ref Customer's, or untagged while that fallback is on -> kept
+	  (``is_own_hybrid_finding``).
 
 	Subcontracting order: settle whenever the borrowed gold is not the order
 	customer's own gold (covers other-customer gold and regular/company gold).
@@ -131,6 +135,8 @@ def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	"""
 	if row.get("batch_voucher_type") == "Customer Repair":
 		return False
+	if needs_ref_swap(hybrid, row):
+		return True
 	if is_own_hybrid_finding(hybrid, row):
 		return False
 	batch_customer = row.get("batch_customer")
@@ -270,7 +276,23 @@ def create_snc(mwo):
 	deferred = []
 	lender_claims = {}
 	lender_cache = {}
+	# Rows swapped by Ref Customer take their replacement from the order's own Ref Customer's
+	# batches, in that customer's lane even on a Hybrid order (whose owner is Regular Stock).
+	row_owner = {}
 	for row in settle_rows:
+		if needs_ref_swap(hybrid, row):
+			owner_batch = _find_ref_owner_batch(
+				hybrid, row, mwo.company, source_warehouses, allocated
+			)
+			if not owner_batch:
+				frappe.throw(
+					_no_ref_owner_stock_message(hybrid, row, source_warehouses, mwo),
+					title=_("Customer finding not available"),
+				)
+			row_owner[id(row)] = hybrid.customer
+			plan.append((row, owner_batch, False))
+			continue
+
 		owner_batch = find_owner_batch(
 			owner_customer,
 			row["item_code"],
@@ -422,6 +444,7 @@ def create_snc(mwo):
 					"batch_no": part_batch,
 					"s_warehouse": part_warehouse or source["warehouse"],
 					"t_warehouse": row["s_warehouse"],
+					"owner_customer": row_owner.get(id(row), owner_customer),
 				}
 			)
 
@@ -648,6 +671,9 @@ def _owner_lenders(mwo, owner_customer, item_code, cache=None):
 				and row.get("batch_customer") == owner_customer
 				and row.get("batch_no") in batch_set
 				and _row_needs_settlement(lender, row, is_customer_gold, hybrid)
+				# Another Ref Customer's finding is settled by Ref Customer on its own order;
+				# lending it out as plain customer stock would hand it to a third order.
+				and not needs_ref_swap(hybrid, row)
 			]
 			if lendable:
 				lenders.append({"mwo": lender, "rows": lendable})
@@ -1194,6 +1220,64 @@ def _split_pure_qty(sources, total_pure_qty):
 	return parts
 
 
+def _find_ref_owner_batch(context, row, company, warehouses, allocated):
+	"""The order's own Ref Customer's batch of ``row``'s finding to swap in, or ``None``.
+
+	Searched like any owner stock (one batch, then several in one warehouse, then across
+	warehouses), but only among ``context.customer``'s batches received for
+	``context.ref_customer``. No lender is asked: another work order's stock is not this Ref
+	Customer's to give.
+	"""
+	batch_nos = ref_owner_batch_names(
+		context.customer, row["item_code"], context.ref_customer
+	)
+	if not batch_nos:
+		return None
+	return find_owner_rm_warehouse(
+		context.customer,
+		row["item_code"],
+		row["qty"],
+		company=company,
+		warehouses=warehouses,
+		allocated=allocated,
+		batch_nos=batch_nos,
+		allow_split=True,
+	)
+
+
+def _no_ref_owner_stock_message(context, row, warehouses, mwo):
+	"""Why Create SNC cannot swap ``row`` by Ref Customer, and what to do."""
+	ref_label = context.ref_customer or _("no Ref Customer")
+	batch_nos = ref_owner_batch_names(
+		context.customer, row["item_code"], context.ref_customer
+	)
+	available = 0.0
+	if batch_nos and warehouses:
+		available = flt(
+			sum(
+				_consumable_batch_qty_map(
+					batch_nos, row["item_code"], warehouses
+				).values()
+			),
+			3,
+		)
+	return _(
+		"Create SNC cannot swap {0} on {1}: batch {2} was received for Ref Customer {3}, so it "
+		"must be replaced by a batch received for the order's Ref Customer {4}. Needed {5}; "
+		"available in store Raw Material warehouses {6}. Receive the finding with a "
+		"<b>Customer Goods Received</b> entry that names Ref Customer {4}, then Create SNC "
+		"again."
+	).format(
+		frappe.bold(row["item_code"]),
+		frappe.bold(mwo.name),
+		frappe.bold(row.get("batch_no") or "-"),
+		frappe.bold(row.get("batch_ref_customer") or "-"),
+		frappe.bold(ref_label),
+		fmt3(row["qty"]),
+		fmt3(available),
+	)
+
+
 def find_owner_batch(
 	owner_customer,
 	item_code,
@@ -1446,7 +1530,11 @@ def create_material_transfer_work_order(
 ):
 	"""Build ONE 'Material Transfer (WORK ORDER)' that mirrors the Make Receive:
 	one row per received borrowed-gold row, each bringing the owner's replacement
-	gold back into the warehouse that borrowed gold was received from."""
+	gold back into the warehouse that borrowed gold was received from.
+
+	A row may name its own ``owner_customer`` (a Ref Customer swap on a Hybrid order brings the
+	customer's finding while the order's other rows bring Regular Stock); otherwise the
+	header's owner applies."""
 	inventory_type = _owner_inventory_type(owner_customer)
 	se = frappe.new_doc("Stock Entry")
 	se.update(
@@ -1465,6 +1553,7 @@ def create_material_transfer_work_order(
 		}
 	)
 	for row in rows:
+		row_owner = row.get("owner_customer", owner_customer)
 		_append_item(
 			se,
 			{
@@ -1474,8 +1563,8 @@ def create_material_transfer_work_order(
 				"batch_no": row["batch_no"],
 				"s_warehouse": row["s_warehouse"],
 				"t_warehouse": row["t_warehouse"],
-				"inventory_type": inventory_type,
-				"customer": owner_customer,
+				"inventory_type": _owner_inventory_type(row_owner),
+				"customer": row_owner,
 				"custom_manufacturing_work_order": mwo.name,
 				"custom_parent_manufacturing_order": mwo.manufacturing_order,
 				"manufacturing_operation": mwo.manufacturing_operation,
