@@ -279,6 +279,60 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			allocated, {("B15A", MODEL_RM): 8.399, ("B14A", POLISH_RM): 1.649}
 		)
 
+	def test_one_warehouse_only_refuses_a_split_across_warehouses(self):
+		# Create SNC's same-item lookup: the borrowed row is received into ONE warehouse and
+		# replaced from that same warehouse, so 8.399 g + 1.649 g in two stores is no match.
+		self._two_store_22kt()
+		allocated = {}
+		self.assertIsNone(
+			snc.find_owner_rm_warehouse(
+				OWNER,
+				GOLD_22,
+				10.048,
+				warehouses=[RM, POLISH_RM, MODEL_RM],
+				allocated=allocated,
+				allow_split=True,
+				across_warehouses=False,
+			)
+		)
+		self.assertEqual(allocated, {})
+
+	def test_one_warehouse_only_still_splits_batches_inside_one_warehouse(self):
+		self._central_rm_split()
+		found = snc.find_owner_batch(
+			OWNER,
+			GOLD_24,
+			NEED_24,
+			warehouses=[RM],
+			allow_split=True,
+			across_warehouses=False,
+		)
+		self.assertEqual(found["warehouse"], RM)
+		self.assertEqual(
+			found["sources"],
+			[{"batch_no": "B04", "qty": 12.0}, {"batch_no": "B05", "qty": 1.777}],
+		)
+
+	def test_one_warehouse_only_takes_the_store_that_holds_it_all(self):
+		# The reported case: 10 g of a finding, 5 g free in Waxing RM and 5 g in Model
+		# Making RM, plus 10 g in a third store. The third store settles it alone.
+		self._stock(
+			["B1", "B2", "B3"],
+			{("B1", RM): 5.0, ("B2", MODEL_RM): 5.0, ("B3", POLISH_RM): 10.0},
+		)
+		found = snc.find_owner_batch(
+			OWNER,
+			GOLD_22,
+			10.0,
+			warehouses=[RM, MODEL_RM, POLISH_RM],
+			allow_split=True,
+			across_warehouses=False,
+		)
+		self.assertEqual(
+			(found["warehouse"], found["batch_no"], found["qty"]),
+			(POLISH_RM, "B3", 10.0),
+		)
+
 	def test_cross_warehouse_split_only_when_the_caller_opts_in(self):
 		self._two_store_22kt()
 		# Settle (cg_settle) keeps the one-batch contract.
