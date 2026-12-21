@@ -7,32 +7,32 @@ records it on its header (``Stock Entry.ref_customer``) and every batch the entr
 it as ``Batch.custom_ref_customer`` (stamped by ``batch_rename`` and, for batches ERPNext mints,
 by ``customization/batch/doc_events/utils.update_inventory_dimentions``).
 
-The rule: in an **Outwork** or **Hybrid** order (never Outright), a finding whose Finding
-Category -- narrowed to a Finding Sub-Category when the settings row names one -- is listed in
-``Subcontracting Settings.hybrid_finding_categories`` is issued from the order customer's
-Customer Goods (``custom_customer == PMO.customer``), preferring the batch received for the
-order's end customer (``custom_ref_customer == PMO.ref_customer``; compared literally, blank
-matching blank). ``batch_rank`` orders what may stand in when that runs out:
+The rules (client spec "Finding Category & Subcategory Validation and Material Swap Logic"). A
+finding is *listed* when its Finding Category -- narrowed to a Finding Sub-Category when the
+settings row names one -- is in ``Subcontracting Settings.hybrid_finding_categories``.
 
-1. A batch of the order's customer received WITHOUT a Ref Customer -- stock received before the
-   Ref Customer field existed -- unless ``refuse_untagged_customer_findings`` is ticked. Kept.
-2. A batch of the order's customer received for ANOTHER Ref Customer. Create SNC swaps it, by Ref
-   Customer: that end customer's finding goes back to store and the order's own Ref Customer's
-   comes in (``needs_ref_swap``); with none of the order's own in store, Create SNC refuses.
-3. Outwork orders only: company (Regular Stock) when the order's manufacturer allows "regular
-   goods instead of customer goods". Create SNC swaps it back later. Hybrid orders never take it
-   (client test HY05).
+* listed   -- Outwork: the customer's, swapped by Ref Customer at Create SNC; Hybrid: only its own
+  Ref Customer's batch; Outright: company stock only.
+* unlisted -- Outwork: any batch; Hybrid: company stock only; Outright: any batch.
 
-Another batch customer's goods are never issued (client test HY04).
+* **Hybrid, listed**: only the order customer's Customer Goods received for the order's Ref
+  Customer (``custom_ref_customer == PMO.ref_customer``; compared literally, blank matching
+  blank). Never another Ref Customer's, an untagged or a Regular batch.
+* **Outwork, listed**: the order's own Ref Customer's batch first; ``batch_rank`` then allows (1) a
+  batch of the order's customer received WITHOUT a Ref Customer, unless
+  ``refuse_untagged_customer_findings`` is ticked -- kept; (2) one received for ANOTHER Ref
+  Customer -- Create SNC swaps it for the order's own Ref Customer's and refuses while none is in
+  store (``needs_ref_swap``); (3) company stock when the manufacturer allows "regular goods
+  instead of customer goods" -- swapped back by Create SNC.
+* **Outright, listed**: the customer's finding is not for an Outright order; company stock only.
+* **Unlisted**: a Hybrid order takes company stock only; Outwork and Outright take any batch, and
+  a customer's finding on an order that does not own it is swapped back by Create SNC keyed on
+  the batch's customer (GJCU0009).
+* Another batch customer's goods are never issued (client test HY04).
 
-The other half, for **Hybrid** orders only: a finding that is NOT listed may be issued only from a
-company batch -- never Customer Goods or Customer Stock, whoever owns it. Outright and Outwork
-orders keep drawing an unlisted finding from any batch; a customer's finding that lands on an
-order that does not own it is swapped back by Create SNC (``snc``), keyed on the batch's customer.
-
-``hybrid_requirement`` answers with ``mode="customer"`` for the first rule and ``mode="company"``
-for the second; ``batch_rank`` / ``batch_is_eligible`` apply either. Every path reads
-``hybrid_requirement``:
+``hybrid_requirement`` answers ``mode="customer"`` for a listed finding on Outwork / Hybrid and
+``mode="company"`` for the company-only cases; ``batch_rank`` / ``batch_is_eligible`` apply
+either. Every path reads ``hybrid_requirement``:
 
 * ``se_utils.get_fifo_batches`` -- the FIFO fill of the Department / Reserve entries a Material
   Request builds and of a Material Transfer (WORK ORDER) made on the desk. The From-Reserve and
@@ -71,10 +71,16 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.finding_
 )
 
 HYBRID_SALES_TYPE = "Hybrid"
+OUTWORK_SALES_TYPE = "Outwork"
+OUTRIGHT_SALES_TYPE = "Outright"
 #: The Sales Types the customer-batch-only finding rule applies to. Outright orders run on
 #: company stock and are never narrowed. ``HYBRID_SALES_TYPE`` alone stays for SNC's
 #: Hybrid-only settlement rule (``snc._is_customer_gold``).
-CUSTOMER_FINDING_SALES_TYPES = ("Outwork", HYBRID_SALES_TYPE)
+CUSTOMER_FINDING_SALES_TYPES = (OUTWORK_SALES_TYPE, HYBRID_SALES_TYPE)
+
+#: Why ``hybrid_requirement`` holds a row to company stock (``COMPANY_MODE``).
+UNLISTED_ON_HYBRID = "unlisted_on_hybrid"
+LISTED_ON_OUTRIGHT = "listed_on_outright"
 
 #: ``hybrid_requirement`` modes: a listed finding draws the order's own customer batch; an unlisted
 #: finding of a Hybrid order draws only company stock.
@@ -296,7 +302,7 @@ def _untagged_allowed(doc):
 
 def _company_allowed(doc, pmos):
 	"""Outwork orders whose manufacturers all allow company stock in the customer's place."""
-	if any(pmo.sales_type != "Outwork" for pmo in pmos):
+	if any(pmo.sales_type != OUTWORK_SALES_TYPE for pmo in pmos):
 		return False
 	allows = _cache(doc).setdefault("manufacturer_allows", {})
 	for pmo in pmos:
@@ -366,9 +372,9 @@ def hybrid_requirement(doc, row):
 	then eligible and the validator says so. ``allow_untagged`` / ``allow_company`` are the two
 	fallbacks (module docstring).
 
-	A finding NOT listed, on a row serving a Hybrid order: the same shape with
-	``mode="company"`` and no customer -- only a company batch is eligible. Outright and Outwork
-	orders get ``None`` for it.
+	``mode="company"`` (same shape, no customer, plus ``reason``) holds the row to company stock:
+	an unlisted finding on a Hybrid order, or a listed one on an Outright order. Otherwise
+	``None``.
 
 	Gates run cheapest first, so a non-finding row, an out-of-scope Stock Entry Type or an empty
 	settings table costs no query.
@@ -384,22 +390,19 @@ def hybrid_requirement(doc, row):
 	if not rules:
 		return None
 
-	pmos = [
-		pmo
-		for pmo in _pmo_rows(doc, _row_pmo_names(doc, row))
-		if pmo.sales_type in CUSTOMER_FINDING_SALES_TYPES
-	]
-	if not pmos:
+	all_pmos = _pmo_rows(doc, _row_pmo_names(doc, row))
+	pmos = [pmo for pmo in all_pmos if pmo.sales_type in CUSTOMER_FINDING_SALES_TYPES]
+	outright_pmos = [pmo for pmo in all_pmos if pmo.sales_type == OUTRIGHT_SALES_TYPE]
+	if not pmos and not outright_pmos:
 		return None
 
 	category, sub_category = _attributes(doc, item_code)
-	if not matches_rule(rules, category, sub_category):
-		hybrid_pmos = [pmo for pmo in pmos if pmo.sales_type == HYBRID_SALES_TYPE]
-		if not hybrid_pmos:
-			return None
+
+	def company_only(for_pmos, reason):
 		return frappe._dict(
 			mode=COMPANY_MODE,
-			pmo=", ".join(pmo.name for pmo in hybrid_pmos),
+			reason=reason,
+			pmo=", ".join(pmo.name for pmo in for_pmos),
 			customer=None,
 			ref_customer=None,
 			problem=None,
@@ -408,12 +411,31 @@ def hybrid_requirement(doc, row):
 			finding_sub_category=sub_category,
 		)
 
+	if not matches_rule(rules, category, sub_category):
+		hybrid_pmos = [pmo for pmo in pmos if pmo.sales_type == HYBRID_SALES_TYPE]
+		if not hybrid_pmos:
+			return None
+		return company_only(hybrid_pmos, UNLISTED_ON_HYBRID)
+
+	# A listed finding is the customer's: never an Outright order's (client spec point 1).
+	if outright_pmos and not pmos:
+		return company_only(outright_pmos, LISTED_ON_OUTRIGHT)
+
 	ref_customers = {pmo.ref_customer or None for pmo in pmos}
 	customers = {pmo.customer or None for pmo in pmos}
 	problem = None
-	if len(ref_customers) > 1 or len(customers) > 1:
+	# A row serving an Outright order and an Outwork / Hybrid one at once, or orders of
+	# different (Ref) Customers, needs batches no single draw can satisfy.
+	if outright_pmos or len(ref_customers) > 1 or len(customers) > 1:
 		problem = "conflict"
+		pmos = all_pmos
 
+	# Only an Outwork order takes a stand-in for its own Ref Customer's batch; a Hybrid order
+	# takes that batch alone -- never another Ref Customer's, an untagged or a company one
+	# (client spec point 2).
+	outwork_only = not problem and all(
+		pmo.sales_type == OUTWORK_SALES_TYPE for pmo in pmos
+	)
 	return frappe._dict(
 		mode=CUSTOMER_MODE,
 		pmo=", ".join(pmo.name for pmo in pmos),
@@ -423,9 +445,9 @@ def hybrid_requirement(doc, row):
 		item_code=item_code,
 		finding_category=category,
 		finding_sub_category=sub_category,
-		allow_untagged=_untagged_allowed(doc),
-		allow_other_ref=True,
-		allow_company=not problem and _company_allowed(doc, pmos),
+		allow_untagged=outwork_only and _untagged_allowed(doc),
+		allow_other_ref=outwork_only,
+		allow_company=outwork_only and _company_allowed(doc, pmos),
 	)
 
 
@@ -511,13 +533,20 @@ def _finding_label(requirement):
 def shortfall_hint(requirement):
 	"""One line appended to a FIFO "missing" message for an Outwork / Hybrid row."""
 	if requirement.get("mode") == COMPANY_MODE:
+		if requirement.get("reason") == LISTED_ON_OUTRIGHT:
+			return _(
+				"Outright order {0}: {1} is set in Subcontracting Settings > Customer Batch Only "
+				"Finding Categories as a customer finding, so only company (Regular Stock) "
+				"batches can be used."
+			).format(frappe.bold(requirement.pmo), frappe.bold(_finding_label(requirement)))
 		return _(
 			"Hybrid order {0}: {1} is not listed in Subcontracting Settings > Customer Batch Only "
 			"Finding Categories, so only company (Regular Stock) batches can be used."
 		).format(frappe.bold(requirement.pmo), frappe.bold(_finding_label(requirement)))
 	if requirement.problem == "conflict":
 		return _(
-			"This row serves orders {0} that have different Ref Customers; split it per order."
+			"This row serves orders {0} that need different batches (another Ref Customer or "
+			"Sales Type); split it per order."
 		).format(frappe.bold(requirement.pmo))
 	if not requirement.ref_customer:
 		return _(
@@ -650,6 +679,7 @@ def validate_hybrid_finding_batches(doc, method=None):
 	errors = []
 	foreign = False
 	modes = set()
+	unlisted = False
 	for row, requirement, batches in checks:
 		label = _("Row #{0}: {1}").format(row.idx, frappe.bold(row.item_code))
 		if requirement.problem:
@@ -673,6 +703,7 @@ def validate_hybrid_finding_batches(doc, method=None):
 			if not batch_is_eligible(info, requirement):
 				foreign = foreign or is_foreign_customer_batch(info, requirement)
 				modes.add(requirement.mode)
+				unlisted = unlisted or requirement.get("reason") == UNLISTED_ON_HYBRID
 				errors.append(
 					_("{0} draws batch {1}, which is {2}. {3}").format(
 						label,
@@ -699,6 +730,8 @@ def validate_hybrid_finding_batches(doc, method=None):
 					"Pick a company (Regular Stock) batch, or list the finding in Subcontracting "
 					"Settings if the customer supplies it."
 				)
+				if unlisted
+				else _("Pick a company (Regular Stock) batch.")
 			)
 		frappe.throw(
 			"<br>".join(errors) + "<br><br>" + "<br>".join(advice),
@@ -862,7 +895,9 @@ def hybrid_settlement_context(pmo_name, item_codes):
 		customer=pmo.customer,
 		ref_customer=pmo.ref_customer or None,
 		item_codes=listed,
-		allow_untagged=untagged_fallback_allowed(),
+		# Only an Outwork order keeps an untagged finding; a Hybrid order swaps it for its own
+		# Ref Customer's (client spec point 2).
+		allow_untagged=pmo.sales_type == OUTWORK_SALES_TYPE and untagged_fallback_allowed(),
 	)
 
 
@@ -892,10 +927,9 @@ def is_own_hybrid_finding(context, row):
 def needs_ref_swap(context, row):
 	"""True when Create SNC must swap a held listed finding by Ref Customer.
 
-	The row is the order customer's Customer Goods, but received for ANOTHER Ref Customer: that
-	end customer's finding goes back to store and the order's own Ref Customer's replaces it. A
-	batch received without a Ref Customer has no end customer to go back to and is kept (see
-	``is_own_hybrid_finding``).
+	The row is the order customer's Customer Goods, but not received for the order's Ref
+	Customer: that finding goes back to store and the order's own Ref Customer's replaces it. An
+	untagged batch is kept where the context allows it (``allow_untagged``, Outwork only).
 	"""
 	if not context or _get(row, "item_code") not in context.item_codes:
 		return False
@@ -904,7 +938,9 @@ def needs_ref_swap(context, row):
 	if _get(row, "batch_customer") != context.customer:
 		return False
 	batch_ref = _get(row, "batch_ref_customer") or None
-	return batch_ref is not None and batch_ref != (context.ref_customer or None)
+	if batch_ref == (context.ref_customer or None):
+		return False
+	return not (batch_ref is None and context.get("allow_untagged"))
 
 
 def ref_owner_batch_names(customer, item_code, ref_customer):

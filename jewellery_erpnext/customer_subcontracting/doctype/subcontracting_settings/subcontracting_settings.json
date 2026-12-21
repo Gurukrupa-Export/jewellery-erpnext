@@ -141,7 +141,7 @@
    "label": "Outwork and Hybrid Orders"
   },
   {
-   "description": "<b>Outwork and Hybrid orders:</b> a finding of a category (or sub-category) listed here is issued from the order customer's <b>Customer Goods</b>, the batch whose <b>Ref Customer</b> is the order's Ref Customer first. The batch gets its Ref Customer from the Customer Goods Received entry; an order without a Ref Customer prefers batches received without one. After those come, in order: batches received without a Ref Customer (see below), batches of another Ref Customer, and for Outwork orders whose manufacturer allows regular goods instead of customer goods, company stock. <b>Create SNC</b> swaps another Ref Customer's finding for one of the order's own Ref Customer, and refuses while none is in store. <b>Hybrid orders:</b> a finding NOT listed here may be issued only from company (Regular Stock) batches. <b>Outright orders</b> are not restricted. Leave the table empty to switch both rules off. Applies to Material Transfer (DEPARTMENT), Material transfer to Reserve and Material Transfer (WORK ORDER) entries made by hand or by FIFO; the automatic copies of a Reserve entry are not re-checked.",
+   "description": "Findings of a category (or sub-category) listed here are customer findings. <b>Hybrid orders:</b> only batches received for the order's <b>Ref Customer</b> are shown and accepted, never another Ref Customer's or Regular stock. <b>Outwork orders:</b> the order's own Ref Customer's batch is preferred; another Ref Customer's may be issued and <b>Create SNC</b> swaps it for the order's own, refusing while none is in store (also see the fallback below, and company stock last when the manufacturer allows regular goods instead of customer goods). <b>Outright orders:</b> never a customer's batch of a listed finding, company stock only. A finding NOT listed here: Hybrid orders take company stock only; Outwork and Outright orders may take a customer's batch, settled by Create SNC on the main customer. The batch gets its Ref Customer from the Customer Goods Received entry; an order without a Ref Customer matches batches received without one. Leave the table empty to switch these rules off. Applies to Material Transfer (DEPARTMENT), Material transfer to Reserve and Material Transfer (WORK ORDER) entries made by hand or by FIFO; the automatic copies of a Reserve entry are not re-checked.",
    "fieldname": "hybrid_finding_categories",
    "fieldtype": "Table",
    "label": "Customer Batch Only Finding Categories",
@@ -150,7 +150,7 @@
   {
    "default": "0",
    "depends_on": "eval:(doc.hybrid_finding_categories || []).length",
-   "description": "Customer Goods findings received before the Ref Customer field existed carry no Ref Customer. While this is unticked, an Outwork or Hybrid order may use such a batch of its customer for a listed finding once its own Ref Customer's batches run out. Tick it once that old stock is used up or tagged.",
+   "description": "Outwork orders only. Customer Goods findings received before the Ref Customer field existed carry no Ref Customer. While this is unticked, an Outwork order may use such a batch of its customer for a listed finding once its own Ref Customer's batches run out, and keeps it at Create SNC. Hybrid orders never take one. Tick it once that old stock is used up or tagged.",
    "fieldname": "refuse_untagged_customer_findings",
    "fieldtype": "Check",
    "label": "Refuse Customer Goods Findings Received Without a Ref Customer"
@@ -160,7 +160,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-21 11:32:20.910299",
+ "modified": "2026-12-21 12:09:49.361775",
  "modified_by": "Administrator",
  "module": "Customer Subcontracting",
  "name": "Subcontracting Settings",

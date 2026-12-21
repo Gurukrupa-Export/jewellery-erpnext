@@ -449,13 +449,24 @@ class TestHybridRequirement(_Case):
 		self.assertFalse(H.batch_is_eligible(BATCHES[COMPANY], requirement))
 		self.assertFalse(H.batch_is_eligible(BATCHES[FOREIGN], requirement))
 
-	def test_other_sales_types_are_left_alone(self):
-		self.assertIsNone(self._requirement(_row(pmo=OUTRIGHT_PMO))[0])
+	def test_a_listed_finding_of_an_outright_order_takes_only_company_stock(self):
+		"""Client spec point 1: a finding set in Subcontracting Settings is the customer's and
+		not for an Outright order."""
+		requirement = self._requirement(_row(pmo=OUTRIGHT_PMO))[0]
+		self.assertEqual(requirement.mode, H.COMPANY_MODE)
+		self.assertEqual(requirement.reason, H.LISTED_ON_OUTRIGHT)
+		self.assertEqual(requirement.pmo, OUTRIGHT_PMO)
+		self.assertTrue(H.batch_is_eligible(BATCHES[COMPANY], requirement))
+		for batch in (OWN, OTHER, NO_REF):
+			self.assertFalse(H.batch_is_eligible(BATCHES[batch], requirement))
+		self.assertIn("Outright order", H.shortfall_hint(requirement))
 
-	def test_a_row_shared_by_an_outright_and_a_hybrid_order_answers_for_the_hybrid_one(self):
+	def test_a_row_shared_by_an_outright_and_a_hybrid_order_must_be_split(self):
+		# The Outright order may not take the customer's chain the Hybrid order must take.
 		requirement = self._requirement(_row(pmo=f"{OUTRIGHT_PMO}, {HYBRID_PMO}"))[0]
-		self.assertEqual(requirement.pmo, HYBRID_PMO)
-		self.assertIsNone(requirement.problem)
+		self.assertEqual(requirement.problem, "conflict")
+		for batch in (OWN, COMPANY):
+			self.assertFalse(H.batch_is_eligible(BATCHES[batch], requirement))
 
 	def test_an_empty_table_switches_both_rules_off(self):
 		for pmo in (HYBRID_PMO, OUTWORK_PMO):
@@ -502,12 +513,10 @@ class TestHybridRequirement(_Case):
 		self.assertIsNone(requirement.problem)
 		self.assertIsNone(requirement.ref_customer)
 		self.assertEqual(H.batch_rank(BATCHES[NO_REF], requirement), H.OWN_BATCH_RANK)
-		# A tagged batch is another end customer's: issuable, swapped back by Create SNC.
-		for batch in (OWN, OTHER):
-			self.assertEqual(
-				H.batch_rank(BATCHES[batch], requirement), H.OTHER_REF_BATCH_RANK
-			)
-		self.assertFalse(H.batch_is_eligible(BATCHES[COMPANY], requirement))
+		# A Hybrid order (this one) takes its own batches only: a tagged one is another end
+		# customer's.
+		for batch in (OWN, OTHER, COMPANY):
+			self.assertFalse(H.batch_is_eligible(BATCHES[batch], requirement))
 
 	def test_a_row_for_two_orders_of_different_ref_customers_matches_nothing(self):
 		for pmos in (
@@ -588,9 +597,20 @@ class TestValidator(_Case):
 		self.assertIn(COMPANY, message)
 		self.assertIn(REF, message)
 
-	def test_another_ref_customers_batch_passes_for_create_snc_to_swap(self):
-		self._validate(_entry([_row(batch_no=OTHER)]))
+	def test_another_ref_customers_batch_passes_on_outwork_for_create_snc_to_swap(self):
 		self._validate(_entry([_row(batch_no=OTHER, pmo=OUTWORK_PMO)]))
+
+	def test_a_hybrid_order_takes_only_its_own_ref_customers_batch(self):
+		"""Client spec point 2: not TNCU0022's, not untagged, not Regular -- whatever the
+		fallback settings say."""
+		for batch in (OTHER, NO_REF, COMPANY):
+			with self.assertRaises(frappe.ValidationError, msg=batch):
+				self._validate(
+					_entry([_row(batch_no=batch)]),
+					untagged=True,
+					manufacturer_allows=True,
+				)
+		self._validate(_entry([_row(batch_no=OWN)]))
 
 	def test_another_batch_customers_finding_is_rejected(self):
 		"""Client HY04: the client's own wording leads the message."""
@@ -607,8 +627,18 @@ class TestValidator(_Case):
 	def test_an_order_without_ref_customer_passes_with_a_batch_without_one(self):
 		self._validate(_entry([_row(batch_no=NO_REF, pmo=NO_REF_PMO)]))
 
-	def test_an_order_without_ref_customer_takes_a_tagged_batch_for_create_snc_to_swap(self):
-		self._validate(_entry([_row(batch_no=OWN, pmo=NO_REF_PMO)]))
+	def test_an_order_without_ref_customer_rejects_another_end_customers_batch(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate(_entry([_row(batch_no=OWN, pmo=NO_REF_PMO)]))
+		self.assertIn("has no Ref Customer", str(raised.exception))
+
+	def test_an_outright_order_rejects_a_listed_customer_finding(self):
+		for batch in (OWN, OTHER):
+			with self.assertRaises(frappe.ValidationError) as raised:
+				self._validate(_entry([_row(batch_no=batch, pmo=OUTRIGHT_PMO)]))
+			self.assertIn("Outright order", str(raised.exception))
+			self.assertNotIn("list the finding", str(raised.exception))
+		self._validate(_entry([_row(batch_no=COMPANY, pmo=OUTRIGHT_PMO)]))
 
 	def test_the_reserve_entry_is_checked_too(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -645,10 +675,9 @@ class TestValidator(_Case):
 			)
 		)
 
-	def test_an_untagged_batch_passes_only_while_the_fallback_is_on(self):
+	def test_an_untagged_batch_passes_on_outwork_only_while_the_fallback_is_on(self):
 		with self.assertRaises(frappe.ValidationError):
-			self._validate(_entry([_row(batch_no=NO_REF)]))
-		self._validate(_entry([_row(batch_no=NO_REF)]), untagged=True)
+			self._validate(_entry([_row(batch_no=NO_REF, pmo=OUTWORK_PMO)]))
 		self._validate(
 			_entry([_row(batch_no=NO_REF, pmo=OUTWORK_PMO)]), untagged=True
 		)
@@ -723,7 +752,7 @@ class TestPicker(_Case):
 		self.assertEqual(result, self.ERPNEXT_LIST)
 		self.assertEqual(dict(passed), {"item_code": CHAIN, "warehouse": "WH"})
 
-	def test_a_hybrid_finding_lists_its_customers_batches_own_ref_first(self):
+	def test_a_hybrid_finding_lists_only_its_own_ref_customers_batches(self):
 		result, passed = self._pick(
 			{
 				"item_code": CHAIN,
@@ -734,8 +763,8 @@ class TestPicker(_Case):
 				"manufacturing_work_order": None,
 			}
 		)
-		# Its own Ref Customer's first; another Ref Customer's after (Create SNC swaps it).
-		self.assertEqual(result, [(OWN, 5.0), (OTHER, 3.0)])
+		# Client spec point 2: only its own Ref Customer's batches are shown.
+		self.assertEqual(result, [(OWN, 5.0)])
 		# The context keys never reach ERPNext's query.
 		self.assertEqual(dict(passed), {"item_code": CHAIN, "warehouse": "WH"})
 
@@ -783,10 +812,21 @@ class TestPicker(_Case):
 		)
 		self.assertEqual(result, [(COMPANY, 9.0)])
 
-	def test_an_outright_finding_gets_erpnexts_list_unchanged(self):
+	def test_an_outright_order_lists_only_company_batches_for_a_listed_finding(self):
 		result, _passed = self._pick(
 			{
 				"item_code": CHAIN,
+				"warehouse": "WH",
+				"stock_entry_type": MT_WO,
+				"parent_manufacturing_order": OUTRIGHT_PMO,
+			}
+		)
+		self.assertEqual(result, [(COMPANY, 9.0)])
+
+	def test_an_outright_orders_unlisted_finding_gets_erpnexts_list_unchanged(self):
+		result, _passed = self._pick(
+			{
+				"item_code": POST,
 				"warehouse": "WH",
 				"stock_entry_type": MT_WO,
 				"parent_manufacturing_order": OUTRIGHT_PMO,
@@ -805,8 +845,21 @@ class TestPicker(_Case):
 				"manufacturing_work_order": "MWO-1",
 			}
 		)
-		# Its own (untagged) first, then the tagged ones Create SNC would swap back.
-		self.assertEqual(result, [(NO_REF, 4.0), (OWN, 5.0), (OTHER, 3.0)])
+		# A Hybrid order: its own (untagged) batches only.
+		self.assertEqual(result, [(NO_REF, 4.0)])
+
+	def test_a_hybrid_order_lists_only_its_own_ref_customers_batches_whatever_the_fallbacks(self):
+		result, _passed = self._pick(
+			{
+				"item_code": CHAIN,
+				"warehouse": "WH",
+				"stock_entry_type": MT_WO,
+				"parent_manufacturing_order": HYBRID_PMO,
+			},
+			untagged=True,
+			manufacturer_allows=True,
+		)
+		self.assertEqual(result, [(OWN, 5.0)])
 
 
 class TestFifo(_Case):
@@ -905,11 +958,31 @@ class TestFifo(_Case):
 	def test_own_batches_first_then_untagged_ones(self):
 		lanes = self._allocate(
 			[(COMPANY, 5.0), (NO_REF, 5.0), (OTHER, 5.0), (OWN, 5.0)],
+			pmo=OUTWORK_PMO,
+			customer_gold=1,
 			qty=8.0,
 			untagged=True,
 		)
 		self.assertEqual(list(lanes), [OWN, NO_REF])
 		self.assertEqual(lanes[NO_REF], ("Customer Goods", GK_EXPORT))
+
+	def test_a_hybrid_order_draws_only_its_own_ref_customers_batch(self):
+		fifo = [(OTHER, 5.0), (NO_REF, 5.0), (COMPANY, 5.0), (OWN, 5.0)]
+		lanes = self._allocate(fifo, untagged=True, manufacturer_allows=True)
+		self.assertEqual(lanes, {OWN: ("Customer Goods", GK_EXPORT)})
+		with self.assertRaises(frappe.ValidationError):
+			self._allocate(
+				fifo[:3], throw=True, untagged=True, manufacturer_allows=True
+			)
+
+	def test_an_outright_orders_listed_finding_skips_customer_batches(self):
+		lanes = self._allocate(
+			[(OWN, 5.0), (OTHER, 5.0), (COMPANY, 5.0)], pmo=OUTRIGHT_PMO
+		)
+		self.assertEqual(lanes, {COMPANY: ("Regular Stock", None)})
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._allocate([(OWN, 5.0)], pmo=OUTRIGHT_PMO, throw=True)
+		self.assertIn("Outright order", str(raised.exception))
 
 	def test_another_ref_customers_finding_comes_after_the_orders_own(self):
 		lanes = self._allocate(
@@ -1321,11 +1394,12 @@ class TestSncExemption(_Case):
 			)
 		)
 
-	def test_an_untagged_finding_issued_by_the_fallback_is_not_swapped_back(self):
-		for pmo in (HYBRID_PMO, OUTWORK_PMO):
-			held = [self._held(CHAIN, None)]
-			self.assertFalse(self._needs_settlement(held, pmo=pmo, untagged=True))
-			self.assertTrue(self._needs_settlement(held, pmo=pmo, untagged=False))
+	def test_an_untagged_finding_is_kept_on_outwork_and_swapped_on_hybrid(self):
+		held = [self._held(CHAIN, None)]
+		self.assertFalse(self._needs_settlement(held, pmo=OUTWORK_PMO, untagged=True))
+		self.assertTrue(self._needs_settlement(held, pmo=OUTWORK_PMO, untagged=False))
+		# A Hybrid order owns only its Ref Customer's batch, whatever the setting.
+		self.assertTrue(self._needs_settlement(held, pmo=HYBRID_PMO, untagged=True))
 
 	def test_an_outwork_order_on_company_fallback_stock_is_swapped(self):
 		self.assertTrue(
@@ -1403,7 +1477,7 @@ class TestRefCustomerSwap(_Case):
 			return H.hybrid_settlement_context(pmo, [CHAIN, POST])
 
 	def test_needs_ref_swap_matrix(self):
-		context = self._context()
+		context = self._context(untagged=True)
 		self.assertTrue(H.needs_ref_swap(context, self._held(CHAIN, OTHER_REF)))
 		# The order's own Ref Customer's chain: no swap.
 		self.assertFalse(H.needs_ref_swap(context, self._held(CHAIN, REF)))
@@ -1426,6 +1500,15 @@ class TestRefCustomerSwap(_Case):
 		self.assertTrue(H.needs_ref_swap(no_ref, self._held(CHAIN, REF)))
 		self.assertFalse(H.needs_ref_swap(no_ref, self._held(CHAIN, None)))
 		self.assertFalse(H.needs_ref_swap(None, self._held(CHAIN, OTHER_REF)))
+		# Outwork with the untagged fallback refused, and any Hybrid order: an untagged chain
+		# is not the order's Ref Customer's either, so it is swapped.
+		self.assertTrue(
+			H.needs_ref_swap(self._context(untagged=False), self._held(CHAIN, None))
+		)
+		hybrid = self._context(pmo=HYBRID_PMO, untagged=True)
+		self.assertTrue(H.needs_ref_swap(hybrid, self._held(CHAIN, None)))
+		self.assertTrue(H.needs_ref_swap(hybrid, self._held(CHAIN, OTHER_REF)))
+		self.assertFalse(H.needs_ref_swap(hybrid, self._held(CHAIN, REF)))
 
 	def _needs_settlement(self, held, pmo=OUTWORK_PMO, customer_gold=1):
 		with ExitStack() as stack:
