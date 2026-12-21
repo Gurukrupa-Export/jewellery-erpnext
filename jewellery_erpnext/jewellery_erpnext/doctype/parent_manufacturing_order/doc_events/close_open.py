@@ -1671,20 +1671,12 @@ def _close_stock_plan(material_requests):
 				"material_request": ["in", sorted(material_requests)],
 				"docstatus": 1,
 			},
-			fields=[
-				"material_request",
-				"parent",
-				"manufacturing_operation",
-				"item_code",
-				"batch_no",
-				"s_warehouse",
-				"t_warehouse",
-				"transfer_qty",
-			],
+			fields=["name", "material_request", *_MOVE_FIELDS],
 		)
 		if material_requests
 		else []
 	)
+	moved += _transit_receipt_rows(moved)
 	issued = _requests_issued_to_work_orders(moved)
 	returned = (
 		_requests_issued_to_work_orders(
@@ -1700,6 +1692,90 @@ def _close_stock_plan(material_requests):
 		issued=sorted(issued),
 		returned=sorted(returned),
 	)
+
+
+# What _close_stock_plan reads of a Stock Entry Detail row to follow its stock.
+_MOVE_FIELDS = (
+	"parent",
+	"manufacturing_operation",
+	"item_code",
+	"batch_no",
+	"s_warehouse",
+	"t_warehouse",
+	"transfer_qty",
+)
+
+
+def _transit_receipt_rows(rows):
+	"""The End Transit receipt rows of the transit entries among ``rows``, each given the
+	request of the transit row it received.
+
+	ERPNext does not copy ``material_request`` onto a receipt row (no_copy on Stock Entry
+	Detail): it keeps only ``ste_detail``, the transit row it received, and
+	``against_stock_entry``. Without these rows a received Transfer to Department looks as if
+	its stock were still in transit, and Close would cancel the receipt -- taking the stock out
+	of ``custom_destination_warehouse`` a second time (KGJPL-MR-MF-26-58041: MAT-STE-104223
+	receiving MAT-STE-104222 back into Diamond Bagging RM). A receipt still to come leaves the
+	stock in transit, so a request in transit is cancelled as before.
+
+	Read through the indexed ``against_stock_entry``, and only for transit entries that have
+	received something. A receipt made by hand (Get Items) carries neither link: only a
+	received transit entry none of whose receipts were found that way is looked up by the
+	receipt's ``outgoing_stock_entry`` -- unindexed, so never on the common path -- and its
+	rows go to the request of that entry when it carries exactly one.
+	"""
+	if not rows:
+		return []
+	owner = {r.name: r.material_request for r in rows if r.get("name")}
+	entry_requests = {}
+	for r in rows:
+		entry_requests.setdefault(r.parent, set()).add(r.material_request)
+	received = frappe.get_all(
+		"Stock Entry",
+		filters={
+			"name": ["in", sorted(entry_requests)],
+			"add_to_transit": 1,
+			"per_transferred": [">", 0],
+		},
+		pluck="name",
+	)
+	if not received:
+		return []
+	receipt_rows = frappe.get_all(
+		"Stock Entry Detail",
+		filters={"against_stock_entry": ["in", sorted(received)], "docstatus": 1},
+		fields=["name", "ste_detail", "against_stock_entry", *_MOVE_FIELDS],
+	)
+	outgoing = {}
+	unlinked = sorted(set(received) - {r.against_stock_entry for r in receipt_rows})
+	if unlinked:
+		outgoing = {
+			r.name: r.outgoing_stock_entry
+			for r in frappe.get_all(
+				"Stock Entry",
+				filters={"outgoing_stock_entry": ["in", unlinked], "docstatus": 1},
+				fields=["name", "outgoing_stock_entry"],
+			)
+		}
+		if outgoing:
+			receipt_rows += frappe.get_all(
+				"Stock Entry Detail",
+				filters={"parent": ["in", sorted(outgoing)], "docstatus": 1},
+				fields=["name", "ste_detail", "against_stock_entry", *_MOVE_FIELDS],
+			)
+	found = []
+	for r in receipt_rows:
+		if r.name in owner:
+			continue
+		request = owner.get(r.ste_detail) if r.ste_detail else None
+		if not request and not r.ste_detail:
+			source = r.against_stock_entry or outgoing.get(r.parent)
+			requests = entry_requests.get(source) or set()
+			request = next(iter(requests)) if len(requests) == 1 else None
+		if request:
+			r.material_request = request
+			found.append(r)
+	return found
 
 
 def _requests_returned_to_origin(rows):
