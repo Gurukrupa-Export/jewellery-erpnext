@@ -120,7 +120,7 @@ def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	regardless of order type or batch ownership (business rule): repair gold is
 	returned as-is, so no owner gold is owed against it.
 
-	A Hybrid order's listed finding drawn from its own customer's batch (Customer Goods
+	An Outwork / Hybrid order's listed finding drawn from its own customer's batch (Customer Goods
 	received for the order's Ref Customer) is not borrowed either: ``hybrid_findings``
 	requires exactly that batch, so settling it would swap the customer's finding back out.
 	``hybrid`` is ``_hybrid_finding_context``.

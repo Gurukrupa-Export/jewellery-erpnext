@@ -61,6 +61,7 @@ from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
 	batch_is_eligible,
 	get_batch_ownership_map,
 	hybrid_requirement,
+	rank_sort_key,
 	throw_no_customer_batch,
 )
 from jewellery_erpnext.jewellery_erpnext.customization.stock.batch_valuation_ledger import (
@@ -181,9 +182,10 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 			batches = reservable
 
 	pool = [b for b in batches if flt(b.qty) > 0]
-	# A Hybrid order's listed finding draws only its customer's batch (hybrid_findings): the
-	# ownership ranking below prefers customer stock but never matches the customer.
+	# An Outwork / Hybrid finding draws only the batches hybrid_findings allows, best rank
+	# first: the ownership ranking below prefers customer stock but never matches the customer.
 	hybrid = hybrid_requirement(se, row)
+	owners = {}
 	if hybrid:
 		owners = get_batch_ownership_map([b.batch_no for b in pool])
 		pool = [b for b in pool if batch_is_eligible(owners.get(b.batch_no), hybrid)]
@@ -199,8 +201,9 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 		pool = _claim_capped_batches(se, claim, pool, ranks, item_code)
 	else:
 		pool.sort(
-			key=lambda b: batch_sort_key(
-				b.batch_no, ranks.get(b.batch_no), mode or "consume"
+			key=lambda b: (
+				rank_sort_key(owners.get(b.batch_no), hybrid) if hybrid else 0,
+				batch_sort_key(b.batch_no, ranks.get(b.batch_no), mode or "consume"),
 			)
 		)
 

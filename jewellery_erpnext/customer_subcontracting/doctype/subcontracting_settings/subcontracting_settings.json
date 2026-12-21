@@ -23,7 +23,8 @@
   "repack_section",
   "category",
   "hybrid_orders_section",
-  "hybrid_finding_categories"
+  "hybrid_finding_categories",
+  "allow_untagged_customer_findings"
  ],
  "fields": [
   {
@@ -137,21 +138,29 @@
   {
    "fieldname": "hybrid_orders_section",
    "fieldtype": "Section Break",
-   "label": "Hybrid Orders"
+   "label": "Outwork and Hybrid Orders"
   },
   {
-   "description": "For Sales Orders of Sales Type <b>Hybrid</b> only. A finding of a category (or sub-category) listed here may be issued to the order only from a <b>Customer Goods</b> batch whose <b>Ref Customer</b> is the order's Ref Customer. The batch gets its Ref Customer from the Customer Goods Received entry; an order without a Ref Customer uses only batches received without one. Applies to Material Transfer (DEPARTMENT), Material transfer to Reserve and Material Transfer (WORK ORDER). Leave empty to switch the rule off.",
+   "description": "<b>Outwork and Hybrid orders:</b> a finding of a category (or sub-category) listed here is issued from a <b>Customer Goods</b> batch whose <b>Ref Customer</b> is the order's Ref Customer, never another end customer's. The batch gets its Ref Customer from the Customer Goods Received entry; an order without a Ref Customer uses batches received without one. When the order's own batches run out, the fallback below is used, and for Outwork orders whose manufacturer allows regular goods instead of customer goods, company stock last (swapped back by Create SNC). <b>Hybrid orders:</b> a finding NOT listed here may be issued only from company (Regular Stock) batches. <b>Outright orders</b> are not restricted. Leave the table empty to switch both rules off. Applies to Material Transfer (DEPARTMENT), Material transfer to Reserve and Material Transfer (WORK ORDER) entries made by hand or by FIFO; the automatic copies of a Reserve entry are not re-checked.",
    "fieldname": "hybrid_finding_categories",
    "fieldtype": "Table",
    "label": "Customer Batch Only Finding Categories",
    "options": "Hybrid Finding Category"
+  },
+  {
+   "default": "1",
+   "depends_on": "eval:(doc.hybrid_finding_categories || []).length",
+   "description": "Customer Goods findings received before the Ref Customer field existed carry no Ref Customer. While this is ticked, an Outwork or Hybrid order may use such a batch of its customer for a listed finding once its own Ref Customer's batches run out. Untick it once that old stock is used up or tagged.",
+   "fieldname": "allow_untagged_customer_findings",
+   "fieldtype": "Check",
+   "label": "Use Customer Goods Findings Received Without a Ref Customer as Fallback"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-10-06 10:00:00.000000",
+ "modified": "2026-12-21 11:15:49.411475",
  "modified_by": "Administrator",
  "module": "Customer Subcontracting",
  "name": "Subcontracting Settings",

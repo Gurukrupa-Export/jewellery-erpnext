@@ -398,9 +398,12 @@ erpnext.SerialNoBatchSelector = class SerialNoBatchSelector {
 								customer: me.customer,
 							};
 							if (me.frm && me.frm.doc.doctype === "Stock Entry") {
-								// hybrid_findings.get_batch_no returns ERPNext's list, narrowed to the
-								// customer's batches only for a Hybrid order's listed finding. Only the
-								// keys that have a value, so "Filtered by" never reads "equals empty".
+								// hybrid_findings.get_batch_no returns ERPNext's list, narrowed to
+								// the customer's batches for an Outwork / Hybrid order's listed
+								// finding and to company batches for a Hybrid order's unlisted
+								// one.
+								// Only the keys that have a value, so "Filtered by" never reads
+								// "equals empty".
 								const context = {
 									stock_entry_type: me.frm.doc.stock_entry_type,
 									parent_manufacturing_order: me.item.custom_parent_manufacturing_order,

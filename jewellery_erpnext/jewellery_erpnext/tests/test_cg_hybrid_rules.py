@@ -202,6 +202,11 @@ class TestHybridRules(hfb._Case):
 		with self.assertRaises(frappe.ValidationError) as raised:
 			hfb.TestFifo._allocate(self, [(hfb.COMPANY, 5.0)], throw=True)
 		self.assertIn(REF, str(raised.exception))
+		# ...even where the manufacturer allows regular goods instead of customer goods.
+		with self.assertRaises(frappe.ValidationError):
+			hfb.TestFifo._allocate(
+				self, [(hfb.COMPANY, 5.0)], throw=True, manufacturer_allows=True
+			)
 
 	# ---- HY06: customer diamond ------------------------------------------------------------
 	def test_HY06_customer_grade_diamond_blocked(self):
@@ -268,6 +273,34 @@ class TestHybridRules(hfb._Case):
 		with self.assertRaises(frappe.ValidationError) as raised:
 			run(other_item)
 		self.assertIn(other_grade, str(raised.exception))
+
+	def test_HY_unlisted_finding_on_company_batch_is_not_an_ownership_error(self):
+		"""Customer Gold = Yes makes every finding "customer-provided", but a finding the
+		settings table does not list is company stock on a Hybrid order (hybrid_findings): the
+		ownership guard must not refuse the company batch the rule forces. Enforced, not
+		warn-only, so a refusal would throw."""
+
+		def run(order, item_code):
+			row = fx.se_row(item_code, COMPANY_METAL, order=order)
+			with ExitStack() as stack:
+				hfb._site(stack, batches=BATCHES, attributes=ATTRIBUTES)
+				warnings = stack.enter_context(
+					fx.ownership_guard_site(order, {COMPANY_METAL: fx.batch()})
+				)
+				se_utils.validate_inventory_dimention(fx.stock_entry([row]))
+			return warnings
+
+		hybrid = _hybrid_order(is_customer_gold=1)
+		self.assertEqual(run(hybrid, fx.POST), [])
+		# A listed finding still expects the customer's goods...
+		with self.assertRaises(frappe.ValidationError):
+			run(hybrid, fx.CHAIN)
+		# ...and so does an Outwork order's unlisted one: only Hybrid is narrowed.
+		outwork = _hybrid_order(
+			name=hfb.OUTWORK_PMO, sales_type="Outwork", is_customer_gold=1
+		)
+		with self.assertRaises(frappe.ValidationError):
+			run(outwork, fx.POST)
 
 	def test_HY_lender_keeps_customer_gold_flag(self):
 		"""Lender paths keep the plain Customer Gold flag on a Hybrid order: a Hybrid lender
