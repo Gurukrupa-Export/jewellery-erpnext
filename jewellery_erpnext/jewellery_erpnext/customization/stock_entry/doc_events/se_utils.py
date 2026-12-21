@@ -20,9 +20,11 @@ from frappe.utils import flt
 
 from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
+	COMPANY_MODE,
 	batch_is_eligible,
 	get_batch_ownership_map,
 	hybrid_requirement,
+	rank_sort_key,
 	shortfall_hint,
 )
 from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.subcontracting_utils import (
@@ -223,6 +225,11 @@ def validate_inventory_dimention(self, method=None):
 
 			variant_of = row_variant_of(row, item_map)
 			expects_customer_goods = pmo_expects_customer_goods(pmo_data, variant_of)
+			# A Hybrid order's finding that Subcontracting Settings does not list is company
+			# stock whatever the order's Customer Gold flag says (hybrid_findings); the company
+			# batch it is forced onto is not "regular stock for a customer-provided item".
+			if expects_customer_goods and _is_hybrid_company_finding(self, row, pmo):
+				expects_customer_goods = False
 			strict = chosen_here and variant_of in STRICT_CUSTOMER_GOODS_VARIANTS
 
 			if is_customer_owned and customer != pmo_data.get("customer"):
@@ -282,6 +289,15 @@ def validate_inventory_dimention(self, method=None):
 	# ownership check above). Hand-built entries only, like the diamond ownership refusals.
 	for pmo, diamond_rows in grade_rows.items():
 		refuse_customer_grade_diamond(pmo_cache[pmo], diamond_rows, pmo_name=pmo)
+
+
+def _is_hybrid_company_finding(self, row, pmo):
+	"""True when ``hybrid_findings`` holds this row of ``pmo`` to company stock only."""
+	requirement = hybrid_requirement(
+		self,
+		frappe._dict(item_code=row.get("item_code"), custom_parent_manufacturing_order=pmo),
+	)
+	return bool(requirement and requirement.mode == COMPANY_MODE)
 
 
 def row_variant_of(row, item_map=None):
@@ -421,12 +437,16 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 		row.inventory_type = "Regular Stock"
 		row.customer = None
 
-	# Hybrid orders: a finding listed in Subcontracting Settings may come only from the order's
-	# own customer batch -- Customer Goods received for the PMO's Ref Customer (hybrid_findings).
-	# Set before the expected lane is captured below, so neither the "regular instead of
-	# customer goods" fallback nor the Regular Stock branch can ever take such a row.
+	# Outwork / Hybrid orders: a finding listed in Subcontracting Settings may come only from the
+	# order's own customer batch -- Customer Goods received for the PMO's Ref Customer -- and a
+	# Hybrid order's unlisted finding only from company stock (hybrid_findings). Set before the
+	# expected lane is captured below, so neither the "regular instead of customer goods"
+	# fallback nor the other lane can ever take such a row.
 	hybrid = hybrid_requirement(self, row)
-	if hybrid:
+	if hybrid and hybrid.mode == COMPANY_MODE:
+		row.inventory_type = "Regular Stock"
+		row.customer = None
+	elif hybrid:
 		row.inventory_type = "Customer Goods"
 		row.customer = hybrid.customer
 
@@ -443,6 +463,13 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 	if hybrid:
 		# The same map plus the Ref Customer that batch_is_eligible reads.
 		batch_info = get_batch_ownership_map([batch.batch_no for batch in batch_data])
+		# The order's own batches first, then the fallbacks it allows (hybrid_findings.batch_rank);
+		# FIFO is kept within a rank. A company batch taken as an Outwork fallback goes through
+		# the "regular instead of customer goods" branch below, which stamps its own lane.
+		batch_data = sorted(
+			batch_data,
+			key=lambda batch: rank_sort_key(batch_info.get(batch.batch_no), hybrid),
+		)
 	elif (
 		row.inventory_type in ["Customer Goods", "Customer Stock"]
 		or self.flags.only_regular_stock_allowed
@@ -503,7 +530,7 @@ def get_fifo_batches(self, row, consumed=None, item_map=None):
 		# Diamond Conversion output is not eligible input for another Diamond Conversion.
 		if batch.batch_no in barred_batches:
 			continue
-		# A listed Hybrid finding draws only its customer's batch (see ``hybrid`` above).
+		# An Outwork / Hybrid finding draws only the batch its mode allows (see ``hybrid`` above).
 		if hybrid and not batch_is_eligible(batch_info.get(batch.batch_no), hybrid):
 			continue
 		if (

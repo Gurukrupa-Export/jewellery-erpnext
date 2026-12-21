@@ -364,9 +364,10 @@ doc_events = {
 			# after the stock had already moved. Restored here rather than by un-commenting
 			# its old call site, so the ordering against the other row rewriters is explicit.
 			"jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.se_utils.validate_inventory_dimention",
-			# Hybrid orders: a finding listed in Subcontracting Settings must draw a Customer Goods
-			# batch of the order's Ref Customer. At `validate` so it sees the batches
-			# before_validate's update_batches filled; no-op while that table is empty.
+			# Outwork / Hybrid orders: a finding listed in Subcontracting Settings draws the order
+			# customer's Customer Goods (another Ref Customer's is swapped later by Create SNC);
+			# a Hybrid order's unlisted finding draws only company stock. At `validate` so it sees
+			# the batches before_validate's update_batches filled.
 			"jewellery_erpnext.customer_subcontracting.hybrid_findings.validate_hybrid_finding_batches",
 			# Process control: material moves against a job only in the job's process, by a user
 			# with access to it. Last, so it judges the rows the hooks above settled.
