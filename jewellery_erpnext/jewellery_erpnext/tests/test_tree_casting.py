@@ -3919,8 +3919,22 @@ class TestThrowTreeShortfall(IntegrationTestCase):
 		self.assertIn("short by 4.0", msg)
 		self.assertIn("Only 6.0 of metal", msg)
 		self.assertIn("B-OWN: 6.0", msg)
-		self.assertIn("B-CUST: 50.0 (Customer Goods / CUST-1)", msg)
+		self.assertIn(
+			"holds 50.0 in 1 batch(es) under a different ownership (Customer Goods / CUST-1)",
+			msg,
+		)
 		self.assertNotIn("already been consumed", msg)
+
+	def test_other_owner_metal_is_one_total_not_a_batch_list(self):
+		"""KGJPL-TR-26-00515: nine Regular Stock batches beside one customer batch were each named
+		in the message; a total per ownership says the same without the wall of names."""
+		warehouse = {"B-OWN": (0.0, self.CUST1)}
+		warehouse.update({f"B-REG-{i}": (1.5, self.REG) for i in range(9)})
+		msg = self._throw(pool=[], warehouse=warehouse, issued=["B-OWN"])
+		self.assertIn(
+			"holds 13.5 in 9 batch(es) under a different ownership (Regular Stock)", msg
+		)
+		self.assertNotIn("B-REG-", msg)
 
 	def test_same_ownership_batch_is_not_called_a_different_ownership(self):
 		"""A batch of the tree's own tier that the pool left out is reported as such -- never as
@@ -3947,8 +3961,8 @@ class TestThrowTreeShortfall(IntegrationTestCase):
 		)
 		other = msg.index("different ownership")
 		same = msg.index("could not be allocated")
-		self.assertLess(other, msg.index("B-CUST"))
-		self.assertLess(msg.index("B-CUST"), same)
+		self.assertNotIn("B-CUST", msg)
+		self.assertLess(other, same)
 		self.assertLess(same, msg.index("B-SAME"))
 
 	def test_nothing_else_in_the_warehouse(self):

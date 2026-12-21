@@ -914,10 +914,17 @@ def _throw_tree_shortfall(tree, item_code, msl_wh, need, shortfall, pool, prec):
 	if outside is not None:
 		other_owner, same_owner = outside
 		if other_owner:
+			# A total, not every batch: the table below folds them into one row too, and a warehouse can
+			# hold dozens of another owner's batches.
+			owners = list(dict.fromkeys(owner for _b, _q, owner in other_owner))
 			msg += "<br><br>" + _(
-				"The warehouse also holds metal under a different ownership, which cannot be used "
-				"for this tree: {0}."
-			).format(_listing(other_owner))
+				"The warehouse also holds {0} in {1} batch(es) under a different ownership ({2}), "
+				"which cannot be used for this tree."
+			).format(
+				flt(sum(q for _b, q, _o in other_owner), prec),
+				len(other_owner),
+				escape_html(", ".join(owners)),
+			)
 		if same_owner:
 			msg += "<br><br>" + _(
 				"The warehouse ledger also shows metal of this tree's ownership that could not be "

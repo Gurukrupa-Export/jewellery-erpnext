@@ -88,7 +88,12 @@ def _owner_label(inventory_type, customer):
 def batch_balance(tree, item_code, msl_wh, usable=None):
 	"""One item's batch-wise balance for ``tree`` at ``msl_wh``, as a dict ``render_html`` reads.
 
-	``rows`` holds every batch the tree moved there or the warehouse holds now, in consume order.
+	``rows`` holds, in consume order, the batches that concern this tree: every batch it moved
+	there, plus any batch it may take or that shares an ownership tier it issued. The rest of the
+	warehouse -- another owner's metal, which this tree can never take -- is folded into
+	``others`` (count, qty, owner labels) so the table does not read as if the tree owned it;
+	KGJPL-TR-26-00515 issued one customer batch and was shown nine Regular Stock batches beside
+	it. The warehouse totals still cover every batch.
 	``usable`` is ``{batch_no: qty}`` this tree may take: the shortfall error passes the pool the
 	allocator actually offered. Without it, a batch counts in full when it shares an ownership tier
 	the tree issued, the same rule ``_tree_fallback_batches`` applies -- an upper bound, since every
@@ -116,11 +121,10 @@ def batch_balance(tree, item_code, msl_wh, usable=None):
 	ranks = batch_priority_map(batches)
 	batches.sort(key=lambda b: batch_sort_key(b, ranks.get(b), "consume"))
 
-	tiers = None
-	if usable is None:
-		tiers = tse._tree_issued_tiers([b for b, (i, _o) in moves.items() if i > eps])
+	tiers = tse._tree_issued_tiers([b for b, (i, _o) in moves.items() if i > eps])
 
 	rows = []
+	others = frappe._dict(count=0, qty=0.0, owners=[])
 	for batch_no in batches:
 		meta = ranks.get(batch_no)
 		owner = normalize_ownership(
@@ -135,6 +139,14 @@ def batch_balance(tree, item_code, msl_wh, usable=None):
 			take = flt(usable.get(batch_no), prec)
 		else:
 			take = in_warehouse if owner in tiers else 0.0
+		concerns_tree = issued > eps or taken_out > eps or take > eps or owner in tiers
+		if not concerns_tree:
+			others.count += 1
+			others.qty = flt(others.qty + in_warehouse, prec)
+			label = _owner_label(*owner)
+			if label not in others.owners:
+				others.owners.append(label)
+			continue
 		rows.append(
 			frappe._dict(
 				batch_no=batch_no,
@@ -166,6 +178,7 @@ def batch_balance(tree, item_code, msl_wh, usable=None):
 		item_code=item_code,
 		msl_warehouse=msl_wh,
 		rows=rows,
+		others=others,
 		issued=issued_total,
 		taken_out=taken_out_total,
 		in_warehouse=held_total,
@@ -183,16 +196,24 @@ def render_html(balance):
 	"""The table and the warehouse line, as HTML for a form dashboard section or an error.
 
 	Every value is escaped: batch, tree and warehouse names are user-entered.
+
+	Built from tags ``frappe.utils.html_utils.clean_html`` keeps, because the shortfall error goes
+	through it and the form section does not: header cells are ``<td><b>`` (it drops ``<th>``,
+	which ran the headings together as "BatchOwnershipIssued by this tree..."), numbers carry
+	``align`` as well as the class (it drops every class), and each pill's text sits in ``<b>`` so
+	"Short by" still stands out once the ``<span>`` is gone.
 	"""
 	prec = tse._se_precision()
 	eps = tree_balance.pending_eps()
-	right = '<td class="text-right">'
+	right = '<td class="text-right" align="right">'
 
 	def num(value):
 		return escape_html(str(flt(value, prec)))
 
 	def pill(text, colour):
-		return f'<span class="indicator-pill {colour}">{escape_html(text)}</span>'
+		return (
+			f'<span class="indicator-pill {colour}"><b>{escape_html(text)}</b></span>'
+		)
 
 	body = "".join(
 		"<tr>"
@@ -205,6 +226,24 @@ def render_html(balance):
 		"</tr>"
 		for r in balance.rows
 	)
+	others = balance.get("others")
+	if others and others.count:
+		body += (
+			"<tr>"
+			"<td>"
+			+ escape_html(
+				_(
+					"Other batches in this warehouse ({0}), not usable for this tree"
+				).format(others.count)
+			)
+			+ "</td>"
+			f"<td>{escape_html(', '.join(others.owners))}</td>"
+			f"{right}{num(0)}</td>"
+			f"{right}{num(0)}</td>"
+			f"{right}{num(others.qty)}</td>"
+			f"{right}{num(0)}</td>"
+			"</tr>"
+		)
 	body += (
 		"<tr>"
 		f"<td><b>{escape_html(_('Total'))}</b></td><td></td>"
@@ -215,7 +254,7 @@ def render_html(balance):
 		"</tr>"
 	)
 	header = "".join(
-		f'<th class="text-right">{escape_html(label)}</th>'
+		f"{right}<b>{escape_html(label)}</b></td>"
 		for label in (
 			_("Issued by this tree"),
 			_("Taken out by this tree"),
@@ -225,8 +264,8 @@ def render_html(balance):
 	)
 	table = (
 		'<div style="overflow-x:auto"><table class="table table-bordered table-sm">'
-		f"<thead><tr><th>{escape_html(_('Batch'))}</th>"
-		f"<th>{escape_html(_('Ownership'))}</th>{header}</tr></thead>"
+		f"<thead><tr><td><b>{escape_html(_('Batch'))}</b></td>"
+		f"<td><b>{escape_html(_('Ownership'))}</b></td>{header}</tr></thead>"
 		f"<tbody>{body}</tbody></table></div>"
 	)
 
