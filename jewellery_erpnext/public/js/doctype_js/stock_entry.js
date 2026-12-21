@@ -2248,20 +2248,3 @@ function make_customer_gold_return_mr(frm, row, qty) {
 		frappe.set_route("Form", "Material Request", mr.name);
 	});
 }
-
-// Live progress for a large Stock Entry submit (MAT-STE-130230, 21 Dec 2026). The server
-// (doc_events/stock_entry_submit_feedback.py) sends "stock_entry_submit_progress" while it
-// builds bundles and ledger rows. The desk's frozen "Submitting" screen sits above dialogs,
-// so the text is written into that screen instead of a progress dialog. Bound once per page.
-if (!frappe._jewellery_se_submit_progress_bound) {
-	frappe._jewellery_se_submit_progress_bound = true;
-	frappe.realtime.on("stock_entry_submit_progress", (data) => {
-		if (!data || !data.message) return;
-		const frm = window.cur_frm;
-		if (!frm || frm.doctype !== "Stock Entry" || frm.doc.name !== data.name) return;
-		const $lead = $("#freeze .freeze-message .lead");
-		if (!$lead.length) return;
-		const percent = cint(data.percent);
-		$lead.text(percent ? `${data.message} (${percent}%)` : data.message);
-	});
-}
