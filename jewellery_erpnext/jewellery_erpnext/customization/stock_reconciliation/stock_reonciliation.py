@@ -369,8 +369,21 @@ def sync_comparison_from_items(doc):
 			}
 		)
 
-	if len(kept) != len(doc.get("custom_stock_comparison") or []) or any(
-		isinstance(row, dict) for row in kept
+	# Number the rows 1..n in their order. Frappe's append keeps a row's own idx, so without this
+	# a dropped row leaves a gap (4, 17, 21, 23) and a new row can reuse a kept row's number.
+	renumbered = False
+	for idx, row in enumerate(kept, start=1):
+		if cint(row.get("idx")) != idx:
+			if isinstance(row, dict):
+				row["idx"] = idx
+			else:
+				row.idx = idx
+			renumbered = True
+
+	if (
+		renumbered
+		or len(kept) != len(doc.get("custom_stock_comparison") or [])
+		or any(isinstance(row, dict) for row in kept)
 	):
 		doc.set("custom_stock_comparison", kept)
 
