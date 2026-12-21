@@ -24,7 +24,7 @@
   "category",
   "hybrid_orders_section",
   "hybrid_finding_categories",
-  "allow_untagged_customer_findings"
+  "refuse_untagged_customer_findings"
  ],
  "fields": [
   {
@@ -148,12 +148,12 @@
    "options": "Hybrid Finding Category"
   },
   {
-   "default": "1",
+   "default": "0",
    "depends_on": "eval:(doc.hybrid_finding_categories || []).length",
-   "description": "Customer Goods findings received before the Ref Customer field existed carry no Ref Customer. While this is ticked, an Outwork or Hybrid order may use such a batch of its customer for a listed finding once its own Ref Customer's batches run out. Untick it once that old stock is used up or tagged.",
-   "fieldname": "allow_untagged_customer_findings",
+   "description": "Customer Goods findings received before the Ref Customer field existed carry no Ref Customer. While this is unticked, an Outwork or Hybrid order may use such a batch of its customer for a listed finding once its own Ref Customer's batches run out. Tick it once that old stock is used up or tagged.",
+   "fieldname": "refuse_untagged_customer_findings",
    "fieldtype": "Check",
-   "label": "Use Customer Goods Findings Received Without a Ref Customer as Fallback"
+   "label": "Refuse Customer Goods Findings Received Without a Ref Customer"
   }
  ],
  "grid_page_length": 50,

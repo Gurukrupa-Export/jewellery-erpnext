@@ -321,6 +321,34 @@ class TestRules(_Case):
 			self.assertEqual(H.get_hybrid_finding_rules(), {})
 		settings.assert_not_called()
 
+	def test_the_untagged_fallback_is_on_until_refused(self):
+		# A migrated site that never saved the settings reads the Check as 0 (Frappe's
+		# _fix_numeric_types), so 0 and a missing value must both mean "fallback on".
+		for stored, expected in ((None, True), (0, True), ("0", True), (1, False)):
+			settings = frappe._dict({H.REFUSE_UNTAGGED_FIELD: stored})
+			with (
+				patch.object(H, "has_settings_capability", return_value=True),
+				patch.object(H, "get_customer_gold_settings", return_value=settings),
+			):
+				self.assertIs(H.untagged_fallback_allowed(), expected, stored)
+		with (
+			patch.object(H, "has_settings_capability", return_value=False),
+			patch.object(H, "get_customer_gold_settings") as unread,
+		):
+			self.assertTrue(H.untagged_fallback_allowed())
+		unread.assert_not_called()
+
+	def test_the_manufacturer_allowance_reads_its_flag(self):
+		for stored, expected in ((1, True), ("1", True), (0, False), (None, False)):
+			with patch(
+				"frappe.db.get_value",
+				side_effect=_keyed_get_value({"Manufacturer": lambda *a, **k: stored}),
+			):
+				self.assertIs(H._manufacturer_allows_substitution("MFR"), expected)
+		with patch("frappe.db.get_value") as unread:
+			self.assertFalse(H._manufacturer_allows_substitution(None))
+		unread.assert_not_called()
+
 	def test_matching(self):
 		self.assertTrue(H.matches_rule(RULES, "Chains", "Kodi Chain"))
 		self.assertTrue(H.matches_rule(RULES, "Nakshi", None))

@@ -20,8 +20,8 @@ Category -- narrowed to a Finding Sub-Category when the settings row names one -
 Two fallbacks, tried in this order after the order's own batch (``batch_rank``):
 
 1. A Customer Goods batch of the order's customer received WITHOUT a Ref Customer -- stock
-   received before the Ref Customer field existed -- while the
-   ``allow_untagged_customer_findings`` setting is on. Never another end customer's batch.
+   received before the Ref Customer field existed -- unless the
+   ``refuse_untagged_customer_findings`` setting is ticked. Never another end customer's batch.
 2. Outwork orders only: company (Regular Stock) when the order's manufacturer allows "regular
    goods instead of customer goods". Create SNC swaps it back later. Hybrid orders never take it
    (client test HY05).
@@ -89,7 +89,9 @@ COMPANY_BATCH_RANK = 2
 CUSTOMER_GOODS = "Customer Goods"
 FINDING_SUB_CATEGORY_ATTRIBUTE = "Finding Sub-Category"
 RULES_FIELD = "hybrid_finding_categories"
-UNTAGGED_FALLBACK_FIELD = "allow_untagged_customer_findings"
+#: A "refuse" flag, not an "allow" one: a Check that a site has never saved reads 0 (Frappe's
+#: ``_fix_numeric_types``), so the fallback must be what 0 means -- on right after migrate.
+REFUSE_UNTAGGED_FIELD = "refuse_untagged_customer_findings"
 MANUFACTURER_ALLOWANCE_FIELD = "custom_allow_regular_goods_instead_of_customer_goods"
 BATCH_REF_CUSTOMER_FIELD = "custom_ref_customer"
 STOCK_ENTRY_REF_CUSTOMER_FIELD = "ref_customer"
@@ -171,13 +173,12 @@ def get_hybrid_finding_rules():
 def untagged_fallback_allowed():
 	"""Whether a batch received without a Ref Customer may stand in for the order's own.
 
-	On unless the setting is explicitly off: a site that has not migrated the field yet, or a
-	Single that has never been saved since it was added, reads as on.
+	On until ``refuse_untagged_customer_findings`` is ticked -- including on a site that has not
+	migrated the field yet, and on one that has but never saved the settings since.
 	"""
-	if not has_settings_capability(UNTAGGED_FALLBACK_FIELD):
+	if not has_settings_capability(REFUSE_UNTAGGED_FIELD):
 		return True
-	value = get_customer_gold_settings().get(UNTAGGED_FALLBACK_FIELD)
-	return value is None or bool(cint(value))
+	return not cint(get_customer_gold_settings().get(REFUSE_UNTAGGED_FIELD))
 
 
 def _manufacturer_allows_substitution(manufacturer):
