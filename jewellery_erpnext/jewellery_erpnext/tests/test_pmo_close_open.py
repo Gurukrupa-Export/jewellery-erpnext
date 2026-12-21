@@ -1565,8 +1565,21 @@ class TestNextCloseStep(_Base):
 					self._step(doc, frappe._dict(entries=[], stopped=[]))
 
 
-def _sed(mr, se, mop=None, item=None, batch=None, s=None, t=None, qty=0):
+def _sed(
+	mr,
+	se,
+	mop=None,
+	item=None,
+	batch=None,
+	s=None,
+	t=None,
+	qty=0,
+	name=None,
+	ste_detail=None,
+):
 	return frappe._dict(
+		name=name,
+		ste_detail=ste_detail,
 		material_request=mr,
 		parent=se,
 		manufacturing_operation=mop,
@@ -1591,6 +1604,35 @@ def _round_trip(mr, entries=("SE-1", "SE-2", "SE-3"), batch="B-1", qty=0.07, bac
 	]
 
 
+# KGJPL-MR-MF-26-58041's request: to reserve, from reserve into Setting's reserve, then a
+# Transfer to Department into Diamond Bagging's transit warehouse (row "R-3"), which the End
+# Transit receipt SE-4 moves on into the destination. The receipt's rows carry no
+# material_request -- ERPNext does not copy it -- only ste_detail.
+TRANSIT = "Diamond Bagging Transit"
+
+
+def _transit_chain(mr="MR-A", qty=0.07):
+	legs = (("SE-1", RM, RSV), ("SE-2", RSV, SET_RSV), ("SE-3", SET_RSV, TRANSIT))
+	return [
+		_sed(mr, se, item="D-NT", batch="B-1", s=s, t=t, qty=qty, name=f"R-{se[-1]}")
+		for se, s, t in legs
+	]
+
+
+def _receipt(dest=RM, qty=0.07, ste_detail="R-3", se="SE-4", item="D-NT", name="R-4"):
+	return _sed(
+		None,
+		se,
+		item=item,
+		batch="B-1",
+		s=TRANSIT,
+		t=dest,
+		qty=qty,
+		name=name,
+		ste_detail=ste_detail,
+	)
+
+
 class TestCloseStockPlan(_Base):
 	"""A request whose stock was issued to a work order keeps its entries: a Close needs the
 	work orders back with no metal, so that stock has already left by the work order's own
@@ -1600,14 +1642,35 @@ class TestCloseStockPlan(_Base):
 	# TestProblems._problems, borrowed for the readiness check, reads it.
 	DEPARTMENTS = TestProblems.DEPARTMENTS
 
-	def _plan(self, rows, stopped=()):
+	def _plan(self, rows, stopped=(), receipts=(), outgoing="SE-3"):
+		"""``receipts``: Stock Entry Detail rows of End Transit receipts of ``outgoing``."""
 		asked = {}
+		receipt_entries = sorted({r.parent for r in receipts})
 
 		def stock_entry(*args, **kwargs):
 			filters = kwargs.get("filters") or {}
 			if "outgoing_stock_entry" in filters:
-				return []
+				names = (
+					receipt_entries
+					if outgoing in filters["outgoing_stock_entry"][1]
+					else []
+				)
+				if kwargs.get("pluck"):
+					return names
+				return [
+					frappe._dict(name=n, outgoing_stock_entry=outgoing) for n in names
+				]
 			return sorted(filters["name"][1], reverse=True)
+
+		def stock_entry_detail(*args, **kwargs):
+			filters = kwargs.get("filters") or {}
+			if "parent" in filters:
+				return [
+					frappe._dict(r)
+					for r in receipts
+					if r.parent in filters["parent"][1]
+				]
+			return [frappe._dict(r) for r in rows]
 
 		def material_request(*args, **kwargs):
 			asked["stopped_from"] = kwargs["filters"]["name"][1]
@@ -1617,7 +1680,7 @@ class TestCloseStockPlan(_Base):
 			"frappe.get_all",
 			side_effect=_keyed_get_all(
 				{
-					"Stock Entry Detail": list(rows),
+					"Stock Entry Detail": stock_entry_detail,
 					"Stock Entry": stock_entry,
 					"Material Request": material_request,
 				}
@@ -1758,6 +1821,74 @@ class TestCloseStockPlan(_Base):
 		plan, _asked = self._plan(rows)
 		self.assertEqual(plan.issued, ["MR-A"])
 		self.assertEqual(plan.returned, [])
+		self.assertEqual(plan.entries, [])
+
+	def test_a_received_transfer_to_department_back_to_where_it_started_keeps_its_chain(
+		self,
+	):
+		"""KGJPL-MR-MF-26-58041: cancelling the receipt MAT-STE-104223 would take the stock out
+		of Diamond Bagging RM a second time."""
+		plan, asked = self._plan(_transit_chain(), receipts=[_receipt()])
+		self.assertEqual(plan.entries, [])
+		self.assertEqual(plan.returned, ["MR-A"])
+		self.assertNotIn("stopped_from", asked)
+
+	def test_a_transfer_still_in_transit_is_cancelled_as_before(self):
+		plan, _asked = self._plan(_transit_chain())
+		self.assertEqual(plan.entries, ["SE-3", "SE-2", "SE-1"])
+		self.assertEqual(plan.returned, [])
+
+	def test_a_transfer_received_into_another_warehouse_is_cancelled_receipt_first(
+		self,
+	):
+		plan, _asked = self._plan(
+			_transit_chain(), receipts=[_receipt(dest="Diamond Setting RM")]
+		)
+		self.assertEqual(plan.entries, ["SE-4", "SE-3", "SE-2", "SE-1"])
+		self.assertEqual(plan.returned, [])
+
+	def test_a_partly_received_transfer_is_cancelled(self):
+		plan, _asked = self._plan(_transit_chain(), receipts=[_receipt(qty=0.03)])
+		self.assertEqual(plan.entries, ["SE-4", "SE-3", "SE-2", "SE-1"])
+		self.assertEqual(plan.returned, [])
+
+	def test_a_receipt_made_by_hand_goes_to_the_one_request_of_its_transfer(self):
+		plan, _asked = self._plan(
+			_transit_chain(), receipts=[_receipt(ste_detail=None)]
+		)
+		self.assertEqual(plan.entries, [])
+		self.assertEqual(plan.returned, ["MR-A"])
+
+	def test_a_receipt_made_by_hand_is_not_guessed_between_two_requests(self):
+		rows = _transit_chain() + [
+			_sed("MR-B", "SE-3", item="D-X", batch="B-9", s=SET_RSV, t=TRANSIT, qty=1)
+		]
+		receipts = [
+			_receipt(ste_detail=None),
+			_receipt(ste_detail=None, item="D-X", qty=1, name="R-5"),
+		]
+		plan, _asked = self._plan(rows, receipts=receipts)
+		self.assertEqual(plan.returned, [])
+		self.assertEqual(plan.entries, ["SE-4", "SE-3", "SE-2", "SE-1"])
+		with patch(
+			"frappe.get_all",
+			side_effect=_keyed_get_all(
+				{
+					"Stock Entry": [
+						frappe._dict(name="SE-4", outgoing_stock_entry="SE-3")
+					],
+					"Stock Entry Detail": [frappe._dict(r) for r in receipts],
+				}
+			),
+		):
+			self.assertEqual(close_open._transit_receipt_rows(rows), [])
+
+	def test_a_receipt_row_already_read_is_not_counted_twice(self):
+		# The receipt row carries the request itself, so the first read already has it.
+		already = _receipt()
+		already.material_request = "MR-A"
+		plan, _asked = self._plan(_transit_chain() + [already], receipts=[_receipt()])
+		self.assertEqual(plan.returned, ["MR-A"])
 		self.assertEqual(plan.entries, [])
 
 	def test_returned_stock_does_not_block_the_synchronous_close(self):
