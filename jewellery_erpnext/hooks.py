@@ -8,7 +8,12 @@ app_email = "nirali@ascratech.com"
 app_license = "MIT"
 
 app_include_css = "/assets/jewellery_erpnext/css/jewellery.css"
-app_include_js = "/assets/jewellery_erpnext/js/override/custom_multi_select_dialog.js"
+app_include_js = [
+	"/assets/jewellery_erpnext/js/override/custom_multi_select_dialog.js",
+	# Running timer + live progress on the frozen "Submitting" screen, and a clear message
+	# when a submit's request times out or drops (doc_events/submit_progress.py).
+	"/assets/jewellery_erpnext/js/submit_feedback.js",
+]
 # after_migrate = "jewellery_erpnext.migrate.after_migrate"
 
 # Deliberately NOT the line above, which would apply every custom_fields/*.json in the app.
@@ -123,8 +128,15 @@ ignore_links_on_delete = ["Process Transition Log"]
 doc_events = {
 	# While a PMO's Cancel All Linked Documents runs, refuse any submit that points at that PMO
 	# (directly or through its Work Orders / Operations). One Redis read per submit when idle.
+	# Then live progress text for a desk Submit of any doctype (MAT-STE-130230, 21 Dec 2026):
+	# frappe runs these after the doctype's own hooks, so finish is the last on_submit step;
+	# start and finish are no-ops outside the desk request that submits the document.
 	"*": {
-		"before_submit": "jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.cancel_all.block_submit_while_pmo_cancels",
+		"before_submit": [
+			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.cancel_all.block_submit_while_pmo_cancels",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.submit_progress.start",
+		],
+		"on_submit": "jewellery_erpnext.jewellery_erpnext.doc_events.submit_progress.finish",
 	},
 	# Block stock/manufacturing transactions while EOD sync is running.
 	# The validator bypasses itself when frappe.flags.in_eod_mop_sync is True
@@ -395,10 +407,10 @@ doc_events = {
 			_RECON_WINDOW_MOVEMENT_VALIDATOR,
 			# A row's Material Request is Stopped / Cancelled: refuse now, before any lock or row is
 			# written. ERPNext says the same only at the end of on_submit, after ~1 s per serial row of
-			# work that is then rolled back (MAT-STE-130230). Then, for a large desk submit, start the
-			# live progress text on the frozen "Submitting" screen.
+			# work that is then rolled back (MAT-STE-130230). Then start the live progress text on
+			# the frozen "Submitting" screen before the locks (the "*" start would come after them).
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_submit_feedback.refuse_stopped_material_request",
-			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_submit_feedback.start_progress",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.submit_progress.start",
 			# Supplier pure metal limit, part 1: lock the limited suppliers' rows (the canonical
 			# "parent control row" slot, before Series / Bin) and hand prelock_bins their metal Bins.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit.lock_supplier_limits",
@@ -448,8 +460,6 @@ doc_events = {
 			# A metal return or adjustment for a PMO with a Close / Hold request: its requester
 			# is told once the last of the work is back (queued after commit; no-op otherwise).
 			"jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open.queue_ready_check_after_stock_entry",
-			# Last: final progress line for a large desk submit (no-op otherwise).
-			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_submit_feedback.finish_progress",
 		],
 		"before_cancel": [
 			_EOD_LOCK_VALIDATOR,
@@ -623,13 +633,17 @@ doc_events = {
 	"Serial and Batch Bundle": {
 		"after_insert": [
 			"jewellery_erpnext.jewellery_erpnext.customization.serial_and_batch_bundle.serial_and_batch_bundle.after_insert",
-			# Counts a large desk Stock Entry submit's bundles for its progress text; no-op otherwise.
-			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_submit_feedback.on_bundle_inserted",
+			# Counts the bundles of a desk submit for its progress text; no-op otherwise.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.submit_progress.on_row",
 		],
 	},
 	"Stock Ledger Entry": {
-		# Counts a large desk Stock Entry submit's ledger rows for its progress text; no-op otherwise.
-		"after_insert": "jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_submit_feedback.on_ledger_row_inserted",
+		# Counts the stock ledger rows of a desk submit for its progress text; no-op otherwise.
+		"after_insert": "jewellery_erpnext.jewellery_erpnext.doc_events.submit_progress.on_row",
+	},
+	"GL Entry": {
+		# Counts the account entries of a desk submit for its progress text; no-op otherwise.
+		"after_insert": "jewellery_erpnext.jewellery_erpnext.doc_events.submit_progress.on_row",
 	},
 	"Purchase Receipt": {
 		"before_validate": "jewellery_erpnext.jewellery_erpnext.customization.purchase_receipt.purchase_receipt.before_validate",
