@@ -1545,6 +1545,36 @@ class TestSncHardening(IntegrationTestCase):
 		self.assertIn("held by a Stock Reservation Entry", message)
 		self.assertNotIn("spread over several", message)
 
+	def _ref_message(self, held):
+		"""The Ref Customer swap message for 10 of a finding received for TNCU0085 on an order
+		for TNCU0057; ``held`` maps ``(batch, warehouse)`` to TNCU0057's batches in store."""
+		context = frappe._dict(customer="GJCU0009", ref_customer="TNCU0057")
+		row = _receive_row(F_ITEM, 10.0, "Waxing WO", "GJCU0009", "B-REF")
+		row["batch_ref_customer"] = "TNCU0085"
+		with patch.object(
+			snc, "ref_owner_batch_names", return_value=[key[0] for key in held]
+		), patch.object(snc, "_consumable_batch_qty_map", return_value=held):
+			return snc._no_ref_owner_stock_message(
+				context,
+				row,
+				["Waxing RM", "Model Making RM"],
+				frappe._dict(name="MWO-1"),
+			)
+
+	def test_no_ref_owner_stock_message_flags_stock_spread_over_warehouses(self):
+		message = self._ref_message(
+			{("R1", "Waxing RM"): 5.0, ("R2", "Model Making RM"): 5.0}
+		)
+		self.assertIn("spread over several store Raw Material warehouses", message)
+		self.assertIn("Waxing RM: 5.000, Model Making RM: 5.000", message)
+		self.assertIn("TNCU0057", message)
+
+	def test_no_ref_owner_stock_message_too_little_keeps_the_receive_advice(self):
+		message = self._ref_message({("R1", "Waxing RM"): 3.0})
+		self.assertNotIn("spread over several", message)
+		self.assertIn("Customer Goods Received", message)
+		self.assertIn("3.000", message)
+
 
 # ---- D6: the conversion lane on SNC's Repack-Metal Conversion -----------
 
