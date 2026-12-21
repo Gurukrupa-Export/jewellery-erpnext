@@ -324,7 +324,7 @@ doc_events = {
 			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice.before_validate",
 		],
 		"validate": [
-			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice.validate",
+			# "jewellery_erpnext.jewellery_erpnext.doc_events.sales_invoice.validate",
 			# Separate hook entry, NOT a call inside sales_invoice.validate: that function
 			# returns early for is_return, which would skip every credit note.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.serial_reference.set_serial_reference",
