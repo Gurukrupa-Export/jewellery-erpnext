@@ -368,7 +368,7 @@ class ManufacturingWorkOrder(Document):
 			},
 			pluck="name",
 		)
-		if not mops and self.status == "Closed":
+		if not mops :
 			frappe.throw(_("Manufacturing Work Order is already finished."))
 		for name in mops:
 			mop = frappe.get_doc("Manufacturing Operation", name)
@@ -376,7 +376,7 @@ class ManufacturingWorkOrder(Document):
 			if mop.department in ["Computer Aided Manufacturing - GEPL","Computer Aided Designing - GEPL"]:
 				mop.flags.ignore_links = True
 			mop.save()
-		self.db_set("status", "Closed")
+		# self.db_set("status", "Closed")
 		frappe.msgprint(
 			_("{0} Manufacturing Operation(s) marked as Finished.").format(len(mops))
 		)
