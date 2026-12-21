@@ -1620,7 +1620,9 @@ def _transit_chain(mr="MR-A", qty=0.07):
 
 
 def _receipt(dest=RM, qty=0.07, ste_detail="R-3", se="SE-4", item="D-NT", name="R-4"):
-	return _sed(
+	"""A receipt row of SE-3. One made by hand (Get Items) has neither ste_detail nor
+	against_stock_entry -- only its header's outgoing_stock_entry points back."""
+	row = _sed(
 		None,
 		se,
 		item=item,
@@ -1631,6 +1633,8 @@ def _receipt(dest=RM, qty=0.07, ste_detail="R-3", se="SE-4", item="D-NT", name="
 		name=name,
 		ste_detail=ste_detail,
 	)
+	row.against_stock_entry = "SE-3" if ste_detail else None
+	return row
 
 
 class TestCloseStockPlan(_Base):
@@ -1642,14 +1646,17 @@ class TestCloseStockPlan(_Base):
 	# TestProblems._problems, borrowed for the readiness check, reads it.
 	DEPARTMENTS = TestProblems.DEPARTMENTS
 
-	def _plan(self, rows, stopped=(), receipts=(), outgoing="SE-3"):
-		"""``receipts``: Stock Entry Detail rows of End Transit receipts of ``outgoing``."""
-		asked = {}
+	def _stubs(self, rows, stopped=(), receipts=(), outgoing="SE-3", asked=None):
+		"""``frappe.get_all`` answers for the plan. ``receipts``: Stock Entry Detail rows of
+		End Transit receipts of ``outgoing``, the transit entry; it counts as received once
+		it has any."""
+		asked = {} if asked is None else asked
 		receipt_entries = sorted({r.parent for r in receipts})
 
 		def stock_entry(*args, **kwargs):
 			filters = kwargs.get("filters") or {}
 			if "outgoing_stock_entry" in filters:
+				asked["outgoing_lookup"] = True
 				names = (
 					receipt_entries
 					if outgoing in filters["outgoing_stock_entry"][1]
@@ -1660,10 +1667,18 @@ class TestCloseStockPlan(_Base):
 				return [
 					frappe._dict(name=n, outgoing_stock_entry=outgoing) for n in names
 				]
+			if "add_to_transit" in filters:
+				return [outgoing] if receipts and outgoing in filters["name"][1] else []
 			return sorted(filters["name"][1], reverse=True)
 
 		def stock_entry_detail(*args, **kwargs):
 			filters = kwargs.get("filters") or {}
+			if "against_stock_entry" in filters:
+				return [
+					frappe._dict(r)
+					for r in receipts
+					if r.get("against_stock_entry") in filters["against_stock_entry"][1]
+				]
 			if "parent" in filters:
 				return [
 					frappe._dict(r)
@@ -1676,14 +1691,18 @@ class TestCloseStockPlan(_Base):
 			asked["stopped_from"] = kwargs["filters"]["name"][1]
 			return [mr for mr in stopped if mr in asked["stopped_from"]]
 
+		return {
+			"Stock Entry Detail": stock_entry_detail,
+			"Stock Entry": stock_entry,
+			"Material Request": material_request,
+		}
+
+	def _plan(self, rows, stopped=(), receipts=(), outgoing="SE-3"):
+		asked = {}
 		with patch(
 			"frappe.get_all",
 			side_effect=_keyed_get_all(
-				{
-					"Stock Entry Detail": stock_entry_detail,
-					"Stock Entry": stock_entry,
-					"Material Request": material_request,
-				}
+				self._stubs(rows, stopped, receipts, outgoing, asked)
 			),
 		):
 			plan = close_open._close_stock_plan(
@@ -1872,16 +1891,19 @@ class TestCloseStockPlan(_Base):
 		self.assertEqual(plan.entries, ["SE-4", "SE-3", "SE-2", "SE-1"])
 		with patch(
 			"frappe.get_all",
-			side_effect=_keyed_get_all(
-				{
-					"Stock Entry": [
-						frappe._dict(name="SE-4", outgoing_stock_entry="SE-3")
-					],
-					"Stock Entry Detail": [frappe._dict(r) for r in receipts],
-				}
-			),
+			side_effect=_keyed_get_all(self._stubs(rows, receipts=receipts)),
 		):
 			self.assertEqual(close_open._transit_receipt_rows(rows), [])
+
+	def test_receipts_are_read_through_the_indexed_link_not_the_unindexed_one(self):
+		# Stock Entry.outgoing_stock_entry has no index: a full scan of the Stock Entries on
+		# every Close check. Only a hand-made receipt needs it.
+		_plan, asked = self._plan(_transit_chain(), receipts=[_receipt()])
+		self.assertNotIn("outgoing_lookup", asked)
+		_plan, asked = self._plan(
+			_transit_chain(), receipts=[_receipt(ste_detail=None)]
+		)
+		self.assertTrue(asked.get("outgoing_lookup"))
 
 	def test_a_receipt_row_already_read_is_not_counted_twice(self):
 		# The receipt row carries the request itself, so the first read already has it.

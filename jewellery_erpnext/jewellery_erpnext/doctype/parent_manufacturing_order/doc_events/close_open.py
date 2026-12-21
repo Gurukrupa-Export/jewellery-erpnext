@@ -1711,15 +1711,18 @@ def _transit_receipt_rows(rows):
 	request of the transit row it received.
 
 	ERPNext does not copy ``material_request`` onto a receipt row (no_copy on Stock Entry
-	Detail): it keeps only ``ste_detail``, the transit row it received. Without these rows a
-	received Transfer to Department looks as if its stock were still in transit, and Close
-	would cancel the receipt -- taking the stock out of ``custom_destination_warehouse`` a
-	second time (KGJPL-MR-MF-26-58041: MAT-STE-104223 receiving MAT-STE-104222 back into
-	Diamond Bagging RM). A receipt still to come leaves the stock in transit, so a request in
-	transit is cancelled as before.
+	Detail): it keeps only ``ste_detail``, the transit row it received, and
+	``against_stock_entry``. Without these rows a received Transfer to Department looks as if
+	its stock were still in transit, and Close would cancel the receipt -- taking the stock out
+	of ``custom_destination_warehouse`` a second time (KGJPL-MR-MF-26-58041: MAT-STE-104223
+	receiving MAT-STE-104222 back into Diamond Bagging RM). A receipt still to come leaves the
+	stock in transit, so a request in transit is cancelled as before.
 
-	A receipt made by hand (Get Items) has no ``ste_detail``: its rows go to the request of
-	its outgoing entry when that entry carries exactly one, and are left out otherwise.
+	Read through the indexed ``against_stock_entry``, and only for transit entries that have
+	received something. A receipt made by hand (Get Items) carries neither link: only a
+	received transit entry none of whose receipts were found that way is looked up by the
+	receipt's ``outgoing_stock_entry`` -- unindexed, so never on the common path -- and its
+	rows go to the request of that entry when it carries exactly one.
 	"""
 	if not rows:
 		return []
@@ -1727,28 +1730,47 @@ def _transit_receipt_rows(rows):
 	entry_requests = {}
 	for r in rows:
 		entry_requests.setdefault(r.parent, set()).add(r.material_request)
-	receipts = frappe.get_all(
+	received = frappe.get_all(
 		"Stock Entry",
 		filters={
-			"outgoing_stock_entry": ["in", sorted(entry_requests)],
-			"docstatus": 1,
+			"name": ["in", sorted(entry_requests)],
+			"add_to_transit": 1,
+			"per_transferred": [">", 0],
 		},
-		fields=["name", "outgoing_stock_entry"],
+		pluck="name",
 	)
-	if not receipts:
+	if not received:
 		return []
-	outgoing = {r.name: r.outgoing_stock_entry for r in receipts}
-	found = []
-	for r in frappe.get_all(
+	receipt_rows = frappe.get_all(
 		"Stock Entry Detail",
-		filters={"parent": ["in", sorted(outgoing)], "docstatus": 1},
-		fields=["name", "ste_detail", *_MOVE_FIELDS],
-	):
+		filters={"against_stock_entry": ["in", sorted(received)], "docstatus": 1},
+		fields=["name", "ste_detail", "against_stock_entry", *_MOVE_FIELDS],
+	)
+	outgoing = {}
+	unlinked = sorted(set(received) - {r.against_stock_entry for r in receipt_rows})
+	if unlinked:
+		outgoing = {
+			r.name: r.outgoing_stock_entry
+			for r in frappe.get_all(
+				"Stock Entry",
+				filters={"outgoing_stock_entry": ["in", unlinked], "docstatus": 1},
+				fields=["name", "outgoing_stock_entry"],
+			)
+		}
+		if outgoing:
+			receipt_rows += frappe.get_all(
+				"Stock Entry Detail",
+				filters={"parent": ["in", sorted(outgoing)], "docstatus": 1},
+				fields=["name", "ste_detail", "against_stock_entry", *_MOVE_FIELDS],
+			)
+	found = []
+	for r in receipt_rows:
 		if r.name in owner:
 			continue
 		request = owner.get(r.ste_detail) if r.ste_detail else None
 		if not request and not r.ste_detail:
-			requests = entry_requests.get(outgoing.get(r.parent)) or set()
+			source = r.against_stock_entry or outgoing.get(r.parent)
+			requests = entry_requests.get(source) or set()
 			request = next(iter(requests)) if len(requests) == 1 else None
 		if request:
 			r.material_request = request
