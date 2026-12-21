@@ -8,8 +8,65 @@ Canonical order (acquire in this sequence inside every multi-doctype write):
 
     Parent control row  ->  tabSeries  ->  tabBin  ->  Batch / SBB
         ->  Stock Reservation Entry  ->  Stock Ledger Entry
-        ->  MOP Log  ->  Manufacturing Operation
-        ->  stamping counter (terminal)
+        ->  MOP Log  ->  Manufacturing Operation  ->  Manufacturing Work Order
+        ->  stamping counter / Employee IR draft re-check (terminal)
+
+Manufacturing Operation comes before Manufacturing Work Order because that is the order the
+hottest existing path already uses: a Stock Entry's MOP Log bridge locks the operation
+(``MOPLog.validate``) and ``stamp_snc_requirement`` then writes the work order.
+
+RULE D -- the work-order lifecycle block (:func:`lock_manufacturing_operations` then
+:func:`lock_work_orders`, see ``doc_events/current_operation_guard.py``) is taken by Employee IR
+and Department IR saves, submits and cancels, before the document is named or its own rows are
+locked. Every attempt starts with ``current_operation_guard.begin_attempt`` -- the first
+statement of the controller's ``check_if_latest`` (an existing document) or ``before_insert`` (a
+new one): a save or submit during the EOD sync or an open stock-reconciliation window is refused
+there by plain reads, before any lock below. A NEW document takes the block in ``before_insert``,
+i.e. before ``set_new_name`` locks the shared naming-series row, so no request ever waits on a
+busy work order while holding that row. A save or submit of an EXISTING document takes it in its
+controller's ``check_if_latest``, before Frappe loads the document's own rows FOR UPDATE. An
+Employee IR Receive SUBMIT takes its Tree / Series / Bin pre-locks there first
+(``employee_ir.take_receive_prelocks``) and the block right after them, so the Stock Entry order
+Tree -> Series -> Bin -> MOP -> MWO holds; only when they were not taken early (warn mode) does
+``on_submit_receive`` take both, in the same order. Cancels still lock their own rows
+(``check_if_latest``) and their trees before the block.
+
+RULE E -- the block is two-phase: every operation row first, then every work-order row, each
+set sorted, taken once. A Department IR save adds its row operations' PREVIOUS operations to the
+operation phase, because ``update_previous_mop_data`` writes them afterwards. An interactive
+attempt waits for the whole block (both phases, and a re-entrant second pass) within ONE budget
+(``current_operation_lock_wait``, 15 s): each statement waits for what is left of it, and once it
+is spent the remaining rows are taken NOWAIT; background jobs keep the server's
+``innodb_lock_wait_timeout`` per statement. While holding the block, never WAIT on another
+document's rows: only non-waiting locking reads (``NOWAIT`` / ``SKIP LOCKED``: the terminal
+Employee IR draft re-check and the confirmation of what the transaction's older snapshot reported)
+are allowed.
+
+Writes that follow the block must lock only the rows they change. A ``set_value`` / ``UPDATE`` with
+a filter no index serves scans the whole table and, under REPEATABLE READ, keeps a next-key lock on
+every row and gap it read until the transaction ends -- every other writer of that table waits, and
+one that already holds a row there closes a deadlock cycle with the block. The cancels write
+``tabMOP Log`` (by voucher), ``tabDepartment IR Operation`` / ``tabStock Entry Detail`` (by
+operation) and ``tabEmployee IR`` / ``tabEmployee IR Operation`` (casting-tree stamps), none of
+them indexed for those filters on production: they read the matching names with a plain read and
+write by primary key (:func:`update_by_primary_key`).
+
+Residual edges, by design (each resolves as an InnoDB 1213: one side rolls back and is retried):
+
+* an Employee IR Receive's metal-injection / loss Stock Entries lock source Bins resolved only at
+  that point (each Stock Entry's ``prelock_bins``), i.e. after the block; so does the
+  Process Loss / injection cancel of an Employee Receive cancel (``prelock_bins_on_cancel``);
+* Refining Entry and the work-order split write the work order before its operations;
+* the terminal draft re-check is the last statement of ``on_update`` / ``on_submit``, but Frappe
+  still runs ``save_version`` / ``on_change`` / the Server Scripts after it in the same
+  transaction, holding the re-check's share / gap locks for those milliseconds;
+* ``preallocate_series`` / ``lock_bins`` (the Receive pre-locks) are plain ``FOR UPDATE`` and wait
+  the server default, outside the block's budget;
+* a casting Employee Issue cancel cancels its tree's Stock Entries (``cancel_tree_stock_entries``,
+  ``prelock_bins_on_cancel``) after the block;
+* a REST ``PUT`` / ``PATCH`` of a saved Employee / Department IR loads the document
+  ``for_update`` (its own parent and child rows) before ``check_if_latest`` runs the pre-locks and
+  the block; a concurrent new document of the same work order can then deadlock with it.
 
 Two rules every custom on_submit / hook must follow:
 
@@ -45,12 +102,21 @@ of a cascade would make every concurrent SNC submit queue on it for the cascade'
 duration -- exactly the hot-row pathology ``patches/shard_stock_entry_naming_by_type.py``
 was written to escape. Minting late holds it for milliseconds instead.
 
+RULE F (C-01) -- pin only the naming counters a cascade will mint. A cascade that
+pre-locks Stock Entry counters before its Bins passes the Stock Entry types it can still
+mint to :func:`preallocate_stock_entry_counters`; that list must be a SUPERSET of what it
+mints. A counter it did not plan for may be taken after the Bins only with NOWAIT
+(:func:`guard_unplanned_stock_entry_counter`, the Stock Entry ``before_naming`` hook), so it
+is granted at once or refused at once and can never queue behind, or close a cycle with, a
+transaction that wants this one's Bins.
+
 These helpers are deliberately tiny and side-effect-free except for the row locks
 they take (which release on the enclosing transaction's COMMIT/ROLLBACK, exactly
 like every other Frappe row lock).
 """
 
 import frappe
+from frappe import _
 
 # Sentinel used so a missing/None warehouse or batch sorts deterministically
 # (before any real value) instead of raising on ``None < str``.
@@ -235,6 +301,43 @@ def _lock_rows_by_name(table, fields, names, wait):
 	return locked
 
 
+def update_by_primary_key(
+	doctype, filters, fieldname, value=None, *, update_modified=True
+):
+	"""``frappe.db.set_value(doctype, filters, fieldname, value)`` that locks only the rows it
+	changes. Returns the names it updated (sorted).
+
+	``set_value`` with a filter dict is ONE ``UPDATE ... WHERE <filters>``. When no index serves
+	those filters, InnoDB scans the whole table and -- under REPEATABLE READ -- keeps a next-key
+	lock on every row and gap it read until the transaction ends (RULE E: writes after the block).
+	Here the matching names come from a plain (consistent, lock-free) read and the UPDATE goes by
+	primary key, with the filters applied again so a row that stopped matching is left alone.
+
+	A plain read does not see rows committed after this transaction's snapshot. Safe for a
+	voucher's own rows (all written by its own submit, and the cancel holds the voucher). For the
+	link clears before ``delete_doc`` (rows of cancelled or discarded documents naming the deleted
+	operation) a row that became cancelled after the snapshot is missed here, and ``delete_doc``'s
+	link check -- reading the same snapshot -- then refuses the delete with a LinkExistsError and
+	the whole cancel rolls back: nothing is deleted while still linked; the user retries.
+	"""
+	names = sorted(
+		set(
+			frappe.db.get_values(
+				doctype, filters, "name", pluck=True, order_by="name asc"
+			)
+		)
+	)
+	if names:
+		frappe.db.set_value(
+			doctype,
+			{**filters, "name": ("in", names)},
+			fieldname,
+			value,
+			update_modified=update_modified,
+		)
+	return names
+
+
 def lock_manufacturing_operations(names, *, wait=None):
 	"""Lock Manufacturing Operation rows (RULE D/E phase one) and return their fresh state."""
 	return _lock_rows_by_name(
@@ -369,27 +472,39 @@ def document_naming_rule_for_doc(doc):
 	``None`` — pre-locking must never break a submit.
 	"""
 	try:
-		from frappe.utils import evaluate_filters
-
-		rules = frappe.cache_manager.get_doctype_map(
-			"Document Naming Rule",
-			doc.doctype,
-			filters={"document_type": doc.doctype, "disabled": 0},
-			order_by="priority desc",
-		)
-		for d in rules:
-			rule = frappe.get_cached_doc("Document Naming Rule", d.name)
-			if rule.conditions and not evaluate_filters(
-				doc,
-				[
-					(rule.document_type, c.field, c.condition, c.value)
-					for c in rule.conditions
-				],
-			):
-				continue
-			return rule.name
+		return matching_document_naming_rule(doc)
 	except Exception:
 		return None
+
+
+def matching_document_naming_rule(doc):
+	"""The name of the active Document Naming Rule frappe's ``set_new_name`` will apply to
+	``doc``, or ``None`` when no rule matches. Unlike :func:`document_naming_rule_for_doc` a
+	failure raises: a caller that MINTS from the answer must never fall back to a different
+	counter than frappe would use.
+
+	Same walk as ``set_naming_from_document_naming_rule`` + ``DocumentNamingRule.apply``:
+	enabled rules for the doctype by priority, the first whose conditions all hold.
+	"""
+	from frappe.utils import evaluate_filters
+
+	rules = frappe.cache_manager.get_doctype_map(
+		"Document Naming Rule",
+		doc.doctype,
+		filters={"document_type": doc.doctype, "disabled": 0},
+		order_by="priority desc",
+	)
+	for d in rules:
+		rule = frappe.get_cached_doc("Document Naming Rule", d.name)
+		if rule.conditions and not evaluate_filters(
+			doc,
+			[
+				(rule.document_type, c.field, c.condition, c.value)
+				for c in rule.conditions
+			],
+		):
+			continue
+		return rule.name
 	return None
 
 
@@ -459,6 +574,20 @@ def _mints_new_name(doc):
 	return not name or str(name).startswith("new-")
 
 
+#: frappe.flags key holding the active side counter while an Employee IR Receive numbers its
+#: Stock Entries on a side connection (``side_counter_naming.receive_scope``).
+SIDE_COUNTER_SCOPE_FLAG = "eir_side_counter"
+
+
+def numbered_on_side_counter(doc):
+	"""True for a Stock Entry inside an active side-counter scope: the ``before_insert`` hook
+	numbers it on a side connection, so this transaction never takes its counter row."""
+	return (
+		getattr(doc, "doctype", None) == "Stock Entry"
+		and frappe.flags.get(SIDE_COUNTER_SCOPE_FLAG) is not None
+	)
+
+
 def preallocate_series_for_docs(*docs):
 	"""Pre-acquire the naming-counter lock (canonical position 2) for each given
 	doc/new_doc, before any Bin lock is taken.
@@ -495,6 +624,13 @@ def preallocate_series_for_docs(*docs):
 	for d in docs:
 		if d is None:
 			continue
+		if numbered_on_side_counter(d):
+			# Inside an Employee IR Receive with side-counter naming on: this Stock Entry, and
+			# every one the cascade mints after it, takes its number on a side connection that
+			# commits at once, so no counter row is ever taken in this transaction and there is
+			# nothing to cover. Pinning it here would hold the shared row until commit, which
+			# is exactly what side-counter naming removes.
+			continue
 		dnr = document_naming_rule_for_doc(d)
 		if dnr:
 			# SHARDED: this doc names off its own per-(company x type) counter row, which
@@ -514,6 +650,142 @@ def preallocate_series_for_docs(*docs):
 	for name in sorted(dnr_names):
 		frappe.db.get_value("Document Naming Rule", name, "counter", for_update=True)
 	preallocate_series(series_prefixes)
+
+
+# ---------------------------------------------------------------------------
+# RULE F (C-01): planned Stock Entry naming counters
+# ---------------------------------------------------------------------------
+# frappe.flags key: {(parent doctype, parent name): {(company, stock_entry_type), ...}}. Lives
+# exactly as long as the counter locks it describes -- cleared on the enclosing COMMIT or
+# ROLLBACK (a savepoint rollback keeps both the locks and the plan).
+PLANNED_COUNTERS_FLAG = "planned_stock_entry_counters"
+
+# The header link each planning cascade sets on the Stock Entries it mints, before insert.
+_PLAN_PARENT_LINKS = (
+	("employee_ir", "Employee IR"),
+	("custom_serial_number_creator", "Serial Number Creator"),
+	("product_certification", "Product Certification"),
+)
+
+
+class NamingCounterBusy(frappe.ValidationError):
+	"""An unplanned naming counter was busy, so the submit stopped instead of waiting."""
+
+
+def record_stock_entry_plan(parent, company, stock_entry_types):
+	"""Remember which ``(company, stock_entry_type)`` counters ``parent``'s cascade pinned.
+
+	An empty plan is recorded too: it means "this cascade mints no Stock Entry", so any that
+	does appear is guarded. A parent without a doctype and name (an unsaved document) records
+	nothing and its Stock Entries are not guarded -- the behaviour before RULE F.
+	"""
+	doctype = parent.get("doctype") if parent is not None else None
+	name = parent.get("name") if parent is not None else None
+	if not doctype or not name:
+		return
+	key = (doctype, name)
+	plans = frappe.flags.get(PLANNED_COUNTERS_FLAG)
+	if plans is None:
+		plans = frappe.flags[PLANNED_COUNTERS_FLAG] = {}
+	plans[key] = {(company, t) for t in stock_entry_types}
+
+	def _forget():
+		current = frappe.flags.get(PLANNED_COUNTERS_FLAG)
+		if current:
+			current.pop(key, None)
+
+	# commit() clears the after_rollback queue and rollback() the after_commit one, so the
+	# plan needs a callback in both.
+	frappe.db.after_commit.add(_forget)
+	frappe.db.after_rollback.add(_forget)
+
+
+def preallocate_stock_entry_counters(company, stock_entry_types, *, plan_for=None):
+	"""Pin ONLY the naming counters of the Stock Entry types this cascade can still mint.
+
+	``stock_entry_types`` must be a SUPERSET of every Stock Entry type the cascade inserts
+	after its Bin locks (RULE F). An empty list takes no lock at all. Otherwise the locking is
+	:func:`preallocate_series_for_docs` over :func:`series_stubs`, unchanged: Document Naming
+	Rule rows sorted by name, then ``tabSeries`` rows sorted by prefix, all before any Bin.
+
+	``plan_for`` is the parent document whose Stock Entries carry its link (see
+	``_PLAN_PARENT_LINKS``). The plan is recorded for it so the Stock Entry ``before_naming``
+	guard can take any type outside it with NOWAIT.
+
+	Returns the sorted, de-duplicated types that were planned.
+	"""
+	types = tuple(sorted({t for t in (stock_entry_types or ()) if t}))
+	if types:
+		preallocate_series_for_docs(*series_stubs(company, *types))
+	if plan_for is not None:
+		record_stock_entry_plan(plan_for, company, types)
+	return types
+
+
+def lock_stock_entry_counter_nowait(doc):
+	"""Take the naming counter ``doc`` is about to increment with ``FOR UPDATE NOWAIT``.
+
+	Granted at once (also when this transaction already holds the row) or refused at once,
+	so a late acquisition can never queue (1205) or close a cycle (1213). The counter is
+	resolved from ``doc`` itself, the way ``set_new_name`` will resolve it: its Document
+	Naming Rule when one matches, otherwise its naming-series ``tabSeries`` row.
+
+	Returns ``(kind, key)`` for the row taken, or ``None`` when ``doc`` names off no counter.
+	"""
+	rule = document_naming_rule_for_doc(doc)
+	if rule:
+		kind, key = "rule", rule
+		sql = "SELECT `counter` FROM `tabDocument Naming Rule` WHERE name = %s FOR UPDATE NOWAIT"
+	else:
+		kind, key = "series", series_prefix_for_doc(doc)
+		if not key:
+			return None
+		sql = "SELECT `current` FROM `tabSeries` WHERE name = %s FOR UPDATE NOWAIT"
+	try:
+		frappe.db.sql(sql, (key,))
+	except (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
+		frappe.throw(
+			_(
+				"{0} numbering is in use by another submission. Nothing was posted; "
+				"please submit again."
+			).format(doc.get("stock_entry_type") or doc.doctype),
+			NamingCounterBusy,
+			title=_("Numbering busy"),
+		)
+	return kind, key
+
+
+def guard_unplanned_stock_entry_counter(doc, method=None):
+	"""Stock Entry ``before_naming`` hook (RULE F): the first step of frappe's ``set_new_name``.
+
+	Inert unless the Stock Entry belongs to a cascade that recorded a plan with
+	:func:`preallocate_stock_entry_counters` in this transaction. For such a Stock Entry whose
+	``(company, stock_entry_type)`` was not planned, the counter is taken NOWAIT before frappe
+	takes it the waiting way, and the plan grows so a second entry of the type passes freely.
+	"""
+	plans = frappe.flags.get(PLANNED_COUNTERS_FLAG)
+	if not plans or doc.get("amended_from"):
+		return
+
+	plan = parent = None
+	for field, parent_doctype in _PLAN_PARENT_LINKS:
+		parent_name = doc.get(field)
+		if parent_name and (parent_doctype, parent_name) in plans:
+			parent = (parent_doctype, parent_name)
+			plan = plans[parent]
+			break
+	if plan is None:
+		return
+
+	counter = (doc.get("company"), doc.get("stock_entry_type"))
+	if counter in plan:
+		return
+	taken = lock_stock_entry_counter_nowait(doc)
+	plan.add(counter)
+	frappe.logger("jewellery_erpnext.lock_order").warning(
+		"C-01: unplanned Stock Entry counter %s for %s %s (type %r, company %r); taken NOWAIT"
+		% (taken, parent[0], parent[1], counter[1], counter[0])
+	)
 
 
 def prelock_stamping_series():

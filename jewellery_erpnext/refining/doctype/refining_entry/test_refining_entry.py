@@ -325,11 +325,17 @@ class TestRefiningEntry(IntegrationTestCase):
 		re.refining_department = "Refinery - T"
 		re.manufacturer = "Shubh"
 		re.scan_serial_no_action(sn.name)
-		# The FG BOM lists the finished item itself (the design code, 1 Nos), and this test used to
-		# drop that row by popping the last line. Scanning no longer adds it -- the design code is
-		# the Serial Number row alone -- so every BOM Component line is real material and popping
-		# would discard the gold. Checked by content, not position: refining reads BOM Items
-		# without an order, so line order is not a contract.
+		# The as-built BOM lists only what the piece consumed. It used to carry the finished item
+		# itself (the design code, 1 Nos), which this test dropped by popping the last line; that
+		# row no longer exists, so every line here is real material. Pinned by content, not
+		# position: refining fetches BOM Items without an order, so line order is not a contract.
+		bom_lines = {
+			row.item_code: row
+			for row in re.material_items
+			if row.source_type == "BOM Component"
+		}
+		self.assertEqual(set(bom_lines), {"M-G-22KT-91.6-Y", "D-NT-RO-6B-+9-9.5"})
+		self.assertEqual(flt(bom_lines["M-G-22KT-91.6-Y"].qty), 1.3)
 		self.assertEqual(
 			[
 				row.source_type
@@ -337,13 +343,6 @@ class TestRefiningEntry(IntegrationTestCase):
 				if row.item_code == sn.item_code
 			],
 			["Serial Number"],
-		)
-		self.assertTrue(
-			any(
-				row.source_type == "BOM Component" and row.item_code.startswith("M-")
-				for row in re.material_items
-			),
-			"the serial's metal must reach the refining input",
 		)
 		re.save()
 
@@ -437,7 +436,9 @@ class TestRefiningEntry(IntegrationTestCase):
 					"item_code": rtn["rows"][i]["item_code"],
 					"s_warehouse": rtn["rows"][i]["s_warehouse"],
 					"qty": rtn["rows"][i]["reserved_qty"],
-					"pcs": 0,
+					# Stones go back with their pcs: a full receive of a D/G batch must
+					# carry its whole count (create_mr_wo_stock_entry).
+					"pcs": rtn["rows"][i].get("available_to_receive_pcs") or 0,
 					"batch_no": rtn["rows"][i]["batch_no"],
 				}
 			)
@@ -599,7 +600,9 @@ class TestRefiningEntry(IntegrationTestCase):
 					"item_code": rtn["rows"][i]["item_code"],
 					"s_warehouse": rtn["rows"][i]["s_warehouse"],
 					"qty": rtn["rows"][i]["reserved_qty"],
-					"pcs": 0,
+					# Stones go back with their pcs: a full receive of a D/G batch must
+					# carry its whole count (create_mr_wo_stock_entry).
+					"pcs": rtn["rows"][i].get("available_to_receive_pcs") or 0,
 					"batch_no": rtn["rows"][i]["batch_no"],
 				}
 			)
@@ -2964,6 +2967,12 @@ class TestDustShortfallFloatResidue(IntegrationTestCase):
 		with (
 			patch("frappe.new_doc", return_value=se),
 			patch.object(frappe.db, "get_value", side_effect=_get_value),
+			# The naming-counter pre-lock (tests/test_multi_counter_prelock.py) would
+			# otherwise build its stubs from the patched new_doc and lock tabSeries.
+			patch(
+				"jewellery_erpnext.jewellery_erpnext.lock_order.preallocate_series_for_docs"
+			),
+			patch("jewellery_erpnext.jewellery_erpnext.lock_order.series_stubs"),
 		):
 			RefiningEntry.create_material_transfer_se(entry)
 		return entry._dust_shortfalls, se
