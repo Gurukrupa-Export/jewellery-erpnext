@@ -11,15 +11,13 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stoc
 	LOCKED_CHILD_TABLES,
 	_has_field,
 	check_items_locked_in_approval,
+	pure_weight,
 	purity_items,
 	reconciliation_status,
 )
-from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import (
-	pure_weight,
-)
 
 
-class ChildStockReconcilation(Document):
+class PhysicalStockReconciliation(Document):
 	def before_validate(self):
 		"""Its rows can't change while its Stock Reconciliation is in Send For Approval (the state
 		this child showed before the save). Header fields stay editable."""
@@ -46,7 +44,7 @@ class ChildStockReconcilation(Document):
 		if reco and reco.docstatus != 1:
 			frappe.throw(
 				_(
-					"Child Stock Reconcilation is submitted together with its Stock Reconciliation "
+					"Physical Stock Reconciliation is submitted together with its Stock Reconciliation "
 					"{0} ({1}). Submit or approve the Stock Reconciliation instead."
 				).format(
 					frappe.bold(self.stock_reconcillation),
@@ -108,7 +106,7 @@ class ChildStockReconcilation(Document):
 
 	def validate_item_codes(self):
 		"""Item Code is required on every row without a Manufacturing Work Order, unless
-		Previous Child Stock Reconciliation is ticked (as on the Stock Reconciliation). The form's
+		Previous Physical Stock Reconciliation is ticked (as on the Stock Reconciliation). The form's
 		mandatory_depends_on says the same; the server does not evaluate it."""
 		if self.get("previous_child_stock_reconciliation"):
 			return
@@ -120,8 +118,8 @@ class ChildStockReconcilation(Document):
 				)
 
 	def set_pure_weight(self):
-		"""Pure weight of each row: qty x purity % / 100 (items with a metal purity except
-		Alloy, else 0), as on the Stock Reconciliation."""
+		"""Pure weight of each row: qty x purity % / 100, truncated to 3 decimals (items with a
+		metal purity except Alloy, else 0), as on the Stock Reconciliation."""
 		purities = purity_items([row.item_code for row in self.items])
 		for row in self.items:
 			row.pure_weight = (
@@ -138,7 +136,7 @@ class ChildStockReconcilation(Document):
 			for item in self.previous_child_stock:
 				# Only the name is returned; still raises "not found" like get_doc did.
 				stock = get_doc_values(
-					"Child Stock Reconcilation",
+					"Physical Stock Reconciliation",
 					{
 						"box_number": item.box_number,
 						"set_warehouse": self.set_warehouse,
