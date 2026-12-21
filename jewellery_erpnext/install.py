@@ -778,6 +778,9 @@ def _run_schema_patches():
 	from jewellery_erpnext.patches.add_customer_gold_rate_snapshot_fields import (
 		execute as add_rate_snapshot_fields,
 	)
+	from jewellery_erpnext.patches.add_sbe_serial_no_index import (
+		execute as add_sbe_serial_no_index,
+	)
 	from jewellery_erpnext.patches.add_sre_warehouse_item_index import (
 		execute as add_sre_warehouse_item_index,
 	)
@@ -789,3 +792,4 @@ def _run_schema_patches():
 	add_batch_component_field()
 	add_receive_submit_indexes()
 	add_sre_warehouse_item_index()
+	add_sbe_serial_no_index()

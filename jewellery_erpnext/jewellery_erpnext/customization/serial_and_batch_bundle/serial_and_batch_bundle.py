@@ -36,7 +36,7 @@ except (OSError, TypeError):
 	FUTURE_CHECK_FAST_PATH = False
 
 # site -> whether tabSerial and Batch Entry has an index led by serial_no (ERPNext 16.53+ declares
-# it). Without it the split serial query picks a range on `parent` and is slower than the OR's
+# it; patches/add_sbe_serial_no_index builds one where the site's sync did not). Without it the split serial query picks a range on `parent` and is slower than the OR's
 # full scan, so the override keeps the original query. Indexes only change on migrate, which
 # restarts the workers.
 _SERIAL_NO_INDEX = {}

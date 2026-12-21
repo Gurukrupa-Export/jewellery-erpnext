@@ -195,6 +195,8 @@ class TestAddSreWarehouseItemIndex(IntegrationTestCase):
 			"jewellery_erpnext.patches.add_customer_gold_rate_snapshot_fields.execute"
 		), patch("jewellery_erpnext.patches.add_batch_component_field.execute"), patch(
 			"jewellery_erpnext.patches.restore_missing_perf_indexes.execute"
+		), patch(
+			"jewellery_erpnext.patches.add_sbe_serial_no_index.execute"
 		), patch.object(sre_idx, "execute") as execute:
 			install._run_schema_patches()
 

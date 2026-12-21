@@ -143,6 +143,7 @@ jewellery_erpnext.patches.set_customer_gold_rate_precision_3 #2026-11-25 Custome
 jewellery_erpnext.patches.add_ref_customer_fields
 jewellery_erpnext.patches.restore_missing_perf_indexes
 jewellery_erpnext.patches.add_sre_warehouse_item_index #2026-12-15 Stock Reservation Entry (warehouse, item_code, docstatus) for ERPNext reserved-qty reads
+jewellery_erpnext.patches.add_sbe_serial_no_index #2026-12-21 Serial and Batch Entry (serial_no, posting_datetime) for the serial future-entries check
 jewellery_erpnext.patches.add_stock_reconciliation_summary_fields #2026-11-17 Stock Reconciliation item group summary, pure weight and +/- difference fields
 jewellery_erpnext.patches.stock_reconciliation_employee_raw_material #2026-12-11 Stock Reconciliation: Main Slip -> Employee Raw Material, pure weight moves into the Item Group summary
 jewellery_erpnext.patches.stock_reconciliation_item_code_optional_for_work_orders #2026-12-11 Stock Reconciliation Item: Item Code not mandatory on work-order rows
