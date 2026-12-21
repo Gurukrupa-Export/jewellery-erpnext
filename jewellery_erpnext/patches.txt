@@ -124,3 +124,4 @@ jewellery_erpnext.patches.add_purchase_order_item_serial_id_bom_field #2026-11-2
 jewellery_erpnext.patches.fix_title_column_layout #2026-12-02 keep Title in the first header column on Sales Order and Sales Invoice (also when the Sales Order break is missing from field_order)
 jewellery_erpnext.patches.add_customer_demo_customer_field #2026-12-08 Customer: Demo Customer – Zero Value flag (every value 0, price masters optional)
 jewellery_erpnext.patches.lock_material_request_items_only #2026-12-01 MR: lock only Items after Draft, not the whole form
+jewellery_erpnext.patches.move_warehouse_msl_tracking_below_transit #2026-12-02 Warehouse: MSL Tracking section no longer hides Default In-Transit Warehouse
