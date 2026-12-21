@@ -293,6 +293,8 @@ def create_snc(mwo):
 			plan.append((row, owner_batch, False))
 			continue
 
+		# A same-item row is received into ONE warehouse and replaced from that same
+		# warehouse, so its owner's stock may not be split across warehouses.
 		owner_batch = find_owner_batch(
 			owner_customer,
 			row["item_code"],
@@ -301,6 +303,7 @@ def create_snc(mwo):
 			warehouses=source_warehouses,
 			allocated=allocated,
 			allow_split=True,
+			across_warehouses=False,
 		)
 		if owner_batch:
 			plan.append((row, owner_batch, False))
@@ -1125,6 +1128,23 @@ def _elsewhere_notes(owner_customer, row, warehouses, company, is_finding):
 	return notes
 
 
+def _spread_over_warehouses_note(holdings, need, unit=""):
+	"""The note for owner stock that covers ``need`` in total but not in any ONE store Raw
+	Material warehouse (``holdings`` = ``{warehouse: qty}``), else ``None``. A same-item row
+	is received into one warehouse and replaced from that same warehouse."""
+	need = flt(need, 3)
+	if not holdings or flt(sum(holdings.values()), 3) < need:
+		return None
+	if max(flt(qty, 3) for qty in holdings.values()) >= need:
+		return None
+	ordered = sorted(holdings.items(), key=lambda holding: -flt(holding[1]))
+	return _(
+		"It is spread over several store Raw Material warehouses ({0}). Create SNC takes a "
+		"row from the one Raw Material warehouse it receives the customer goods into, so move "
+		"it into one of them, then click Create SNC again."
+	).format(_format_holdings(dict(ordered), unit))
+
+
 def _no_owner_stock_message(owner_customer, row, warehouses=None, company=None):
 	"""Why Create SNC cannot settle ``row``: what it needs, what the owner holds in each store
 	Raw Material warehouse (and, for metal, of other purities), and -- given ``company``, for a
@@ -1149,9 +1169,13 @@ def _no_owner_stock_message(owner_customer, row, warehouses=None, company=None):
 		if holdings:
 			available += "; " + _format_holdings(holdings, unit)
 		available += ")"
-		# The same item is drawn from as many warehouses as it takes, so enough of it on
-		# hand that still did not settle is reserved, or claimed by another row of this run.
-		reserved = total >= need
+		# Enough on hand, but no one warehouse holds it: a same-item row is taken from
+		# the one warehouse it is received into. Otherwise enough on hand that still did
+		# not settle is reserved, or claimed by another row of this run.
+		spread = _spread_over_warehouses_note(holdings, need, unit)
+		if spread:
+			notes.append(spread)
+		reserved = total >= need and not spread
 		if not is_finding:
 			purity_notes, covered = _other_purity_notes(owner_customer, row, warehouses)
 			notes.extend(purity_notes)
@@ -1223,8 +1247,9 @@ def _split_pure_qty(sources, total_pure_qty):
 def _find_ref_owner_batch(context, row, company, warehouses, allocated):
 	"""The order's own Ref Customer's batch of ``row``'s finding to swap in, or ``None``.
 
-	Searched like any owner stock (one batch, then several in one warehouse, then across
-	warehouses), but only among ``context.customer``'s batches received for
+	Searched like any owner stock (one batch, then several in ONE warehouse: a same-item swap
+	is received into and replaced from the same warehouse), but only among
+	``context.customer``'s batches received for
 	``context.ref_customer``. No lender is asked: another work order's stock is not this Ref
 	Customer's to give.
 	"""
@@ -1242,6 +1267,7 @@ def _find_ref_owner_batch(context, row, company, warehouses, allocated):
 		allocated=allocated,
 		batch_nos=batch_nos,
 		allow_split=True,
+		across_warehouses=False,
 	)
 
 
@@ -1252,14 +1278,27 @@ def _no_ref_owner_stock_message(context, row, warehouses, mwo):
 		context.customer, row["item_code"], context.ref_customer
 	)
 	available = 0.0
+	holdings = {}
 	if batch_nos and warehouses:
-		available = flt(
-			sum(
-				_consumable_batch_qty_map(
-					batch_nos, row["item_code"], warehouses
-				).values()
-			),
-			3,
+		for (_batch_no, warehouse), qty in _consumable_batch_qty_map(
+			batch_nos, row["item_code"], warehouses
+		).items():
+			holdings[warehouse] = flt(holdings.get(warehouse, 0) + flt(qty), 3)
+		available = flt(sum(holdings.values()), 3)
+	spread = _spread_over_warehouses_note(
+		{warehouse: qty for warehouse, qty in holdings.items() if qty > 0}, row["qty"]
+	)
+	if spread:
+		return (
+			spread
+			+ " "
+			+ _(
+				"Create SNC cannot swap {0} on {1} with Ref Customer {2}'s finding until then."
+			).format(
+				frappe.bold(row["item_code"]),
+				frappe.bold(mwo.name),
+				frappe.bold(context.ref_customer or "-"),
+			)
 		)
 	return _(
 		"Create SNC cannot swap {0} on {1}: batch {2} was received for Ref Customer {3}, so it "
@@ -1287,6 +1326,7 @@ def find_owner_batch(
 	allocated=None,
 	reserve=True,
 	allow_split=False,
+	across_warehouses=True,
 ):
 	return find_owner_rm_warehouse(
 		owner_customer,
@@ -1297,6 +1337,7 @@ def find_owner_batch(
 		allocated=allocated,
 		reserve=reserve,
 		allow_split=allow_split,
+		across_warehouses=across_warehouses,
 	)
 
 
@@ -1311,6 +1352,7 @@ def find_owner_rm_warehouse(
 	reserve=True,
 	batch_nos=None,
 	allow_split=False,
+	across_warehouses=True,
 ):
 	"""Locate a batch of ``owner_customer``'s metal big enough for the requirement.
 
@@ -1332,11 +1374,18 @@ def find_owner_rm_warehouse(
 	for 4 g wherever they sit. A same-item row moves each part by transfer; a conversion
 	consumes each part in its own warehouse and its mirror leg puts the owner's item back into
 	each of them (``target_parts`` of :func:`create_repack_metal_conversion`).
+
+	``across_warehouses=False`` stops at ONE warehouse. Create SNC passes it for a same-item
+	row: its Make Receive lands the borrowed row in one warehouse, so the owner's stock that
+	replaces it must come from that same warehouse, or the swap leaves one store up and
+	another down (10 g of customer goods received into Waxing RM while 5 g of regular left
+	Waxing RM and 5 g left Model Making RM).
 	"""
 	finders = [_find_available_owner_batch]
 	if allow_split:
 		finders.append(_find_owner_batches_in_one_warehouse)
-		finders.append(_find_owner_batches_across_warehouses)
+		if across_warehouses:
+			finders.append(_find_owner_batches_across_warehouses)
 
 	if not search_different_purity:
 		candidates = [(item_code, flt(required_qty_or_pure_qty, 3))]
