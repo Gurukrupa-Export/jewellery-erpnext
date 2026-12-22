@@ -569,6 +569,15 @@ def before_insert(self, method):
 				else:
 					sequence = total_variant + 1
 					self.serial_no_series = group_abbr[0][0] + f"{sequence:05}"
+	# Last: the branches above can switch an item to a stock item.
+	set_batch_and_serial_no(self)
+
+
+def set_batch_and_serial_no(self):
+	"""New stock items track both batch and serial numbers."""
+	if self.is_stock_item:
+		self.has_batch_no = 1
+		self.has_serial_no = 1
 
 
 def get_year_code():

@@ -11,7 +11,21 @@ frappe.ui.form.on("Item", {
 			return { filters: { attribute_type: "subcategory" } };
 		});
 	},
+	onload: function (frm) {
+		set_batch_and_serial_no(frm);
+	},
+	// ERPNext clears both flags when Maintain Stock is unticked; tick them again when it is ticked.
+	is_stock_item: function (frm) {
+		set_batch_and_serial_no(frm);
+	},
 });
+
+// New stock items track both batch and serial numbers (also set server side in before_insert).
+function set_batch_and_serial_no(frm) {
+	if (!frm.is_new() || !frm.doc.is_stock_item) return;
+	frm.set_value("has_batch_no", 1);
+	frm.set_value("has_serial_no", 1);
+}
 
 // Create Variant dialog: hide attribute values blocked by the Not Allowed table
 // of the values already selected (Attribute Value -> not_allowed_attribute_values),
