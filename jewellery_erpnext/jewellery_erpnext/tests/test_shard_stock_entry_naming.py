@@ -27,13 +27,27 @@ import json
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.model.naming import set_new_name
+from frappe.model.naming import parse_naming_series, set_new_name
 from frappe.tests import IntegrationTestCase
 
 from jewellery_erpnext.jewellery_erpnext import lock_order as shard_mod_lock_order
 from jewellery_erpnext.patches import shard_stock_entry_naming_by_type as shard_mod
 
 _COMPANY = "KG GK Jewellers Private Limited"
+
+
+def _rules_count_in_series():
+	"""True when this frappe numbers Document Naming Rules through ``tabSeries``.
+
+	frappe a533703fb7 (version-16, "key naming rule counters per resolved prefix") made
+	``DocumentNamingRule.apply`` call ``getseries(<resolved prefix>, digits)`` and leave the
+	rule's own ``counter`` field alone; its module imports ``getseries`` for that. Same check as
+	kggk_prod's ``side_counter_naming.rules_count_in_series``, inlined so this file stays
+	portable across branches.
+	"""
+	from frappe.core.doctype.document_naming_rule import document_naming_rule
+
+	return hasattr(document_naming_rule, "getseries")
 
 
 class _PlanHarness:
@@ -1174,6 +1188,21 @@ class TestRealDocumentNamingRule(IntegrationTestCase):
 		frappe.cache_manager.clear_doctype_map("Document Naming Rule", "Stock Entry")
 		return doc
 
+	def _counter(self, rule):
+		"""The counter frappe takes ``rule``'s next number from: the resolved prefix's
+		``tabSeries`` row (frappe a533703fb7 on; 0 while it has none), else ``rule.counter``."""
+		if _rules_count_in_series():
+			row = frappe.db.sql(
+				"SELECT `current` FROM `tabSeries` WHERE `name` = %s",
+				(parse_naming_series(rule.prefix),),
+			)
+			return int(row[0][0] or 0) if row else 0
+		return frappe.db.get_value("Document Naming Rule", rule.name, "counter")
+
+	def _drop_series_if_new(self, prefix, existed):
+		if not existed:
+			frappe.db.sql("DELETE FROM `tabSeries` WHERE `name` = %s", (prefix,))
+
 	def _stub(self, setype):
 		d = frappe.new_doc("Stock Entry")
 		d.company = self.company
@@ -1233,14 +1262,20 @@ class TestRealDocumentNamingRule(IntegrationTestCase):
 
 	def test_naming_actually_uses_the_rule_and_increments_its_counter(self):
 		rule = self._rule(self.TYPE_A, "ZZA-SE-MINT-.YY.-")
-		before = frappe.db.get_value("Document Naming Rule", rule.name, "counter")
+		# The counter frappe really bumps: the rule's own (older frappe) or the resolved
+		# prefix's tabSeries row (frappe a533703fb7 on).
+		prefix = parse_naming_series(rule.prefix)
+		existed = bool(frappe.db.sql("SELECT 1 FROM `tabSeries` WHERE `name` = %s", (prefix,)))
+		self.addCleanup(self._drop_series_if_new, prefix, existed)
+		before = self._counter(rule)
 		doc = self._stub(self.TYPE_A)
 		set_new_name(doc)
-		after = frappe.db.get_value("Document Naming Rule", rule.name, "counter")
+		after = self._counter(rule)
 		self.assertTrue(
 			doc.name.startswith("ZZA-SE-MINT-"), f"unexpected name {doc.name!r}"
 		)
 		self.assertEqual(after, before + 1)
+		self.assertEqual(doc.name, f"{prefix}{after:05d}")  # numbered off that counter
 		self.assertFalse(doc.name.startswith("MAT-STE-"))
 
 	def test_real_duplicate_prefix_is_not_coverage(self):

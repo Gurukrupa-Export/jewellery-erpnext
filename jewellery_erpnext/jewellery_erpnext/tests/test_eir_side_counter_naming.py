@@ -236,25 +236,73 @@ class TestSideCounterName(_SCNTestCase):
 			}
 		)
 
-	def test_s4_1_rule_name_matches_document_naming_rule_apply(self):
-		rule = self._rule()
+	def _rule_side_name(self, in_series, value=1391):
+		"""The side name for rule ``SCN-RULE``, with the counter store forced; asserts the store."""
+		keys = {}
+
+		def side_series(key, label):
+			keys["side"] = key
+			return value
+
 		counter = MagicMock()
-		counter.next_rule_value.return_value = 1391
+		counter.next_series_value.side_effect = side_series
+		counter.next_rule_value.return_value = value
 		with (
 			patch.object(scn, "matching_document_naming_rule", return_value="SCN-RULE"),
-			patch.object(frappe, "get_cached_doc", return_value=rule),
+			patch.object(frappe, "get_cached_doc", return_value=self._rule()),
+			patch.object(scn, "rules_count_in_series", return_value=in_series),
 		):
 			side_name = scn.side_counter_name(self._se(), counter)
-		counter.next_rule_value.assert_called_once_with("SCN-RULE", "Repack")
+		if in_series:
+			# getseries(<resolved prefix>, digits): the prefix's own tabSeries row
+			counter.next_rule_value.assert_not_called()
+			self.assertEqual(keys["side"], f"KGGK-SE-RP-{now_datetime():%y}-")
+		else:
+			counter.next_series_value.assert_not_called()
+			counter.next_rule_value.assert_called_once_with("SCN-RULE", "Repack")
+		return side_name
+
+	def test_s4_1_rule_name_matches_document_naming_rule_apply(self):
+		# Against the installed frappe's own apply, whichever counter it keeps.
+		in_series = scn.rules_count_in_series()
+		side_name = self._rule_side_name(in_series)
 
 		frappe_doc = self._se()
-		with (
-			patch.object(frappe.db, "get_value", return_value=1390),
-			patch.object(frappe.db, "set_value"),
-		):
-			DocumentNamingRule.apply(rule, frappe_doc)
+		if in_series:
+			from frappe.core.doctype.document_naming_rule import document_naming_rule as dnr
+
+			keys = {}
+
+			def getseries(key, digits):
+				keys["frappe"] = key
+				return ("%0" + str(digits) + "d") % 1391
+
+			with patch.object(dnr, "getseries", side_effect=getseries):
+				DocumentNamingRule.apply(self._rule(), frappe_doc)
+			self.assertEqual(keys["frappe"], f"KGGK-SE-RP-{now_datetime():%y}-")
+		else:
+			with (
+				patch.object(frappe.db, "get_value", return_value=1390),
+				patch.object(frappe.db, "set_value"),
+			):
+				DocumentNamingRule.apply(self._rule(), frappe_doc)
 		self.assertEqual(side_name, frappe_doc.name)
 		self.assertEqual(side_name, f"KGGK-SE-RP-{now_datetime():%y}-01391")
+
+	def test_s4_1b_either_counter_store_builds_the_same_name(self):
+		# frappe before and after a533703fb7: only where the number comes from differs
+		expected = f"KGGK-SE-RP-{now_datetime():%y}-01391"
+		self.assertEqual(self._rule_side_name(in_series=True), expected)
+		self.assertEqual(self._rule_side_name(in_series=False), expected)
+
+	def test_s4_1c_series_counter_is_detected_from_frappe(self):
+		from frappe.core.doctype.document_naming_rule import document_naming_rule as dnr
+
+		with patch.dict(dnr.__dict__):
+			dnr.__dict__.pop("getseries", None)
+			self.assertFalse(scn.rules_count_in_series())  # rule.counter (old frappe)
+			dnr.getseries = frappe_naming.getseries
+			self.assertTrue(scn.rules_count_in_series())  # tabSeries (a533703fb7)
 
 	def _series_parity(self, naming_series, current):
 		keys = {}
@@ -589,13 +637,18 @@ class TestSideCounterOnDatabase(IntegrationTestCase):
 			counter.close()
 		yy = f"{now_datetime():%y}"
 		self.assertEqual(side_name, f"SCN{self.tag}-{yy}-00001")
-		# Committed on the side, and this transaction holds no lock on the rule row.
-		self.assertTrue(
-			self._probe_nowait(
+		# Committed on the side, and this transaction holds no lock on the counter row: the
+		# resolved prefix's series row (frappe a533703fb7 on), else the rule row.
+		if scn.rules_count_in_series():
+			prefix = f"SCN{self.tag}-{yy}-"
+			self.addCleanup(self._drop_series, prefix)
+			probe = ("SELECT `current` FROM `tabSeries` WHERE name = %s FOR UPDATE", prefix)
+		else:
+			probe = (
 				"SELECT `counter` FROM `tabDocument Naming Rule` WHERE name = %s FOR UPDATE",
 				rule.name,
 			)
-		)
+		self.assertTrue(self._probe_nowait(*probe))
 		# Frappe's own naming continues from the side number.
 		frappe_doc = frappe.new_doc("Stock Entry")
 		frappe_doc.company = company

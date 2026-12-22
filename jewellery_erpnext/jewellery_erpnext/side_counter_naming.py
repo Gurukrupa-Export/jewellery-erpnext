@@ -2,8 +2,10 @@
 
 Why
 ---
-Frappe increments a naming counter (the ``tabDocument Naming Rule`` row of a matching rule,
-else the ``tabSeries`` row of the naming series) inside the transaction that inserts the
+Frappe increments a naming counter (a matching rule's counter -- its ``tabDocument Naming
+Rule`` row before frappe a533703fb7, the ``tabSeries`` row of its resolved prefix since; see
+:func:`rules_count_in_series` -- else the ``tabSeries`` row of the naming series) inside the
+transaction that inserts the
 document, and that row stays locked until the transaction ends. An Employee IR Receive mints
 its Stock Entries row by row -- a Casting receive posts a Repack and a Material Transfer per
 row -- so a big receive holds the shared ``MAT-STE-`` row and the Repack rule row for
@@ -223,6 +225,20 @@ def _naming_is_customised(doc):
 	return False
 
 
+def rules_count_in_series():
+	"""True when this frappe numbers Document Naming Rules through ``tabSeries``.
+
+	frappe a533703fb7 (version-16, Dec 2026, "key naming rule counters per resolved prefix")
+	changed ``DocumentNamingRule.apply`` from the rule's own ``counter`` field to
+	``getseries(<resolved prefix>, digits)``, and its module imports ``getseries`` for that. Older
+	frappe neither imports it nor uses it. The side counter must bump the store frappe reads, or
+	the two hand out the same number.
+	"""
+	from frappe.core.doctype.document_naming_rule import document_naming_rule
+
+	return hasattr(document_naming_rule, "getseries")
+
+
 def side_counter_name(doc, counter):
 	"""The name frappe's ``set_new_name`` would give ``doc``, with the number taken from
 	``counter`` instead of inside the current transaction; ``None`` to leave ``doc`` to frappe.
@@ -243,7 +259,11 @@ def side_counter_name(doc, counter):
 	if rule_name:
 		rule = frappe.get_cached_doc("Document Naming Rule", rule_name)
 		prefix = parse_naming_series(rule.prefix, doc=doc)
-		value = counter.next_rule_value(rule_name, label)
+		if rules_count_in_series():
+			# getseries(prefix, digits): the series row of the resolved prefix
+			value = counter.next_series_value(prefix, label)
+		else:
+			value = counter.next_rule_value(rule_name, label)
 		return prefix + ("%0" + str(rule.prefix_digits) + "d") % value
 
 	# 2. The naming series, as set_name_from_naming_options -> set_name_by_naming_series.
