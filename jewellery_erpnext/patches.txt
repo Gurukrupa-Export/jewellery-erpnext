@@ -191,3 +191,4 @@ jewellery_erpnext.patches.tick_use_serial_batch_fields_on_stock_entry_batch_rows
 jewellery_erpnext.patches.backfill_eir_received_gross_wt_with_finding #2026-12-22 Employee IR Operation: Receive Gross Wt + Finding filled on rows saved before the field existed
 jewellery_erpnext.patches.add_stock_entry_loss_type_field #2026-12-22 Process Loss Stock Entry: Loss Type field, Employee shown
 jewellery_erpnext.patches.ensure_read_path_indexes
+jewellery_erpnext.patches.add_serial_no_ref_customer_field #2026-11-25 Ref Customer on Serial No, read by Product Certification
