@@ -40,6 +40,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.precisio
 	EIR_OPERATION_WEIGHT_FIELDS,
 	LOSS_DETAIL_WEIGHT_FIELDS,
 	round_employee_ir_weights_to_precision,
+	set_received_gross_wt_with_finding,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.validation_utils import (
 	get_loss_qty_in_grams,
@@ -5587,3 +5588,48 @@ class TestReduceSreBatchHandling(IntegrationTestCase):
 
 		self.assertEqual([s.batch_no for s in clone.sb_entries], ["BATCH-B"])
 		self.assertEqual(clone.reserved_qty, 2.0)
+
+
+class _OperationRow(dict):
+	"""Employee IR Operation stand-in: the ``get`` / ``set`` a child Document offers."""
+
+	def set(self, key, value):
+		self[key] = value
+
+
+class TestReceivedGrossWtWithFinding(IntegrationTestCase):
+	"""``set_received_gross_wt_with_finding``: Receive Gross Wt + Finding on every operation row."""
+
+	def setUp(self):
+		# flt(x, 3) reads the rounding method; pinned so a cold CI process cannot zero it.
+		pin = patch.object(frappe, "get_system_settings", return_value="Banker's Rounding")
+		pin.start()
+		self.addCleanup(pin.stop)
+		self.assertEqual(flt(1.0, 3), 1.0, "flt(x, 3) is zeroing -- this test cannot fail")
+
+	def _set(self, *rows):
+		doc = SimpleNamespace(employee_ir_operations=[_OperationRow(r) for r in rows])
+		set_received_gross_wt_with_finding(doc)
+		return [row["received_gross_wt_with_finding"] for row in doc.employee_ir_operations]
+
+	def test_adds_both_finding_weights(self):
+		self.assertEqual(
+			self._set({"received_gross_wt": 10.0, "finding_wt1": 0.5, "finding_wt2": 0.25}), [10.75]
+		)
+
+	def test_without_findings_is_the_received_gross_wt(self):
+		self.assertEqual(
+			self._set(
+				{"received_gross_wt": 4.2},
+				{"received_gross_wt": 4.2, "finding_wt1": None, "finding_wt2": 0},
+			),
+			[4.2, 4.2],
+		)
+
+	def test_rounds_each_part_and_the_total_to_three_places(self):
+		self.assertEqual(
+			self._set({"received_gross_wt": 1.2345, "finding_wt1": 0.5, "finding_wt2": 0.25}), [1.984]
+		)
+
+	def test_issue_row_with_nothing_received_is_zero(self):
+		self.assertEqual(self._set({"gross_wt": 5.0}), [0.0])
