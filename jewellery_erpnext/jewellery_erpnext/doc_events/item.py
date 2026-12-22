@@ -575,17 +575,22 @@ def before_insert(self, method):
 
 
 def set_batch_and_serial_no(self):
-	"""New stock items track batches; whole-piece (Nos) items also track serial numbers.
+	"""New stock items: whole-piece (Nos) items track serial numbers only, all others batches only.
 
-	Weight-based items (Gram, Carat) are never serialised: ERPNext counts one serial
-	number as one unit, so 10.5 g could not be posted.
+	Never both: the finished-goods manufacturing entry posts a serial number and no
+	batch, and ERPNext counts one serial number as one unit, so 10.5 g cannot be serialised.
 	"""
 	if not self.is_new():
 		return
 	if self.is_stock_item:
-		self.has_batch_no = 1
+		# A group rule in before_insert (V-group, consumables), the template or the
+		# creator already chose: keep it, e.g. a Nos consumable with a batch series.
+		if self.has_batch_no or self.has_serial_no:
+			return
 		if self.stock_uom == "Nos":
 			self.has_serial_no = 1
+		else:
+			self.has_batch_no = 1
 	elif not self.is_fixed_asset:
 		# Undo the form's tick when a Server Script made the item non-stock (e.g. "- T" templates).
 		self.has_serial_no = 0
