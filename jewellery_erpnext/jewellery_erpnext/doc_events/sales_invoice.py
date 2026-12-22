@@ -9,6 +9,9 @@ from frappe.utils import flt, get_last_day, getdate
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	_calculate_diamond_amount,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.making_rate_rule import (
+	metal_uses_rate_per_pc,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.quotation import update_totals
 
 
@@ -2122,7 +2125,13 @@ def update_making_charges(row, bom_doc, bom_row, gold_rate, cache=None):
 				metal_making_charges = subcontracting_rate * bom_row.quantity
 				wastage_rate = subcontracting_wastage
 			else:
-				if weight <= threshold:
+				if (
+					metal_uses_rate_per_pc(
+						bom_row.quantity, making_charges.get("rate_per_gm_threshold")
+					)
+					if bom_row.parentfield == "metal_detail"
+					else weight <= threshold
+				):
 					metal_making_charges = rate_per_pc
 					# metal_making_charges = 5
 					bom_row.making_rate = rate_per_pc

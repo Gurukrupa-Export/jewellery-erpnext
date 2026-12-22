@@ -4,6 +4,10 @@ import frappe
 from frappe.utils import flt
 from openpyxl.utils import get_column_letter
 
+from jewellery_erpnext.jewellery_erpnext.doc_events.making_rate_rule import (
+	metal_uses_rate_per_pc,
+)
+
 
 def customer_tolerance(customer, weight):
 	"""Get customer tolerance for a given weight"""
@@ -86,9 +90,12 @@ def customer_making_details(customer, metal_rate_gst, metal_rate, bom_doc):
 		return 0, 0, 0, 0
 
 	# ── Determine making rate based on weight threshold ──────────────
-	threshold = flt(sub_info.rate_per_gm_threshold) or 2
-	weight = flt(bom_doc.metal_and_finding_weight)
-	is_below_threshold = weight < threshold
+	# Metal row's own weight against the master threshold (see making_rate_rule): threshold <
+	# weight -> flat Rate per pc; otherwise Rate per gm x weight. (Name kept: it now means
+	# "takes the per-pc rate".)
+	is_below_threshold = metal_uses_rate_per_pc(
+		metal.get("quantity"), sub_info.rate_per_gm_threshold
+	)
 
 	labour_charge = flt(sub_info.rate_per_gm) or 0
 	per_pc_labour_charge = flt(sub_info.rate_per_pc) or 0
