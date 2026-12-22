@@ -718,3 +718,143 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			# 2 g in store + 3 g lent cannot cover 5 g + 1 g.
 			self._settle_with_lender(3.0)
 		self.assertFalse(snc.trigger_make_receive.called)
+
+
+class TestSNCSplitReceive(IntegrationTestCase):
+	"""Create SNC returns borrowed gold to each store warehouse in the qty its replacement was
+	drawn from there: 14.900 of customer finding settled by regular gold taken as Model Making
+	5.000 + Central 9.900 is received back as Model Making 5.000 + Central 9.900, not 14.900
+	into Model Making alone."""
+
+	def setUp(self):
+		self.stack = ExitStack()
+		self.addCleanup(self.stack.close)
+		self.stack.enter_context(
+			patch.object(frappe, "get_system_settings", side_effect=_settings)
+		)
+
+	@staticmethod
+	def _row(qty=14.9):
+		return {
+			"item_code": "F-G-22KT-91.75-Y",
+			"batch_no": "CUST-B1",
+			"qty": qty,
+			"custom_pure_qty": flt(qty * 0.9175, 3),
+			"s_warehouse": "Waxing WO - T",
+			"stock_reservation_entry": "SRE-1",
+			"stock_reservation_entry_detail": None,
+		}
+
+	@staticmethod
+	def _split_source():
+		return {
+			"batch_no": "REG-B1",
+			"warehouse": MODEL_RM,
+			"qty": 14.9,
+			"sources": [
+				{"batch_no": "REG-B1", "warehouse": MODEL_RM, "qty": 5.0},
+				{"batch_no": "REG-B2", "warehouse": RM, "qty": 9.9},
+			],
+		}
+
+	def test_split_source_receives_into_each_warehouse(self):
+		item = snc._receive_item(self._row(), self._split_source(), False)
+		self.assertEqual(item["t_warehouse_parts"], [(MODEL_RM, 5.0), (RM, 9.9)])
+		self.assertEqual(item["t_warehouse"], MODEL_RM)
+
+	def test_receive_parts_match_transfer_parts(self):
+		row, source = self._row(), self._split_source()
+		received = snc._receive_item(row, source, False)["t_warehouse_parts"]
+		transferred = [
+			(warehouse, qty)
+			for _batch, qty, _pure, warehouse in snc._split_pure_qty(
+				source["sources"], row["custom_pure_qty"]
+			)
+		]
+		self.assertEqual(received, transferred)
+
+	def test_one_warehouse_split_receives_whole(self):
+		source = {
+			"batch_no": "REG-B1",
+			"warehouse": RM,
+			"qty": 14.9,
+			"sources": [
+				{"batch_no": "REG-B1", "qty": 5.0},
+				{"batch_no": "REG-B2", "qty": 9.9},
+			],
+		}
+		item = snc._receive_item(self._row(), source, False)
+		self.assertNotIn("t_warehouse_parts", item)
+		self.assertEqual(item["t_warehouse"], RM)
+
+	def test_single_batch_receives_whole(self):
+		source = {"batch_no": "REG-B1", "warehouse": RM, "qty": 14.9}
+		item = snc._receive_item(self._row(), source, False)
+		self.assertNotIn("t_warehouse_parts", item)
+
+	def test_conversion_row_receives_whole(self):
+		# The conversion's mirror leg already splits the owner's item back per warehouse.
+		item = snc._receive_item(self._row(), self._split_source(), True)
+		self.assertNotIn("t_warehouse_parts", item)
+		self.assertEqual(item["t_warehouse"], MODEL_RM)
+
+	def test_scale_shares_adds_up_exactly(self):
+		parts = snc._scale_shares([(MODEL_RM, 5.0), (RM, 9.9)], 14.9)
+		self.assertEqual(parts, [(MODEL_RM, 5.0), (RM, 9.9)])
+		parts = snc._scale_shares([(MODEL_RM, 5.0), (RM, 9.9)], 14.901)
+		self.assertAlmostEqual(sum(q for _w, q in parts), 14.901, places=6)
+
+	def test_request_id_differs_for_split_receive(self):
+		mwo = frappe._dict(name="MWO-1")
+		whole = [dict(self._row(), t_warehouse=MODEL_RM)]
+		split = [snc._receive_item(self._row(), self._split_source(), False)]
+		self.assertNotEqual(
+			snc._snc_request_id(mwo, MODEL_RM, whole),
+			snc._snc_request_id(mwo, MODEL_RM, split),
+		)
+
+
+class TestMakeReceiveWarehouseParts(IntegrationTestCase):
+	"""``create_mr_wo_stock_entry`` splits a row's landing by ``t_warehouse_parts``."""
+
+	def setUp(self):
+		self.stack = ExitStack()
+		self.addCleanup(self.stack.close)
+		self.stack.enter_context(
+			patch.object(frappe, "get_system_settings", side_effect=_settings)
+		)
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
+			manufacturing_operation,
+		)
+
+		self.parts = manufacturing_operation._receive_warehouse_parts
+
+	def test_no_parts_lands_whole_in_target(self):
+		self.assertEqual(self.parts({}, 14.9, RM, 0.001), [(RM, 14.9)])
+
+	def test_parts_split_the_landing(self):
+		row = {"t_warehouse_parts": [(MODEL_RM, 5.0), (RM, 9.9)]}
+		self.assertEqual(
+			self.parts(row, 14.9, MODEL_RM, 0.001), [(MODEL_RM, 5.0), (RM, 9.9)]
+		)
+
+	def test_parts_accept_dicts(self):
+		row = {
+			"t_warehouse_parts": [
+				{"warehouse": MODEL_RM, "qty": 5.0},
+				{"warehouse": RM, "qty": 9.9},
+			]
+		}
+		self.assertEqual(
+			self.parts(row, 14.9, MODEL_RM, 0.001), [(MODEL_RM, 5.0), (RM, 9.9)]
+		)
+
+	def test_parts_not_adding_up_throw(self):
+		row = {"t_warehouse_parts": [(MODEL_RM, 5.0), (RM, 9.0)]}
+		with self.assertRaises(frappe.ValidationError):
+			self.parts(row, 14.9, MODEL_RM, 0.001)
+
+	def test_part_without_qty_throws(self):
+		row = {"t_warehouse_parts": [(MODEL_RM, 14.9), (RM, 0)]}
+		with self.assertRaises(frappe.ValidationError):
+			self.parts(row, 14.9, MODEL_RM, 0.001)
