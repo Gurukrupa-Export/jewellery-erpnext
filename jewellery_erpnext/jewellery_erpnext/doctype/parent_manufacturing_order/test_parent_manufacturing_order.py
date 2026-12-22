@@ -46,13 +46,13 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	add_material_request_comment,
 	can_create_pmo_material_request,
 	check_pmo_material_request_role,
-	check_tracking_bom_is_draft,
+	check_pmo_piece_not_made,
 	create_pmo_material_request,
 	get_item_code,
 	get_pending_raw_materials,
 	set_diamond_tolerance_table,
 	set_metal_tolerance_table,
-	tracking_bom_is_draft,
+	pmo_piece_not_made,
 	validate_material_request_items,
 	validate_mfg_date,
 )
@@ -2551,37 +2551,74 @@ class TestGradeFreeKey(UnitTestCase):
 		self.assertIsNone(self._key("D-NT-RO-7-+8-8.5", variant_of=None))
 
 
-class TestTrackingBomIsDraft(UnitTestCase):
-	"""Only a draft Tracking BOM can still change; a submitted one means the item is made."""
+class TestPmoPieceNotMade(UnitTestCase):
+	"""Material Requests stay open until THIS PMO's piece is made (a submitted Serial Number
+	Creator of its own), not until the shared Tracking BOM is submitted: one Tracking BOM
+	serves every sibling PMO, and the first sibling's SNC submits it."""
 
-	def _is_draft(self, tracking_bom, docstatus=None):
-		doc = SimpleNamespace(custom_tracking_bom=tracking_bom)
+	def _not_made(self, tracking_bom, docstatus=None, snc=None):
+		doc = SimpleNamespace(name="PMO-TEST-0002", custom_tracking_bom=tracking_bom)
+
+		def get_value(doctype, filters, fieldname):
+			if doctype == "Tracking Bom":
+				return docstatus
+			if doctype == "Serial Number Creator":
+				return snc
+			raise AssertionError(doctype)
+
 		with patch(
-			f"{PMO_MODULE}.frappe.db.get_value", return_value=docstatus
-		) as get_value:
-			return tracking_bom_is_draft(doc), get_value
+			f"{PMO_MODULE}.frappe.db.get_value", side_effect=get_value
+		) as mocked:
+			return pmo_piece_not_made(doc), mocked
 
-	def test_draft_tracking_bom(self):
-		is_draft, get_value = self._is_draft("TB-0001", docstatus=0)
-		self.assertTrue(is_draft)
+	def test_draft_tracking_bom_skips_the_serial_number_creator_lookup(self):
+		not_made, get_value = self._not_made("TB-0001", docstatus=0)
+		self.assertTrue(not_made)
 		get_value.assert_called_once_with("Tracking Bom", "TB-0001", "docstatus")
 
-	def test_submitted_or_cancelled_tracking_bom(self):
-		self.assertFalse(self._is_draft("TB-0001", docstatus=1)[0])
-		self.assertFalse(self._is_draft("TB-0001", docstatus=2)[0])
+	def test_sibling_submitted_the_tracking_bom_but_this_piece_is_not_made(self):
+		not_made, get_value = self._not_made("TB-0001", docstatus=1, snc=None)
+		self.assertTrue(not_made)
+		get_value.assert_called_with(
+			"Serial Number Creator",
+			{"parent_manufacturing_order": "PMO-TEST-0002", "docstatus": 1},
+			"name",
+		)
+
+	def test_this_pmo_has_a_submitted_serial_number_creator(self):
+		self.assertFalse(self._not_made("TB-0001", docstatus=1, snc="SNC-0001")[0])
+
+	def test_cancelled_or_missing_tracking_bom(self):
+		self.assertFalse(self._not_made("TB-0001", docstatus=2)[0])
+		self.assertFalse(self._not_made("TB-0001", docstatus=None)[0])
 
 	def test_pmo_without_tracking_bom(self):
-		is_draft, get_value = self._is_draft(None)
-		self.assertFalse(is_draft)
+		not_made, get_value = self._not_made(None)
+		self.assertFalse(not_made)
 		get_value.assert_not_called()
 
-	def test_check_refuses_a_submitted_tracking_bom(self):
-		with patch(f"{PMO_MODULE}.tracking_bom_is_draft", return_value=False):
+	def test_check_names_the_serial_number_creator_that_made_the_piece(self):
+		doc = SimpleNamespace(name="PMO-TEST-0002", custom_tracking_bom="TB-0001")
+		with (
+			patch(f"{PMO_MODULE}.pmo_piece_not_made", return_value=False),
+			patch(
+				f"{PMO_MODULE}.submitted_serial_number_creator", return_value="SNC-0001"
+			),
+		):
 			with self.assertRaises(frappe.ValidationError) as caught:
-				check_tracking_bom_is_draft(
-					SimpleNamespace(custom_tracking_bom="TB-0001")
-				)
-		self.assertIn("already manufactured", str(caught.exception))
+				check_pmo_piece_not_made(doc)
+		self.assertIn("SNC-0001 is already submitted", str(caught.exception))
+
+	def test_check_refuses_a_missing_or_cancelled_tracking_bom(self):
+		doc = SimpleNamespace(name="PMO-TEST-0002", custom_tracking_bom=None)
+		with patch(f"{PMO_MODULE}.pmo_piece_not_made", return_value=False):
+			with self.assertRaises(frappe.ValidationError) as caught:
+				check_pmo_piece_not_made(doc)
+		self.assertIn("Tracking BOM is set and not cancelled", str(caught.exception))
+
+	def test_check_passes_while_the_piece_is_not_made(self):
+		with patch(f"{PMO_MODULE}.pmo_piece_not_made", return_value=True):
+			check_pmo_piece_not_made(SimpleNamespace(name="P", custom_tracking_bom="T"))
 
 
 class TestGetBomRawMaterials(UnitTestCase):
@@ -2806,9 +2843,11 @@ class TestValidateMaterialRequestItems(UnitTestCase):
 	]
 
 	def _run(
-		self, items, pending=None, docstatus=1, blocked=False, tracking_bom_draft=True
+		self, items, pending=None, docstatus=1, blocked=False, piece_not_made=True
 	):
-		doc = SimpleNamespace(name="PMO-TEST-0001", docstatus=docstatus)
+		doc = SimpleNamespace(
+			name="PMO-TEST-0001", docstatus=docstatus, custom_tracking_bom=None
+		)
 
 		def refuse_while_blocked(pmo_name, what):
 			if blocked:
@@ -2824,18 +2863,16 @@ class TestValidateMaterialRequestItems(UnitTestCase):
 			patch(
 				f"{PMO_MODULE}.refuse_while_blocked", side_effect=refuse_while_blocked
 			),
-			patch(
-				f"{PMO_MODULE}.tracking_bom_is_draft", return_value=tracking_bom_draft
-			),
+			patch(f"{PMO_MODULE}.pmo_piece_not_made", return_value=piece_not_made),
 			patch(f"{PMO_MODULE}.frappe.get_precision", return_value=3),
 		):
 			return validate_material_request_items(doc, items)
 
-	def test_submitted_tracking_bom_is_refused(self):
+	def test_made_piece_is_refused(self):
 		self.assertRefused(
 			[{"item_code": "M-G-22KT", "qty": 0.8}],
-			"only while the PMO's Tracking BOM is in draft",
-			tracking_bom_draft=False,
+			"only for a PMO whose Tracking BOM is set",
+			piece_not_made=False,
 		)
 
 	def assertRefused(self, items, message, **kwargs):
@@ -3421,16 +3458,14 @@ class TestPMOMaterialRequestRole(UnitTestCase):
 			)
 		get_doc.assert_not_called()
 
-	def _onload(self, docstatus, allowed, blocking_state=None, tracking_bom_draft=True):
+	def _onload(self, docstatus, allowed, blocking_state=None, piece_not_made=True):
 		pmo = MagicMock(docstatus=docstatus)
 		with (
 			patch(
 				f"{PMO_MODULE}.can_create_pmo_material_request", return_value=allowed
 			),
 			patch(f"{PMO_MODULE}.pmo_blocking_state", return_value=blocking_state),
-			patch(
-				f"{PMO_MODULE}.tracking_bom_is_draft", return_value=tracking_bom_draft
-			),
+			patch(f"{PMO_MODULE}.pmo_piece_not_made", return_value=piece_not_made),
 		):
 			ParentManufacturingOrder.onload(pmo)
 		key, value = pmo.set_onload.call_args.args
@@ -3458,10 +3493,8 @@ class TestPMOMaterialRequestRole(UnitTestCase):
 				self._onload(docstatus=1, allowed=True, blocking_state=state), state
 			)
 
-	def test_form_hides_the_button_once_the_tracking_bom_is_submitted(self):
-		self.assertFalse(
-			self._onload(docstatus=1, allowed=True, tracking_bom_draft=False)
-		)
+	def test_form_hides_the_button_once_the_piece_is_made(self):
+		self.assertFalse(self._onload(docstatus=1, allowed=True, piece_not_made=False))
 
 
 class TestPMOCreateMaterialRequestFlow(IntegrationTestCase):
@@ -3505,9 +3538,9 @@ class TestPMOCreateMaterialRequestFlow(IntegrationTestCase):
 		super().setUp()
 		frappe.set_user("Administrator")
 		frappe.db.savepoint(self.SAVEPOINT)
-		if not tracking_bom_is_draft(
-			self.pmo()
-		) and not self._testMethodName.startswith("test_submitted_tracking_bom"):
+		if frappe.db.get_value(
+			"Tracking Bom", self.pmo().custom_tracking_bom, "docstatus"
+		) != 0 and not self._testMethodName.startswith("test_submitted_tracking_bom"):
 			self.skipTest(
 				"the PMO's Tracking BOM is submitted; the feature leaves it alone"
 			)
@@ -3824,20 +3857,37 @@ class TestPMOCreateMaterialRequestFlow(IntegrationTestCase):
 			create_pmo_material_request(self.pmo_name)
 		self.assertIn("only for a submitted PMO", str(caught.exception))
 
-	def test_submitted_tracking_bom_is_left_alone(self):
-		"""Submitted means the finished item is made: no button, nothing requested."""
+	def _submit_tracking_bom(self):
 		bom = self.tracking_bom()
 		if bom.docstatus == 0:
-			# Leave something pending, so only the submitted state can stop the request.
+			# Leave something pending, so only the piece rule can stop the request.
 			self.raise_first_row_qty(*self.first_bom_table_with_rows()[:2], by=1)
 			frappe.db.set_value("Tracking Bom", bom.name, "docstatus", 1)
 
+	def test_submitted_tracking_bom_by_a_sibling_still_offers_the_button(self):
+		"""A sibling PMO's Serial Number Creator submitted the shared Tracking BOM; this
+		PMO's piece is not made, so it can still request material."""
+		self._submit_tracking_bom()
+
 		pmo = self.pmo()
 		pmo.run_method("onload")
-		self.assertFalse(pmo.get_onload().get("can_create_material_request"))
-		with self.assertRaises(frappe.ValidationError) as caught:
-			create_pmo_material_request(self.pmo_name)
-		self.assertIn("already manufactured", str(caught.exception))
+		self.assertTrue(pmo.get_onload().get("can_create_material_request"))
+		check_pmo_piece_not_made(pmo)
+
+	def test_submitted_tracking_bom_with_own_serial_number_creator_is_left_alone(self):
+		"""This PMO's own Serial Number Creator is submitted: the piece is made, so no
+		button and nothing requested."""
+		self._submit_tracking_bom()
+
+		with patch(
+			f"{PMO_MODULE}.submitted_serial_number_creator", return_value="SNC-TEST"
+		):
+			pmo = self.pmo()
+			pmo.run_method("onload")
+			self.assertFalse(pmo.get_onload().get("can_create_material_request"))
+			with self.assertRaises(frappe.ValidationError) as caught:
+				create_pmo_material_request(self.pmo_name)
+		self.assertIn("SNC-TEST is already submitted", str(caught.exception))
 
 
 class TestPMOMaterialRequestEdgeCases(UnitTestCase):
