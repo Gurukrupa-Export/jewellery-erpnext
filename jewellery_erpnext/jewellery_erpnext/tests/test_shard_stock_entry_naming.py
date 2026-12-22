@@ -1236,12 +1236,20 @@ class TestRealDocumentNamingRule(IntegrationTestCase):
 
 	def test_naming_actually_uses_the_rule_and_increments_its_counter(self):
 		rule = self._rule(self.TYPE_A, "ZZA-SE-MINT-.YY.-")
+
 		# Wherever the installed frappe keeps the count: the rule's own row before 16.68, the
-		# tabSeries row of the resolved prefix (ZZA-SE-MINT-26-) from 16.68.
-		before = shard_mod.effective_rule_counter(rule)
+		# tabSeries row of the resolved prefix (ZZA-SE-MINT-26-) from 16.68. The row is re-read
+		# each time: before 16.68 frappe bumps `counter` with db.set_value, not on `rule`.
+		def count():
+			fresh = frappe.db.get_value(
+				"Document Naming Rule", rule.name, ["prefix", "counter"], as_dict=True
+			)
+			return shard_mod.effective_rule_counter(fresh)
+
+		before = count()
 		doc = self._stub(self.TYPE_A)
 		set_new_name(doc)
-		after = shard_mod.effective_rule_counter(rule)
+		after = count()
 		self.assertTrue(
 			doc.name.startswith("ZZA-SE-MINT-"), f"unexpected name {doc.name!r}"
 		)
