@@ -193,7 +193,7 @@
    "options": "Main Slip"
   },
   {
-   "depends_on": "eval:in_list([\"Material Receive (WORK ORDER)\",\"Material Transfer to Department\"], doc.stock_entry_type)",
+   "depends_on": "eval:in_list([\"Material Receive (WORK ORDER)\",\"Material Transfer to Department\",\"Process Loss\"], doc.stock_entry_type)",
    "dt": "Stock Entry",
    "fieldname": "employee",
    "fieldtype": "Link",
@@ -201,6 +201,19 @@
    "label": "Source Employee",
    "module": "Jewellery Erpnext",
    "options": "Employee"
+  },
+  {
+   "depends_on": "eval:doc.custom_loss_type",
+   "description": "Set by Book Loss of Diamond/Gemstone on a Manufacturing Operation.",
+   "dt": "Stock Entry",
+   "fieldname": "custom_loss_type",
+   "fieldtype": "Link",
+   "insert_after": "main_slip",
+   "label": "Loss Type",
+   "module": "Jewellery Erpnext",
+   "no_copy": 1,
+   "options": "Loss Type",
+   "read_only": 1
   },
   {
    "allow_on_submit": 1,
