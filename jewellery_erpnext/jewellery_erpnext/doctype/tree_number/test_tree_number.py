@@ -96,7 +96,7 @@ def _received(mwo, eir, on, gross=2.5):
 		"manufacturing_work_order": mwo,
 		"receive_eir": eir,
 		"received_on": on,
-		"received_gross_wt": gross,
+		"received_gross_wt_with_finding": gross,
 	}
 
 
@@ -131,7 +131,7 @@ class TestTreeWorkOrderSummary(unittest.TestCase):
 			[("MWO-2", "Pending"), ("MWO-3", "Pending"), ("MWO-1", "Received")],
 		)
 		self.assertIsNone(summary["work_orders"][0]["receive_eir"])
-		self.assertIsNone(summary["work_orders"][0]["received_gross_wt"])
+		self.assertIsNone(summary["work_orders"][0]["received_gross_wt_with_finding"])
 
 	def test_nothing_received(self):
 		summary = build_work_order_summary(_issued("MWO-1"), [])
@@ -147,7 +147,7 @@ class TestTreeWorkOrderSummary(unittest.TestCase):
 		)
 		self.assertEqual(self._counts(summary), (1, 1, 0))
 		self.assertEqual(summary["work_orders"][0]["receive_eir"], "EIR-R1")
-		self.assertEqual(summary["work_orders"][0]["received_gross_wt"], 3.2)
+		self.assertEqual(summary["work_orders"][0]["received_gross_wt_with_finding"], 3.2)
 
 	def test_receive_for_a_work_order_not_issued_is_ignored(self):
 		summary = build_work_order_summary(
@@ -212,6 +212,19 @@ class TestTreeWorkOrderSummary(unittest.TestCase):
 			"eir.docstatus = 1",
 		):
 			self.assertIn(clause, query)
+
+	def test_receive_reader_adds_the_finding_weights_to_the_received_gross_wt(self):
+		# Summed from the parts, not read from the stored field, so a Receive submitted before
+		# received_gross_wt_with_finding existed shows the same total.
+		sql, _result = self._sql_call(
+			tree_number_module._tree_receive_rows, "TR-1", "Casting", ["MWO-1"]
+		)
+		query = " ".join(sql.call_args.args[0].split())
+		self.assertIn(
+			"ROUND( IFNULL(eiro.received_gross_wt, 0) + IFNULL(eiro.finding_wt1, 0) "
+			"+ IFNULL(eiro.finding_wt2, 0), 3 ) AS received_gross_wt_with_finding",
+			query,
+		)
 
 	def _fake_tree(self):
 		tree = MagicMock()
