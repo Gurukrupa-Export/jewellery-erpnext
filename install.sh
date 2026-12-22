@@ -140,26 +140,6 @@ bench --site test_site install-app india_compliance
 bench --site test_site install-app lending
 bench --site test_site install-app wiki
 bench --site test_site install-app telephony
-
-# frappe 16.68 made Tag.color a standard field, but helpdesk main's after_install still adds a
-# "color" Custom Field to Tag, so the install stops with "A field with the name color already
-# exists in Tag". Skip every helpdesk custom field that frappe already ships as a standard field.
-cat >> apps/helpdesk/helpdesk/setup/install.py <<'PY'
-
-
-# Added by jewellery_erpnext CI (install.sh).
-_ci_get_custom_fields = get_custom_fields
-
-
-def get_custom_fields():
-	fields = _ci_get_custom_fields()
-	for doctype, dfs in fields.items():
-		standard = {
-			df.fieldname for df in frappe.get_meta(doctype).fields if not df.get("is_custom_field")
-		}
-		fields[doctype] = [df for df in dfs if df.get("fieldname") not in standard]
-	return fields
-PY
 bench --site test_site install-app helpdesk
 
 bench --site test_site install-app jewellery_erpnext
