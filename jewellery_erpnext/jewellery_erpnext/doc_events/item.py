@@ -10,7 +10,7 @@ def before_validate(self, method):
 	add_item_attributes(self)
 	# Here, not before_insert: Before Insert Server Scripts (e.g. "GK Item 1") run
 	# after app hooks and can still switch the item to non-stock.
-	set_batch_and_serial_no(self)
+	clear_serial_no_on_new_non_stock_item(self)
 
 
 def validate(self, method):
@@ -574,25 +574,15 @@ def before_insert(self, method):
 					self.serial_no_series = group_abbr[0][0] + f"{sequence:05}"
 
 
-def set_batch_and_serial_no(self):
-	"""New stock items: whole-piece (Nos) items track serial numbers only, all others batches only.
+def clear_serial_no_on_new_non_stock_item(self):
+	"""Undo the Item form's Has Serial No tick (item.js) when the item ends up non-stock.
 
-	Never both: the finished-goods manufacturing entry posts a serial number and no
-	batch, and ERPNext counts one serial number as one unit, so 10.5 g cannot be serialised.
+	The form ticks Has Serial No on a new Nos stock item, and a Before Insert Server
+	Script (e.g. "GK Item 1" for "- T" templates) can then make it non-stock, which
+	ERPNext rejects. Batch and serial flags are only auto-set in the form, so items
+	created from code (BOM, PMO, SNC, loss items, sync, import) are unchanged.
 	"""
-	if not self.is_new():
-		return
-	if self.is_stock_item:
-		# A group rule in before_insert (V-group, consumables), the template or the
-		# creator already chose: keep it, e.g. a Nos consumable with a batch series.
-		if self.has_batch_no or self.has_serial_no:
-			return
-		if self.stock_uom == "Nos":
-			self.has_serial_no = 1
-		else:
-			self.has_batch_no = 1
-	elif not self.is_fixed_asset:
-		# Undo the form's tick when a Server Script made the item non-stock (e.g. "- T" templates).
+	if self.is_new() and not self.is_stock_item and not self.is_fixed_asset:
 		self.has_serial_no = 0
 
 
