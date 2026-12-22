@@ -2722,7 +2722,7 @@ def validate_snc(self):
 	status = "Active" if self.docstatus == 2 else "Reserved"
 	set_value_for_names("Serial No", serial_nos, {"status": status})
 
-			# frappe.enqueue(enqueue_submit_bom, job_name="Submitting SO BOM", bom=row.bom)
+	# frappe.enqueue(enqueue_submit_bom, job_name="Submitting SO BOM", bom=row.bom)
 
 
 # def enqueue_submit_bom(bom):
