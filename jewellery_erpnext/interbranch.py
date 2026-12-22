@@ -1,6 +1,7 @@
 import json
 
 import frappe
+from frappe import _
 from frappe.utils import flt, get_link_to_form, nowdate
 from pypika import Order
 
@@ -52,7 +53,11 @@ def create_inter_branch_journal_entries(args, reconcile_type):
 		res.append(jv.name)
 
 	if reconcile_type == "Supplier Payment":
-		frappe.msgprint(f"Supplier Payment Inter Branch JVs created: {', '.join(res)}")
+		frappe.msgprint(
+			_("Supplier Payment Inter Branch JVs created: {0}").format(
+				frappe.utils.escape_html(", ".join(res))
+			)
+		)
 		return res
 
 	# Enqueue reconciliation
@@ -330,7 +335,9 @@ def validate_allocated_amount(jv_data, reconcile_type):
 	)
 	if not jv_data.allocated_amount:
 		frappe.throw(
-			f"Allocated amount must be greater than zero for <b>{msg_value}<b>"
+			_("Allocated amount must be greater than zero for {0}").format(
+				frappe.bold(frappe.utils.escape_html(msg_value or ""))
+			)
 		)
 
 	if reconcile_type in [

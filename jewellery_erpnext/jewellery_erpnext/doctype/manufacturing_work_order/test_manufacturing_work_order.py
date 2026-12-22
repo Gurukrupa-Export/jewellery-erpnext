@@ -820,9 +820,12 @@ class TestCancelSplitBlockingStockEntries(UnitTestCase):
 			patch.object(mwo_mod.frappe, "log_error") as log_error,
 			patch.object(mwo_mod, "_report_split_cancel") as report,
 		):
+			previous_user = frappe.session.user
 			mwo_mod._cancel_split_blocking_stock_entries(
 				"MWO-1", "planner@example.com", reopen=reopen
 			)
+		# The job hands the session back to whoever ran it, whatever happened inside.
+		self.assertEqual(calls.pop(), ("user", previous_user))
 		return calls, report, log_error
 
 	def test_job_runs_as_the_requester_and_reopens_before_cancelling(self):
