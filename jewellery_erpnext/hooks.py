@@ -358,6 +358,9 @@ doc_events = {
 			"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.validate_work_order_transfer_destination",
 			# Manual WORK ORDER transfer: department RM source and status-driven target are fixed.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.wo_transfer_warehouse.validate_transfer_warehouses",
+			# The one case of the above a System Manager or a user with no Employee is held to as well:
+			# an operation issued to a worker takes material only into that worker's Manufacturing warehouse.
+			"jewellery_erpnext.jewellery_erpnext.doc_events.wo_transfer_warehouse.validate_wip_operation_target",
 			# F5: a consuming row must draw the owner's material its PMO was placed on. At
 			# `validate` because before_validate's update_batches has by then allocated the
 			# batches this reads, and because the original on_submit wiring only complained

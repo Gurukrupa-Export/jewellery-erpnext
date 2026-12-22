@@ -232,6 +232,85 @@ def validate_transfer_warehouses(doc, method=None):
 			)
 
 
+def validate_wip_operation_target(doc, method=None):
+	"""Once an operation is issued to a worker, a manual WORK ORDER transfer goes to that worker.
+
+	``validate_transfer_warehouses`` already holds a person with an Employee record to this, but it
+	stands aside for System Managers (editable warehouses, #1691) and for users with no Employee.
+	MAT-STE-76267 (gkexport-dummy-v16, 21 Dec 2026) was drafted to Waxing WO while MOP-2612-TI4DMX was
+	Not Started, the MOP was then issued to a worker, and a System Manager submitted the draft
+	14 s later: 2 g landed in the department while the worker held the operation, and the Employee
+	IR Receive moved nothing. Only this one case is closed for everyone; the rest of #1691 stays.
+
+	Judged on the row's target itself (owned by the operation's employee, Manufacturing type), so a
+	worker with no or several Manufacturing warehouses is not blocked by configuration alone. Runs at
+	``validate``, so a draft saved before the issue is re-read against the operation at submit.
+	Cascades (Employee IR receive injection, Material Request builder, SNC, settle, EOD) are not
+	direct saves and are not judged: #1573 lets those book a WIP operation's metal to the department.
+	"""
+	if doc.get("stock_entry_type") != SE_TYPE or not _is_direct_user_save(doc):
+		return
+
+	mops = _mops(doc)
+	rows = [
+		(row, mop)
+		for row in doc.get("items") or ()
+		if row.get("t_warehouse")
+		and (mop := mops.get(_row_mop(doc, row)))
+		and mop.status == "WIP"
+		and mop.employee
+	]
+	if not rows:
+		return
+
+	warehouses = {
+		cstr(w.name).casefold(): w
+		for w in frappe.get_all(
+			"Warehouse",
+			filters={"name": ("in", list({row.t_warehouse for row, _mop in rows}))},
+			fields=["name", "employee", "warehouse_type"],
+		)
+	}
+	problems = []
+	for row, mop in rows:
+		target = (
+			warehouses.get(cstr(row.t_warehouse).strip().casefold()) or frappe._dict()
+		)
+		if target.employee == mop.employee and target.warehouse_type == "Manufacturing":
+			continue
+		expected = frappe.get_all(
+			"Warehouse",
+			filters={
+				"employee": mop.employee,
+				"warehouse_type": "Manufacturing",
+				"disabled": 0,
+			},
+			pluck="name",
+			order_by="name",
+		)
+		send_to = (
+			frappe.bold(expected[0])
+			if len(expected) == 1
+			else _("the Manufacturing warehouse of {0}").format(
+				frappe.bold(mop.employee)
+			)
+		)
+		problems.append(
+			_(
+				"Row #{0}: Manufacturing Operation {1} is now issued to {2}; send the material to {3}, not {4}."
+			).format(
+				row.idx,
+				frappe.bold(mop.name),
+				frappe.bold(mop.employee),
+				send_to,
+				frappe.bold(row.t_warehouse),
+			)
+		)
+
+	if problems:
+		frappe.throw("<br>".join(problems), title=_("Operation Issued to a Worker"))
+
+
 def validate_cell_process(doc, method=None):
 	emp = _applies(doc)
 	if not emp or not _is_cell_department(emp.department):
