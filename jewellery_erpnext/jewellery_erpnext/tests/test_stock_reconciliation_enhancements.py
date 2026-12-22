@@ -2284,6 +2284,88 @@ class TestSyncComparisonFromItems(_Base):
 		rows = self._sent("Send For Approval", docstatus=1)
 		self.assertEqual(rows["A"].currenty_qty, 9.0)
 
+	def test_rows_are_numbered_one_to_n_in_their_order(self):
+		# MAT-RECO-2026-00064: the kept rows showed No. 4, 17, 21, 23 after a drop
+		doc = self._doc(
+			[
+				_row(item_code="A", qty=1),
+				_row(item_code="B", qty=1),
+				_row(item_code="C", qty=1),
+				_row(item_code="D", qty=1),
+				_row(item_code="NEW", qty=1),
+			],
+			[
+				_row(idx=1, item_code="GONE", qty=0.0, currenty_qty=3.0),
+				_row(idx=4, item_code="A", qty=1.0),
+				_row(idx=17, item_code="B", qty=1.0),
+				_row(idx=21, item_code="C", qty=1.0),
+				_row(idx=23, item_code="D", qty=1.0),
+			],
+		)
+		sr.sync_comparison_from_items(doc)
+		self.assertEqual(
+			[(r.idx, r.item_code) for r in doc.custom_stock_comparison],
+			[(1, "A"), (2, "B"), (3, "C"), (4, "D"), (5, "NEW")],
+		)
+
+	def test_a_numbered_table_is_left_as_it_is(self):
+		# saved rows (not dicts, like a Document's children)
+		rows = [_Doc(idx=1, item_code="A", qty=1.0), _Doc(idx=2, item_code="B", qty=2.0)]
+		doc = self._doc([_row(item_code="A", qty=1), _row(item_code="B", qty=2)], rows)
+		doc.set = lambda *args: self.fail("an unchanged table is not set again")
+		sr.sync_comparison_from_items(doc)
+		self.assertIs(doc.custom_stock_comparison, rows)
+		self.assertEqual([r.idx for r in rows], [1, 2])
+
+
+class TestRenumberStockComparisonPatch(_Base):
+	"""Stored Stock Comparison rows get 1..n again, in their stored order."""
+
+	def test_renumbers_only_stock_reconciliation_comparison_rows(self):
+		from jewellery_erpnext.patches import renumber_stock_comparison_rows as patch_
+
+		calls = []
+		self.stack.enter_context(
+			patch.object(
+				patch_.frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda table: True,
+					sql=lambda query, values=None: calls.append((query, values)),
+				),
+			)
+		)
+		patch_.execute()
+		((query, values),) = calls
+		self.assertEqual(
+			values, {"parent": "Stock Reconciliation", "field": "custom_stock_comparison"}
+		)
+		self.assertIn("update `tabStock Comparison` sc", query)
+		self.assertIn("partition by parent order by idx, creation, name", query)
+		self.assertIn("where sc.idx <> numbered.new_idx", query)  # only changed rows
+		self.assertNotIn("modified", query)
+
+	def test_skipped_without_the_table(self):
+		from jewellery_erpnext.patches import renumber_stock_comparison_rows as patch_
+
+		self.stack.enter_context(
+			patch.object(
+				patch_.frappe,
+				"db",
+				SimpleNamespace(
+					table_exists=lambda table: False,
+					sql=lambda *a, **k: self.fail("no table, no query"),
+				),
+			)
+		)
+		patch_.execute()
+
+	def test_registered_before_the_last_patch(self):
+		post = _app_file("patches.txt").split("[post_model_sync]", 1)[1].splitlines()
+		names = [line.split(" ", 1)[0] for line in post if line.strip()]
+		self.assertIn("jewellery_erpnext.patches.renumber_stock_comparison_rows", names)
+		self.assertEqual(names[-1], "jewellery_erpnext.patches.ensure_read_path_indexes")
+
 
 class _KeyedGetAll:
 	"""frappe.get_all stub answering only the given doctypes; everything else (translations)
