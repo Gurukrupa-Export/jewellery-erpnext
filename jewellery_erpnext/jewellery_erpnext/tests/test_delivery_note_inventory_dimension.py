@@ -71,8 +71,37 @@ class TestSetRowInventoryDimension(IntegrationTestCase):
 
 	def test_other_sales_type_is_left_alone(self):
 		row = _row(inventory_type="Customer Goods", customer="X")
-		_run(_dn("Hybrid", [row]))
+		_run(_dn("Material", [row]))
 		self.assertEqual((row.inventory_type, row.customer), ("Customer Goods", "X"))
+
+	def test_hybrid_piece_is_regular_stock_without_a_customer(self):
+		row = _row(
+			item_code="MA04705-001",
+			inventory_type="Customer Goods",
+			customer="GJCU0009",
+		)
+		_run(_dn("Hybrid", [row]))
+		self.assertEqual(row.inventory_type, "Regular Stock")
+		self.assertIsNone(row.customer)
+
+	def test_hybrid_subcontracting_charges_is_customer_goods_with_the_note_customer(
+		self,
+	):
+		row = _row(item_code="Subcontracting Charges", inventory_type="Regular Stock")
+		_run(_dn("Hybrid", [row]))
+		self.assertEqual(row.inventory_type, "Customer Goods")
+		self.assertEqual(row.customer, "GJCU0009")
+
+	def test_hybrid_mixed_rows_each_get_their_own_lane(self):
+		piece = _row(item_code="MA04705-001")
+		charge = _row(item_code="Subcontracting Charges")
+		_run(_dn("Hybrid", [piece, charge]))
+		self.assertEqual(
+			(piece.inventory_type, piece.customer), ("Regular Stock", None)
+		)
+		self.assertEqual(
+			(charge.inventory_type, charge.customer), ("Customer Goods", "GJCU0009")
+		)
 
 	def test_no_sales_type_is_left_alone(self):
 		row = _row(inventory_type="Regular Stock")
@@ -153,7 +182,7 @@ class TestValidateSerialLane(IntegrationTestCase):
 
 	def test_other_sales_type_is_not_checked(self):
 		_check(
-			_dn("Hybrid", [_serial_row(1, "S1")]),
+			_dn("Material", [_serial_row(1, "S1")]),
 			{("ITEM-1", "S1"): ("Customer Goods", "X")},
 		)
 
@@ -169,3 +198,14 @@ class TestValidateSerialLane(IntegrationTestCase):
 		with self.assertRaises(frappe.ValidationError) as ctx:
 			_check(_dn("Outwork", rows), lanes)
 		self.assertIn("2 more", str(ctx.exception))
+
+	def test_hybrid_piece_in_stock_as_regular_stock_passes(self):
+		doc = _dn("Hybrid", [_serial_row(1, "S1", item_code="MA04705-001")])
+		_check(doc, {("MA04705-001", "S1"): ("Regular Stock", None)})
+
+	def test_hybrid_piece_in_stock_as_customer_goods_is_refused(self):
+		doc = _dn("Hybrid", [_serial_row(1, "S1", item_code="MA04705-001")])
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			_check(doc, {("MA04705-001", "S1"): ("Customer Goods", "GJCU0009")})
+		self.assertIn("Row 1", str(ctx.exception))
+		self.assertIn("Customer Goods (GJCU0009)", str(ctx.exception))
