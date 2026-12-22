@@ -1788,18 +1788,18 @@ def convert_metal_purity(from_item: dict, to_item: dict, s_warehouse, t_warehous
 @frappe.whitelist()
 def make_mr_on_return(source_name, target_doc=None):
 	def set_missing_values(source, target):
-		itm_batch = []
-		dict = {}
-		for i in source.items:
-			dict.update(
-				{
-					"item": i.item_code,
-					"batch": i.batch_no,
-					"serial": i.serial_no,
-					"idx": i.idx,
-				}
-			)
-			itm_batch.append(dict)
+		# One NEW dict per source row. This used to update and append a single shared
+		# dict (named `dict`, shadowing the builtin), so every entry carried the LAST
+		# row's values and only that row's batch/serial reached the Material Request.
+		itm_batch = [
+			{
+				"item": i.item_code,
+				"batch": i.batch_no,
+				"serial": i.serial_no,
+				"idx": i.idx,
+			}
+			for i in source.items
+		]
 
 		for itm in target.items:
 			for b in itm_batch:

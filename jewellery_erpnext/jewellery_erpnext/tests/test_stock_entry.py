@@ -2993,6 +2993,30 @@ class TestMakeMrOnReturn(_StockEntryTestCase):
 		self.assertEqual(res.items[0].custom_serial_no, "S-1")
 		res.set_missing_values.assert_called_once()
 
+	def test_set_missing_values_copies_every_rows_own_batch_and_serial(self):
+		"""Each MR row gets ITS source row's batch/serial, not the last row's."""
+		source = _Doc(
+			stock_entry_type="Other",
+			items=[
+				_Row(item_code="ITM-1", batch_no="B-1", serial_no="S-1", idx=1),
+				_Row(item_code="ITM-2", batch_no="B-2", serial_no="S-2", idx=2),
+				_Row(item_code="ITM-1", batch_no="B-3", serial_no="S-3", idx=3),
+			],
+		)
+		target = _Doc(
+			items=[
+				_Row(item_code="ITM-1", idx=1),
+				_Row(item_code="ITM-2", idx=2),
+				_Row(item_code="ITM-1", idx=3),
+			]
+		)
+		target.set_missing_values = MagicMock()
+		res, _ = self._run(source, target)
+		self.assertEqual(
+			[(r.custom_batch_no, r.custom_serial_no) for r in res.items],
+			[("B-1", "S-1"), ("B-2", "S-2"), ("B-3", "S-3")],
+		)
+
 	def test_update_item(self):
 		source = _Doc(stock_entry_type="Other", items=[])
 		target = _Doc(items=[])
