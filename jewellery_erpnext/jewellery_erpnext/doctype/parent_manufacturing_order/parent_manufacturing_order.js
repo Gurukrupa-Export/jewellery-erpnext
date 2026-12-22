@@ -152,7 +152,7 @@ frappe.ui.form.on("Parent Manufacturing Order", {
 		if (frm.doc.docstatus == 1 && frappe.user.has_role("System Manager")) {
 			frm.page.add_menu_item(__("Hybrid Cancel"), () => confirm_cancel_all_linked(frm));
 		}
-		// Set by the server's onload: submitted, not on Hold or Closed, Tracking BOM in draft,
+		// Set by the server's onload: submitted, not on Hold or Closed, its own piece not yet made,
 		// and the user is a System Manager (or Administrator). The server checks the role again.
 		if (frm.doc.docstatus == 1 && frm.doc.__onload?.can_create_material_request) {
 			frm.add_custom_button(__("Create Material Request"), () =>
