@@ -136,18 +136,29 @@ class TestSalesOrder(IntegrationTestCase):
 			type("I", (), {"serial_no": "SRL-B", "bom": "BOM-B"})(),
 		]
 
+		def assert_one_update(setv, status):
+			# One UPDATE for all serials, not one per row.
+			setv.assert_called_once()
+			doctype, names, values = setv.call_args.args
+			self.assertEqual((doctype, values), ("Serial No", {"status": status}))
+			self.assertCountEqual(names, ["SRL-A", "SRL-B"])
+
 		with patch(
-			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.frappe.db.set_value"
+			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.set_value_for_names"
 		) as setv:
 			so.docstatus = 0
 			so_events.validate_snc(so)
-			setv.assert_any_call("Serial No", "SRL-A", "status", "Reserved")
-			setv.assert_any_call("Serial No", "SRL-B", "status", "Reserved")
+			assert_one_update(setv, "Reserved")
 
+			setv.reset_mock()
 			so.docstatus = 2
 			so_events.validate_snc(so)
-			setv.assert_any_call("Serial No", "SRL-A", "status", "Active")
-			setv.assert_any_call("Serial No", "SRL-B", "status", "Active")
+			assert_one_update(setv, "Active")
+
+			setv.reset_mock()
+			so.items = [type("I", (), {"serial_no": None, "bom": "BOM-C"})()]
+			so_events.validate_snc(so)
+			setv.assert_not_called()
 
 	def test_validate_quotation_item_copies_from_quotation_when_empty(self):
 		from jewellery_erpnext.jewellery_erpnext.doc_events import (
@@ -304,3 +315,56 @@ def create_quotation(self):
 	quotation.reload()
 
 	apply_workflow(quotation, "Submit")
+
+
+class TestSetValueForNames(IntegrationTestCase):
+	"""``jewellery_erpnext.utils.set_value_for_names``: one UPDATE, per-name cache clears."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def test_one_update_and_a_cache_clear_per_name_only(self):
+		from jewellery_erpnext import utils
+
+		with patch.object(utils.frappe.db, "sql") as sql, patch.object(
+			utils.frappe, "clear_document_cache"
+		) as clear, patch.object(utils.frappe.cache, "delete_keys") as delete_keys:
+			utils.set_value_for_names(
+				"Serial No", ["SRL-A", "SRL-B", "SRL-A", None], {"status": "Reserved"}
+			)
+		sql.assert_called_once()
+		statement = str(sql.call_args.args[0])
+		self.assertIn("UPDATE `tabSerial No`", statement)
+		for column in ("`status`", "`modified`", "`modified_by`"):
+			self.assertIn(column, statement)
+		# Duplicates and blanks dropped; only these documents' cache is cleared --
+		# never the whole doctype (a Redis KEYS scan over the entire cache).
+		self.assertEqual(
+			clear.call_args_list,
+			[(("Serial No", "SRL-A"),), (("Serial No", "SRL-B"),)],
+		)
+		delete_keys.assert_not_called()
+
+	def test_update_modified_false_leaves_the_timestamp(self):
+		from jewellery_erpnext import utils
+
+		with patch.object(utils.frappe.db, "sql") as sql, patch.object(
+			utils.frappe, "clear_document_cache"
+		):
+			utils.set_value_for_names(
+				"Serial No", ["SRL-A"], {"status": "Active"}, update_modified=False
+			)
+		statement = str(sql.call_args.args[0])
+		self.assertNotIn("`modified`", statement)
+
+	def test_no_names_does_nothing(self):
+		from jewellery_erpnext import utils
+
+		with patch.object(utils.frappe.db, "sql") as sql, patch.object(
+			utils.frappe, "clear_document_cache"
+		) as clear:
+			utils.set_value_for_names("Serial No", [], {"status": "Active"})
+			utils.set_value_for_names("Serial No", [None, ""], {"status": "Active"})
+		sql.assert_not_called()
+		clear.assert_not_called()

@@ -18,6 +18,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
+from jewellery_erpnext.utils import set_value_for_names
 
 # Companies allowed to use Sales Type "Hybrid" (3% on company-owned material +
 # 5% on customer-supplied material within the same BOM). Extend this tuple to
@@ -3336,12 +3337,13 @@ def create_sales_order_bom(self, row, diamond_grade_data):
 
 
 def validate_snc(self):
-	for row in self.items:
-		if row.serial_no:
-			if self.docstatus == 2:
-				frappe.db.set_value("Serial No", row.serial_no, "status", "Active")
-			else:
-				frappe.db.set_value("Serial No", row.serial_no, "status", "Reserved")
+	# One UPDATE for every serial on the order instead of one per row (an order carries
+	# up to ~360). Still a raw write like before: no Serial No hooks run.
+	serial_nos = list({row.serial_no for row in self.items if row.serial_no})
+	if not serial_nos:
+		return
+	status = "Active" if self.docstatus == 2 else "Reserved"
+	set_value_for_names("Serial No", serial_nos, {"status": status})
 
 
 def submit_bom(self):
