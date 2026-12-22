@@ -37,6 +37,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events im
 from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events import (
 	se_utils,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events import (
+	draft_stock_entry_guard as draft_guard,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events import stock_entry as se_events
 
 
@@ -151,80 +154,180 @@ class _StockEntryTestCase(IntegrationTestCase):
 
 # -------------------------------------------------------------------------- validate_ir
 class TestValidateIr(_StockEntryTestCase):
-	def _run(self, se, dept_rows=(), emp_rows=()):
-		def _get_all(doctype, **kwargs):
-			if doctype == "Department IR Operation":
-				return list(dept_rows)
-			if doctype == "Employee IR Operation":
-				return list(emp_rows)
-			return []
-
-		with patch.object(se_events.frappe, "get_all", side_effect=_get_all) as get_all:
-			raised, throw = _capture_throw(se_events.validate_ir, se)
-		return get_all, throw, raised
+	"""The rule against real rows: test_current_operation_guard.TestDraftStockEntryBlocks."""
 
 	def _se(self, **extra):
 		defaults = {
 			"auto_created": 0,
 			"stock_entry_type": "Material Transfer (WORK ORDER)",
 			"manufacturing_work_order": "MWO-1",
+			"items": [],
 		}
 		defaults.update(extra)
 		return _Doc(**defaults)
 
-	def test_draft_department_ir_throws(self):
-		get_all, throw, raised = self._run(self._se(), dept_rows=[{"parent": "IR-1"}])
+	def _run(self, se, dept_rows=(), emp_rows=(), mops=None):
+		def _sql(query, values, as_dict=False):
+			self.queries.append((query, values))
+			rows = dept_rows if "tabDepartment IR" in query else emp_rows
+			return [
+				frappe._dict(
+					name=n,
+					owner="u@example.com",
+					creation=None,
+					manufacturing_work_order="MWO-1",
+				)
+				for n in rows
+			]
+
+		self.queries = []
+		with (
+			patch.object(draft_guard.frappe.db, "sql", side_effect=_sql),
+			patch.object(
+				draft_guard,
+				"bulk_map",
+				return_value={
+					k: frappe._dict(manufacturing_work_order=v)
+					for k, v in (mops or {}).items()
+				},
+			),
+		):
+			return _capture_throw(se_events.validate_ir, se)
+
+	def test_draft_irs_of_both_kinds_are_named(self):
+		raised, throw = self._run(self._se(), dept_rows=["DIR-1"], emp_rows=["EIR-1"])
 		self.assertTrue(raised)
-		msg = throw.call_args[0][0]
-		self.assertIn("MWO-1", msg)
-		self.assertIn("IR-1", msg)
+		for text in ("MWO-1", "DIR-1", "EIR-1"):
+			self.assertIn(text, throw.call_args[0][0])
 
-	def test_draft_employee_ir_throws(self):
-		get_all, throw, raised = self._run(self._se(), emp_rows=[{"parent": "IR-2"}])
+	def test_no_draft_passes_after_reading_both_kinds(self):
+		raised, _throw = self._run(self._se())
+		self.assertFalse(raised)
+		self.assertEqual(len(self.queries), 2)
+		for query, _values in self.queries:
+			self.assertIn("ir.docstatus = 0", query)
+
+	def test_app_made_entry_is_checked_too(self):
+		raised, _throw = self._run(self._se(auto_created=1), emp_rows=["EIR-1"])
 		self.assertTrue(raised)
-		msg = throw.call_args[0][0]
-		self.assertIn("MWO-1", msg)
-		self.assertIn("IR-2", msg)
 
-	def test_no_draft_rows_passes(self):
-		get_all, throw, raised = self._run(self._se())
+	def test_the_operation_alone_finds_the_work_order(self):
+		se = self._se(
+			manufacturing_work_order=None,
+			items=[_Row(manufacturing_operation="MOP-1")],
+		)
+		raised, _throw = self._run(se, emp_rows=["EIR-1"], mops={"MOP-1": "MWO-1"})
+		self.assertTrue(raised)
+		self.assertEqual(self.queries[0][1]["mwos"], ["MWO-1"])
+
+	def test_exempt_and_unrelated_entries_read_nothing(self):
+		for se in (
+			self._se(custom_eod_sync_source="MOP EOD Sync"),
+			self._se(auto_created=1, employee_ir="EIR-9"),
+			self._se(auto_created=1, department_ir="DIR-9"),
+			self._se(manufacturing_work_order=None),
+		):
+			raised, _throw = self._run(se, dept_rows=["DIR-1"], emp_rows=["EIR-1"])
+			self.assertFalse(raised)
+			self.assertEqual(self.queries, [])
+
+
+# -------------------------------------------------------------- validate_mop_is_current
+class TestValidateMopIsCurrent(_StockEntryTestCase):
+	def _run(self, se, mops=None, mwos=None):
+		maps = {
+			"Manufacturing Operation": mops or {},
+			"Manufacturing Work Order": mwos or {},
+		}
+		with patch.object(
+			se_events,
+			"bulk_map",
+			side_effect=lambda doctype, names, fields: maps[doctype],
+		) as bulk_map:
+			raised, throw = _capture_throw(se_events.validate_mop_is_current, se)
+		return bulk_map, throw, raised
+
+	def _se(self, *mops, **extra):
+		rows = [_Row(idx=i, manufacturing_operation=m) for i, m in enumerate(mops, 1)]
+		return _Doc(auto_created=extra.get("auto_created", 0), items=rows)
+
+	def _mop(self, status="WIP", mwo="MWO-1"):
+		return frappe._dict(status=status, manufacturing_work_order=mwo)
+
+	def _mwo(self, current):
+		return {"MWO-1": frappe._dict(manufacturing_operation=current)}
+
+	def test_current_active_mop_passes(self):
+		_bm, _throw, raised = self._run(
+			self._se("MOP-2"), mops={"MOP-2": self._mop()}, mwos=self._mwo("MOP-2")
+		)
 		self.assertFalse(raised)
-		# both Department and Employee lookups were issued
-		self.assertEqual(get_all.call_count, 2)
 
-	def test_queries_only_draft_ir(self):
-		# Non-draft IRs are excluded by the query filter, not inspected post-hoc:
-		# both lookups must carry docstatus=0.
-		get_all, _throw, raised = self._run(self._se())
-		self.assertFalse(raised)
-		self.assertEqual(get_all.call_count, 2)
-		for call in get_all.call_args_list:
-			self.assertEqual(call.kwargs["filters"]["docstatus"], 0)
-
-	def test_throws_on_any_returned_row_trusts_filter(self):
-		# The hook never re-inspects docstatus: draft-exclusion is entirely the
-		# query filter's job (asserted in test_queries_only_draft_ir). A row that
-		# slips past the filter blocks regardless of its docstatus.
-		_get_all, throw, raised = self._run(
-			self._se(), dept_rows=[{"parent": "IR-1", "docstatus": 1}]
+	def test_superseded_mop_throws_naming_current(self):
+		# MAT-STE-48359: the receive finished MOP-1 and repointed the MWO at MOP-2
+		# before the draft Stock Entry against MOP-1 was submitted.
+		_bm, throw, raised = self._run(
+			self._se("MOP-1"),
+			mops={"MOP-1": self._mop(status="Finished")},
+			mwos=self._mwo("MOP-2"),
 		)
 		self.assertTrue(raised)
-		self.assertIn("IR-1", throw.call_args[0][0])
+		msg = throw.call_args[0][0]
+		self.assertIn("MOP-1", msg)
+		self.assertIn("MOP-2", msg)
+		self.assertIn("MWO-1", msg)
+
+	def test_superseded_but_not_finished_throws(self):
+		# A forked twin MOP the MWO no longer points at is just as stranded.
+		_bm, throw, raised = self._run(
+			self._se("MOP-1"), mops={"MOP-1": self._mop()}, mwos=self._mwo("MOP-2")
+		)
+		self.assertTrue(raised)
+		self.assertIn("MOP-2", throw.call_args[0][0])
+
+	def test_finished_current_mop_throws(self):
+		_bm, throw, raised = self._run(
+			self._se("MOP-2"),
+			mops={"MOP-2": self._mop(status="Finished")},
+			mwos=self._mwo("MOP-2"),
+		)
+		self.assertTrue(raised)
+		msg = throw.call_args[0][0]
+		self.assertIn("MOP-2", msg)
+		self.assertIn("Finished", msg)
+
+	def test_finished_mop_without_pointer_throws(self):
+		_bm, _throw, raised = self._run(
+			self._se("MOP-1"), mops={"MOP-1": self._mop(status="Finished")}
+		)
+		self.assertTrue(raised)
+
+	def test_active_mop_without_pointer_passes(self):
+		_bm, _throw, raised = self._run(self._se("MOP-1"), mops={"MOP-1": self._mop()})
+		self.assertFalse(raised)
+
+	def test_throw_names_offending_row(self):
+		_bm, throw, raised = self._run(
+			self._se("MOP-2", "MOP-1"),
+			mops={"MOP-2": self._mop(), "MOP-1": self._mop(status="Finished")},
+			mwos=self._mwo("MOP-2"),
+		)
+		self.assertTrue(raised)
+		self.assertIn("Row #2", throw.call_args[0][0])
+
+	def test_unknown_mop_skipped(self):
+		_bm, _throw, raised = self._run(self._se("MOP-X"))
+		self.assertFalse(raised)
 
 	def test_auto_created_skips_queries(self):
-		get_all, _throw, raised = self._run(self._se(auto_created=1))
+		bulk_map, _throw, raised = self._run(self._se("MOP-1", auto_created=1))
 		self.assertFalse(raised)
-		get_all.assert_not_called()
+		bulk_map.assert_not_called()
 
-	def test_non_work_order_type_skips_queries(self):
-		get_all, _throw, raised = self._run(self._se(stock_entry_type="Material Issue"))
+	def test_rows_without_mop_skip_queries(self):
+		bulk_map, _throw, raised = self._run(self._se(None))
 		self.assertFalse(raised)
-		get_all.assert_not_called()
-
-	def test_missing_work_order_skips_queries(self):
-		get_all, _throw, raised = self._run(self._se(manufacturing_work_order=None))
-		self.assertFalse(raised)
-		get_all.assert_not_called()
+		bulk_map.assert_not_called()
 
 
 # ------------------------------------------------- validate_material_request_warehouses

@@ -11,6 +11,9 @@ from frappe.query_builder import CustomFunction
 from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import cint, flt, get_datetime
 
+from jewellery_erpnext.jewellery_erpnext.doc_events.draft_stock_entry_guard import (
+	refuse_while_stock_entry_draft,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
 	block_closed_mwo_operations,
 	without_closed_mwo_operations,
@@ -31,6 +34,8 @@ from jewellery_erpnext.utils import is_mwo_refined, set_values_in_bulk
 
 class DepartmentIR(Document):
 	def before_validate(self):
+		# On submit too, not only while the document is a draft.
+		refuse_while_stock_entry_draft(self, "department_ir_operation")
 		if self.docstatus != 1:
 			if self.company != frappe.db.get_value(
 				"Department", self.current_department, "company"
