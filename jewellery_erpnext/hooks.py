@@ -8,7 +8,10 @@ app_email = "nirali@ascratech.com"
 app_license = "MIT"
 
 app_include_css = "/assets/jewellery_erpnext/css/jewellery.css"
-app_include_js = "/assets/jewellery_erpnext/js/override/custom_multi_select_dialog.js"
+app_include_js = [
+	"/assets/jewellery_erpnext/js/override/custom_multi_select_dialog.js",
+	"/assets/jewellery_erpnext/js/override/slow_network_notice.js",
+]
 # after_migrate = "jewellery_erpnext.migrate.after_migrate"
 
 # Deliberately NOT the line above, which would apply every custom_fields/*.json in the app.
