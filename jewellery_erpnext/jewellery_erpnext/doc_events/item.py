@@ -575,12 +575,17 @@ def before_insert(self, method):
 
 
 def set_batch_and_serial_no(self):
-	"""New stock items track both batch and serial numbers."""
+	"""New stock items track batches; whole-piece (Nos) items also track serial numbers.
+
+	Weight-based items (Gram, Carat) are never serialised: ERPNext counts one serial
+	number as one unit, so 10.5 g could not be posted.
+	"""
 	if not self.is_new():
 		return
 	if self.is_stock_item:
 		self.has_batch_no = 1
-		self.has_serial_no = 1
+		if self.stock_uom == "Nos":
+			self.has_serial_no = 1
 	elif not self.is_fixed_asset:
 		# Undo the form's tick when a Server Script made the item non-stock (e.g. "- T" templates).
 		self.has_serial_no = 0

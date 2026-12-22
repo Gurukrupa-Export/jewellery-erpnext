@@ -18,13 +18,17 @@ frappe.ui.form.on("Item", {
 	is_stock_item: function (frm) {
 		set_batch_and_serial_no(frm);
 	},
+	stock_uom: function (frm) {
+		set_batch_and_serial_no(frm);
+	},
 });
 
-// New stock items track both batch and serial numbers (also set server side in before_insert).
+// New stock items track batches; whole-piece (Nos) items also track serial numbers.
+// Also set server side in before_validate (doc_events/item.py).
 function set_batch_and_serial_no(frm) {
 	if (!frm.is_new() || !frm.doc.is_stock_item) return;
 	frm.set_value("has_batch_no", 1);
-	frm.set_value("has_serial_no", 1);
+	frm.set_value("has_serial_no", frm.doc.stock_uom === "Nos" ? 1 : 0);
 }
 
 // Create Variant dialog: hide attribute values blocked by the Not Allowed table
