@@ -8,7 +8,9 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, cstr
 
-from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import refetch_fg_purchase_rate
+from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
+	refetch_fg_purchase_rate,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.purchase_order import (
 	make_subcontracting_order,
 )
@@ -508,10 +510,10 @@ class ManufacturingPlan(Document):
 				item_code = item_row["item_code"]
 				frappe.throw(
 					_(
-						f"Copy BOM Not Found for <b>{item_code}</b>.</br>"
+						"Copy BOM Not Found for <b>{0}</b>.</br>"
 						"Set Copy BOM on the Purchase Order the Quotation was raised against, "
 						"then recreate the Quotation and Sales Order."
-					)
+					).format(item_code)
 				)
 
 		for row in mwo_data:
