@@ -89,7 +89,7 @@ class TestQueueMslTrackingRefresh(_IsolatedCallbacks):
 		"""Inside the business transaction: one callback, no Redis, no recompute."""
 		with patch("frappe.enqueue") as enqueue, patch.object(
 			frappe.cache, "set_value"
-		) as set_value, patch.object(wt, "recalculate_msl_tracking") as recalc:
+		) as set_value, patch.object(wt, "_recalculate_msl_tracking") as recalc:
 			wt.queue_msl_tracking_refresh(WH)
 
 		pending = self._pending()
@@ -248,7 +248,7 @@ class TestRefreshJob(IntegrationTestCase):
 
 		with patch.object(frappe, "cache", cache), patch(
 			"frappe.db.commit", side_effect=lambda *a, **k: calls.append(("commit",))
-		), patch.object(wt, "recalculate_msl_tracking", side_effect=_recalc) as recalc:
+		), patch.object(wt, "_recalculate_msl_tracking", side_effect=_recalc) as recalc:
 			wt.refresh_msl_tracking_job(WH)
 		return recalc, calls, cache, key
 
