@@ -29,6 +29,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.ownership_priority 
 	loss_rank,
 	tiered_allocate,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.draft_stock_entry_guard import (
+	refuse_while_stock_entry_draft,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_closed_guard import (
 	block_closed_mwo_operations,
 	without_closed_mwo_operations,
@@ -200,6 +203,8 @@ class EmployeeIR(Document):
 			self.on_submit_receive()
 
 	def before_validate(self):
+		# First, and on submit too: everything below returns once docstatus is set.
+		refuse_while_stock_entry_draft(self, "employee_ir_operations")
 		if self.docstatus != 0:
 			return
 		warehouse = frappe.db.get_value(
