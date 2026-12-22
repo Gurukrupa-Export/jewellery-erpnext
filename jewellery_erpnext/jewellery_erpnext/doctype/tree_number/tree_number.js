@@ -220,26 +220,21 @@ function render_balance_summary(frm) {
 		})
 		.join("");
 
-	// Fixed column widths (px) instead of Bootstrap's .table width:100%, which spread the leftover
-	// width across every column as empty space. Sized for the longest item code (16 chars,
-	// "M-G-22KT-91.75-Y") and quantities up to "9,999.999"; long headers wrap onto several lines.
+	// width:auto overrides Bootstrap's .table width:100%, which spread the leftover width across
+	// every column as empty space: each column is now as wide as its widest header or value.
+	// nowrap keeps every header and value on one line; the wrapper scrolls on narrow screens.
 	let columns = [
-		[__("Item"), 145, ""],
-		[__("Issued"), 80, "text-right"],
-		[__("Received"), 80, "text-right"],
-		[__("Receive MWO"), 80, "text-right"],
-		[__("Receive unused Material"), 80, "text-right"],
-		[__("Loss"), 80, "text-right"],
-		[__("Pending"), 80, "text-right"],
+		[__("Item"), ""],
+		[__("Issued"), "text-right"],
+		[__("Received"), "text-right"],
+		[__("Receive MWO"), "text-right"],
+		[__("Receive unused Material"), "text-right"],
+		[__("Loss"), "text-right"],
+		[__("Pending"), "text-right"],
 	];
-	let table_width = columns.reduce((total, [, width]) => total + width, 0);
-	let colgroup = columns.map(([, width]) => `<col style="width:${width}px">`).join("");
-	let header = columns
-		.map(([label, , cls]) => `<th class="${cls}" style="white-space:normal">${label}</th>`)
-		.join("");
+	let header = columns.map(([label, cls]) => `<th class="${cls}">${label}</th>`).join("");
 	frm.dashboard.add_section(
-		`<div style="overflow-x:auto"><table class="table table-bordered table-sm" style="table-layout:fixed; width:${table_width}px">
-			<colgroup>${colgroup}</colgroup>
+		`<div style="overflow-x:auto"><table class="table table-bordered table-sm" style="width:auto; white-space:nowrap">
 			<thead><tr>${header}</tr></thead>
 			<tbody>${body}</tbody>
 		</table></div>`,
