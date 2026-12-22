@@ -15,6 +15,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer impor
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	set_bom_item_details,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.making_rate_rule import (
+	metal_uses_rate_per_pc,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
@@ -1259,7 +1262,12 @@ def _process_metal_detail1(self, doc, ctx, cctx):
 				ctx.gold_gst_rate,
 			)
 
-			if doc.metal_and_finding_weight < threshold:
+			# Metal row: the master's threshold < this row's own weight -> Rate per pc (flat),
+			# otherwise Rate per gm x weight. See making_rate_rule.
+			use_rate_per_pc = metal_uses_rate_per_pc(
+				s.quantity, sub_info.get("rate_per_gm_threshold")
+			)
+			if use_rate_per_pc:
 				making_rate = sub_info.get("rate_per_pc", 0)
 				wastage_rate_value = sub_info.get("wastage_per_pcs", 0) / 100.0
 			else:
@@ -1285,9 +1293,7 @@ def _process_metal_detail1(self, doc, ctx, cctx):
 				s.amount = round(s.rate * s.quantity, 2)
 				s.making_rate = making_rate
 				s.making_amount = (
-					s.making_rate
-					if doc.metal_and_finding_weight < threshold
-					else s.making_rate * s.quantity
+					s.making_rate if use_rate_per_pc else s.making_rate * s.quantity
 				)
 				s.wastage_rate = wastage
 				s.wastage_amount = (
