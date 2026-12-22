@@ -8,11 +8,15 @@
 ``Casting KGJPL - 00294 WH - KGJPL``, a karigar's main-slip warehouse, for MOP-2610-ZFL5T8 -- Not
 Started, issued to nobody. It submitted and posted 0.2 g into the karigar's warehouse.
 
-TWO CLASSES
------------
+THREE CLASSES
+-------------
 ``TestDestinationRule`` runs anywhere, on the seedless world of ``tests/_current_operation_fixtures``.
 Operations are issued and received through the REAL Employee IR controllers, and the rule is called
 on in-memory Stock Entries, so it is judged against the operation state those controllers leave.
+
+``TestWipOperationTarget`` covers ``wo_transfer_warehouse.validate_wip_operation_target`` on the same
+world: once an operation is issued to a worker, a person's manual transfer goes only to that worker's
+Manufacturing warehouse, System Managers and users without an Employee included (MAT-STE-76267).
 
 ``TestBackendSubmission`` submits real Stock Entries through the whole hook chain -- ``insert`` and
 ``submit``, no browser handler -- and reads the Stock Ledger back. Stock needs a company with its
@@ -34,12 +38,18 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry import (
 	WorkOrderDestinationError,
 	validate_work_order_transfer_destination,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.wo_transfer_warehouse import (
+	validate_transfer_warehouses,
+	validate_wip_operation_target,
+)
 from jewellery_erpnext.jewellery_erpnext.tests import _current_operation_fixtures as fx
 
 WORK_ORDER_TRANSFER = "Material Transfer (WORK ORDER)"
 HOOK = "jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.validate_work_order_transfer_destination"
 EOD_LOCK = "jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock.is_eod_sync_locked"
 RECON_WINDOW = "jewellery_erpnext.jewellery_erpnext.stock_recon_window._enabled"
+WIP_RULE_MODULE = "jewellery_erpnext.jewellery_erpnext.doc_events.wo_transfer_warehouse"
+WIP_RULE_HOOK = f"{WIP_RULE_MODULE}.validate_wip_operation_target"
 
 
 def _leaked_rows(prefix):
@@ -434,6 +444,116 @@ class TestDestinationRule(_Harness):
 			validate.index(
 				"jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry.validate_mwo_mop_consistency"
 			),
+		)
+
+
+# ==============================================================================================
+# an operation issued to a worker: no System Manager / no-Employee bypass (MAT-STE-76267)
+# ==============================================================================================
+
+
+class TestWipOperationTarget(_Harness):
+	"""``wo_transfer_warehouse.validate_wip_operation_target``.
+
+	MAT-STE-76267 (gkexport-dummy-v16, 21 Dec 2026): drafted to Waxing WO while the operation was Not
+	Started, submitted by a System Manager with no Employee record 14 s after the operation was
+	issued to a worker. ``validate_transfer_warehouses`` stands aside for that user, and the
+	destination rule above does not judge department targets, so 2 g landed in the department while
+	the worker held the operation. Tests run as Administrator: a System Manager with no Employee.
+	"""
+
+	entry = TestDestinationRule.entry
+
+	def setUp(self):
+		super().setUp()
+		for patcher in (
+			patch("frappe.model.document.run_server_script_for_doc_event"),
+			patch(f"{WIP_RULE_MODULE}._is_direct_user_save", return_value=True),
+		):
+			patcher.start()
+			self.addCleanup(patcher.stop)
+		w = self.world = fx.make_world(self.prefix)
+		self.addCleanup(fx.clear_caches, w)
+		w.department_rm = fx._insert(
+			w,
+			"Warehouse",
+			{
+				"name": f"{w.prefix} Model Making RM - {w.abbr}",
+				"warehouse_name": f"{w.prefix} Model Making RM",
+				"company": w.company,
+				"department": w.departments.MM,
+				"warehouse_type": "Raw Material",
+				"is_group": 0,
+				"disabled": 0,
+			},
+		)
+		self.mwo, self.mop = fx.make_work_order(w, "MM")
+
+	def check(self, se):
+		validate_wip_operation_target(se)
+
+	def assertRefused(self, se):
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			self.check(se)
+		return frappe.utils.strip_html(str(ctx.exception))
+
+	def test_the_incident_department_target_after_the_issue_is_refused(self):
+		w = self.world
+		se = self.entry(w.department_warehouse.MM)
+		self.check(se)  # drafted while Not Started: fine
+		fx.issue(w, self.mwo, department="MM", employee="MM1")
+		# The status-driven check stands aside for a System Manager, as it did on the dummy.
+		validate_transfer_warehouses(se)
+		message = self.assertRefused(se)
+		self.assertIn(w.employees.MM1, message)
+		self.assertIn(w.employee_warehouse.MM1, message)
+		self.assertIn(w.department_warehouse.MM, message)
+
+	def test_issued_operation_to_the_workers_manufacturing_warehouse_is_allowed(self):
+		w = self.world
+		fx.issue(w, self.mwo, department="MM", employee="MM1")
+		self.check(self.entry(w.employee_warehouse.MM1))
+
+	def test_issued_operation_to_the_department_raw_material_warehouse_is_refused(self):
+		w = self.world
+		fx.issue(w, self.mwo, department="MM", employee="MM1")
+		self.assertRefused(self.entry(w.department_rm))
+
+	def test_only_the_bad_rows_are_named(self):
+		w = self.world
+		fx.issue(w, self.mwo, department="MM", employee="MM1")
+		message = self.assertRefused(
+			self.entry(w.employee_warehouse.MM1, w.department_warehouse.MM)
+		)
+		self.assertIn("Row #2", message)
+		self.assertNotIn("Row #1", message)
+
+	def test_not_started_operation_keeps_the_system_manager_free_target(self):
+		"""#1691: a System Manager may still edit the target of an operation nobody holds."""
+		w = self.world
+		self.check(self.entry(w.department_warehouse.MM))
+		self.check(self.entry(w.department_rm))
+
+	def test_cascades_are_not_judged(self):
+		"""Employee IR receive injection / Material Request builder: #1573 lets them book to the department."""
+		w = self.world
+		fx.issue(w, self.mwo, department="MM", employee="MM1")
+		with patch(f"{WIP_RULE_MODULE}._is_direct_user_save", return_value=False):
+			self.check(self.entry(w.department_warehouse.MM))
+
+	def test_other_entry_types_are_not_judged(self):
+		w = self.world
+		fx.issue(w, self.mwo, department="MM", employee="MM1")
+		self.check(
+			self.entry(w.department_warehouse.MM, stock_entry_type="Material Transfer")
+		)
+
+	def test_the_rule_runs_at_validate_after_the_status_driven_target(self):
+		validate = frappe.get_hooks("doc_events")["Stock Entry"]["validate"]
+		self.assertIn(WIP_RULE_HOOK, validate)
+		self.assertGreater(
+			validate.index(WIP_RULE_HOOK),
+			validate.index(f"{WIP_RULE_MODULE}.validate_transfer_warehouses"),
 		)
 
 

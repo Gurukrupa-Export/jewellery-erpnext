@@ -7,9 +7,12 @@ from frappe.utils import cint, flt, now_datetime
 
 from jewellery_erpnext.customer_subcontracting.cg_format import fmt3
 from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
+	HYBRID_SALES_TYPE,
 	get_batch_ref_customer_map,
 	hybrid_settlement_context,
 	is_own_hybrid_finding,
+	needs_ref_swap,
+	ref_owner_batch_names,
 )
 from jewellery_erpnext.jewellery_erpnext.customization.batch.doc_events.utils import (
 	snc_settlement_conversion,
@@ -20,6 +23,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import 
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	create_mr_wo_stock_entry,
 	get_make_receive_entry_rows,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_work_order.doc_events.refinery_mwo import (
+	exclude_refinery_filter,
 )
 
 PURITY_PRIORITY = ("24KT", "22KT", "20KT", "18KT")
@@ -72,25 +78,40 @@ def _mwo_needs_settlement(mwo):
 
 
 def _hybrid_finding_context(mwo, rows, pmo_is_customer_gold):
-	"""Context for the Hybrid exemption in ``_row_needs_settlement``, or ``None``.
+	"""Context for the listed-finding rules in ``_row_needs_settlement``, or ``None``.
 
-	Built only where it can change an answer: a regular (not customer-gold) order holding a
-	customer-owned row. A customer-gold order already treats its own customer's batch as owned.
+	Built for any Outwork / Hybrid order holding a customer-owned row, customer gold or not:
+	the Ref Customer swap (``needs_ref_swap``) applies to both. ``pmo_is_customer_gold`` is kept
+	for the callers' signature.
 	"""
-	if pmo_is_customer_gold:
-		return None
 	return hybrid_settlement_context(
 		mwo.manufacturing_order,
 		[row.get("item_code") for row in rows if row.get("batch_customer")],
 	)
 
 
-def _is_customer_gold(mwo):
-	return cint(
-		frappe.db.get_value(
-			"Parent Manufacturing Order", mwo.manufacturing_order, "is_customer_gold"
-		)
+def _is_customer_gold(mwo, for_settlement=True):
+	"""Whether the order's own customer's gold counts as owned (not borrowed) for SNC.
+
+	With ``for_settlement`` (where an order's own settlement need is decided): never on a
+	Hybrid order, where only the listed findings are the customer's (the
+	``is_own_hybrid_finding`` exemption), so customer metal is settled even when the
+	order carries Customer Gold = Yes.
+
+	Lender paths pass ``for_settlement=False`` and keep the plain Customer Gold flag, so a
+	Hybrid lender's gold keeps its owner when it is lent and returned.
+	"""
+	pmo = frappe.db.get_value(
+		"Parent Manufacturing Order",
+		mwo.manufacturing_order,
+		["is_customer_gold", "sales_type"],
+		as_dict=True,
 	)
+	if not pmo:
+		return 0
+	if for_settlement and pmo.sales_type == HYBRID_SALES_TYPE:
+		return 0
+	return cint(pmo.is_customer_gold)
 
 
 def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
@@ -100,10 +121,13 @@ def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	regardless of order type or batch ownership (business rule): repair gold is
 	returned as-is, so no owner gold is owed against it.
 
-	A Hybrid order's listed finding drawn from its own customer's batch (Customer Goods
-	received for the order's Ref Customer) is not borrowed either: ``hybrid_findings``
-	requires exactly that batch, so settling it would swap the customer's finding back out.
-	``hybrid`` is ``_hybrid_finding_context``.
+	An Outwork / Hybrid order's listed finding (``hybrid`` is ``_hybrid_finding_context``) is
+	judged by its Ref Customer, not the batch customer -- every KGGK batch belongs to GJCU0009:
+
+	* received for ANOTHER Ref Customer -> settled (``needs_ref_swap``): that end customer's
+	  finding goes back to store and the order's own Ref Customer's comes in;
+	* the order's own Ref Customer's, or untagged while that fallback is on -> kept
+	  (``is_own_hybrid_finding``).
 
 	Subcontracting order: settle whenever the borrowed gold is not the order
 	customer's own gold (covers other-customer gold and regular/company gold).
@@ -111,6 +135,8 @@ def _row_needs_settlement(mwo, row, pmo_is_customer_gold, hybrid=None):
 	"""
 	if row.get("batch_voucher_type") == "Customer Repair":
 		return False
+	if needs_ref_swap(hybrid, row):
+		return True
 	if is_own_hybrid_finding(hybrid, row):
 		return False
 	batch_customer = row.get("batch_customer")
@@ -203,10 +229,12 @@ def stamp_snc_requirement(doc, method=None):
 @frappe.whitelist()
 def create_snc(mwo):
 	mwo = _get_mwo(mwo)
+	_throw_if_already_settled(mwo.name, cint(getattr(mwo, "snc_done", 0)))
 	if not validate_button_visibility(mwo.name):
 		frappe.throw(
 			_("Create SNC is not available for this Manufacturing Work Order.")
 		)
+	_throw_unless_all_in_last_department(mwo)
 
 	original_transfer = _get_original_material_transfer(mwo.name)
 	pmo_is_customer_gold = _is_customer_gold(mwo)
@@ -248,7 +276,23 @@ def create_snc(mwo):
 	deferred = []
 	lender_claims = {}
 	lender_cache = {}
+	# Rows swapped by Ref Customer take their replacement from the order's own Ref Customer's
+	# batches, in that customer's lane even on a Hybrid order (whose owner is Regular Stock).
+	row_owner = {}
 	for row in settle_rows:
+		if needs_ref_swap(hybrid, row):
+			owner_batch = _find_ref_owner_batch(
+				hybrid, row, mwo.company, source_warehouses, allocated
+			)
+			if not owner_batch:
+				frappe.throw(
+					_no_ref_owner_stock_message(hybrid, row, source_warehouses, mwo),
+					title=_("Customer finding not available"),
+				)
+			row_owner[id(row)] = hybrid.customer
+			plan.append((row, owner_batch, False))
+			continue
+
 		owner_batch = find_owner_batch(
 			owner_customer,
 			row["item_code"],
@@ -315,8 +359,19 @@ def create_snc(mwo):
 	# batch where they look for it. One receive, not one per warehouse: a second receive
 	# in the same run would reference a Stock Reservation Entry the first had already
 	# cancelled and recreated.
+	#
+	# Every row is received as ONE line out of the work-order warehouse. A same-item row
+	# whose owner stock was split across SEVERAL warehouses lands in the warehouse that gave
+	# the most, and _create_rebalance_transfer below moves the rest on, so each warehouse
+	# gets back exactly what it gave (Model Making 5.000 + Central 9.900 out -> Model Making
+	# 5.000 + Central 9.900 back). Not two receive lines: the work-order warehouse is
+	# normally fully reserved, and ERPNext checks a second outward line of the same item
+	# against the balance it stored after the first (rounded to the site's float precision),
+	# which can fall just under the other work orders' reservations and refuse the receive.
+	# A conversion row keeps its source warehouse: its mirror leg consumes the borrowed
+	# batch there and already puts the owner's item back into each warehouse (target_parts).
 	receive_items = [
-		dict(row, t_warehouse=source["warehouse"]) for row, source, _convert in plan
+		_receive_item(row, source, convert) for row, source, convert in plan
 	]
 	if deferred:
 		# The borrowed rows a lender settles land in one store warehouse, where the
@@ -335,6 +390,9 @@ def create_snc(mwo):
 	_prelock_settlement_counters(mwo)
 	created["make_receive"] = trigger_make_receive(
 		mwo, receive_items[0]["t_warehouse"], receive_items=receive_items
+	)
+	created["rebalance"] = _create_rebalance_transfer(
+		mwo, original_transfer, _rebalance_moves(plan)
 	)
 	if deferred:
 		created["swaps"] = _settle_deferred_rows(
@@ -400,6 +458,7 @@ def create_snc(mwo):
 					"batch_no": part_batch,
 					"s_warehouse": part_warehouse or source["warehouse"],
 					"t_warehouse": row["s_warehouse"],
+					"owner_customer": row_owner.get(id(row), owner_customer),
 				}
 			)
 
@@ -411,6 +470,67 @@ def create_snc(mwo):
 
 	frappe.db.set_value("Manufacturing Work Order", mwo.name, "snc_done", 1)
 	return created
+
+
+def _throw_if_already_settled(mwo_name, snc_done):
+	"""Refuse a duplicate gold settlement (Create SNC) on an MWO already settled."""
+	if snc_done:
+		frappe.throw(
+			_(
+				"Gold Settlement is already done for Manufacturing Work Order {0}. "
+				"Create SNC cannot be run twice."
+			).format(frappe.bold(mwo_name)),
+			title=_("Duplicate Settlement"),
+		)
+
+
+def _throw_unless_all_in_last_department(mwo):
+	"""Create SNC runs only once every work order of the PMO has reached the last department
+	(Tagging), checked before anything is created. Same rule and query as the serial-number
+	work order's submit (``ManufacturingWorkOrder.validate_other_work_orders``); the clicked
+	work order counts too. The serial-number (FG) work order is left out: it stays in the
+	Serial Number department."""
+	last_department, pending = _mwos_not_in_last_department(mwo)
+	if pending:
+		frappe.throw(
+			_(
+				"Create SNC needs every Manufacturing Work Order of {0} in {1}. "
+				"Not there yet:<br>{2}"
+			).format(
+				frappe.bold(mwo.manufacturing_order),
+				frappe.bold(last_department),
+				"<br>".join(f"- <b>{name}</b>" for name in pending),
+			),
+			title=_("Work Orders Not in {0}").format(last_department),
+		)
+
+
+def _mwos_not_in_last_department(mwo):
+	"""``(last department, MWOs of the PMO not in it)``: not cancelled, not split; the
+	serial-number (FG) work order and refinery work orders are left out."""
+	last_department = frappe.db.get_value(
+		"Department Operation",
+		{"is_last_operation": 1, "manufacturer": mwo.manufacturer},
+		"department",
+	)
+	if not last_department:
+		frappe.throw(_("Please set last operation first in Department Operation"))
+	pending = frappe.get_all(
+		"Manufacturing Work Order",
+		filters=exclude_refinery_filter(
+			{
+				"manufacturing_order": mwo.manufacturing_order,
+				"docstatus": ["!=", 2],
+				"department": ["!=", last_department],
+				"has_split_mwo": 0,
+				# The serial-number work order stays in Serial Number, never in Tagging.
+				"for_fg": 0,
+			}
+		),
+		pluck="name",
+		order_by="name asc",
+	)
+	return last_department, pending
 
 
 def _prelock_settlement_counters(mwo):
@@ -437,6 +557,17 @@ def _prelock_settlement_counters(mwo):
 			"Repack-Metal Conversion",
 			"Material Transfer (WORK ORDER)",
 		)
+	)
+	# CM10: a second Create SNC on the same MWO that read it before the first one committed
+	# waits on the counters above; re-read the flag with a row lock once they are held, so
+	# it stops here instead of settling the same borrowed gold twice.
+	_throw_if_already_settled(
+		mwo.name,
+		cint(
+			frappe.db.get_value(
+				"Manufacturing Work Order", mwo.name, "snc_done", for_update=True
+			)
+		),
 	)
 
 
@@ -545,7 +676,7 @@ def _owner_lenders(mwo, owner_customer, item_code, cache=None):
 			):
 				continue
 			rows = _get_receivable_gold_rows(lender)
-			is_customer_gold = _is_customer_gold(lender)
+			is_customer_gold = _is_customer_gold(lender, for_settlement=False)
 			hybrid = _hybrid_finding_context(lender, rows, is_customer_gold)
 			lendable = [
 				row
@@ -554,6 +685,9 @@ def _owner_lenders(mwo, owner_customer, item_code, cache=None):
 				and row.get("batch_customer") == owner_customer
 				and row.get("batch_no") in batch_set
 				and _row_needs_settlement(lender, row, is_customer_gold, hybrid)
+				# Another Ref Customer's finding is settled by Ref Customer on its own order;
+				# lending it out as plain customer stock would hand it to a third order.
+				and not needs_ref_swap(hybrid, row)
 			]
 			if lendable:
 				lenders.append({"mwo": lender, "rows": lendable})
@@ -704,7 +838,9 @@ def _swap_with_lender(
 	keeps "Need" for its own Create SNC. A failure is re-thrown naming the lender, and the
 	whole request rolls back.
 	"""
-	lender_owner = lender.customer if _is_customer_gold(lender) else None
+	lender_owner = (
+		lender.customer if _is_customer_gold(lender, for_settlement=False) else None
+	)
 
 	merged = {}
 	preferred = {}
@@ -1067,6 +1203,110 @@ def _no_owner_stock_message(owner_customer, row, warehouses=None, company=None):
 	return " ".join([message + available + "."] + notes + [rule])
 
 
+def _receive_item(row, source, convert):
+	"""The Make Receive item for one settled row: ONE line, landed in its source warehouse --
+	or, for a same-item row drawn from several warehouses, in the one that gave the most
+	(:func:`_rebalance_moves` then sends the other shares on)."""
+	shares = None if convert else _warehouse_shares(source)
+	landing = _landing_warehouse(shares) if shares else source["warehouse"]
+	return dict(row, t_warehouse=landing)
+
+
+def _landing_warehouse(shares):
+	"""The warehouse of the largest share (the first one on a tie)."""
+	return max(shares, key=lambda share: flt(share[1], 3))[0]
+
+
+def _rebalance_moves(plan):
+	"""Store-to-store moves that finish returning borrowed gold per warehouse.
+
+	A same-item row whose owner stock came from several warehouses was received whole into
+	the largest share's warehouse; each other warehouse now gets the borrowed batch in exactly
+	the qty its replacement gave up (14.900 received into Central RM -> 5.000 moved on to
+	Model Making RM). Conversion rows and rows drawn from one warehouse need no move."""
+	moves = []
+	for row, source, convert in plan:
+		shares = None if convert else _warehouse_shares(source)
+		if not shares:
+			continue
+		landing = _landing_warehouse(shares)
+		total_qty = flt(row["qty"], 3)
+		for warehouse, qty in _scale_shares(shares, total_qty):
+			if warehouse == landing or qty <= 0:
+				continue
+			moves.append(
+				{
+					"item_code": row["item_code"],
+					"batch_no": row["batch_no"],
+					"qty": qty,
+					"custom_pure_qty": flt(
+						flt(row.get("custom_pure_qty")) * qty / total_qty, 3
+					)
+					if total_qty
+					else 0.0,
+					"s_warehouse": landing,
+					"t_warehouse": warehouse,
+					"inventory_type": row.get("inventory_type") or "Regular Stock",
+					"customer": row.get("batch_customer"),
+				}
+			)
+	return moves
+
+
+def _create_rebalance_transfer(mwo, original_transfer, moves):
+	"""Submit ONE store-to-store 'Material Transfer' for ``moves``; ``None`` when there are
+	none. Store Raw Material warehouses carry no work-order reservation, so unlike a second
+	Make Receive line out of the work-order warehouse this cannot trip the reserved-stock
+	check. No manufacturing operation is stamped: the gold never re-enters the operation."""
+	if not moves:
+		return None
+	se = frappe.new_doc("Stock Entry")
+	se.update(
+		{
+			# The plain base type: add_to_transit = 0, a direct one-shot move (the same entry
+			# cg_settle books its warehouse-to-warehouse moves with). ``auto_created`` keeps
+			# CustomStockEntry.update_batches from re-picking the batch by FIFO.
+			"stock_entry_type": "Material Transfer",
+			"purpose": "Material Transfer",
+			"add_to_transit": 0,
+			"auto_created": 1,
+			"inventory_type": moves[0]["inventory_type"],
+			"_customer": moves[0]["customer"],
+			"company": mwo.company,
+			"branch": original_transfer.branch,
+			"from_warehouse": moves[0]["s_warehouse"]
+			if len({move["s_warehouse"] for move in moves}) == 1
+			else None,
+			"to_warehouse": moves[0]["t_warehouse"]
+			if len({move["t_warehouse"] for move in moves}) == 1
+			else None,
+			"remarks": _(
+				"Create SNC: borrowed gold of {0} returned to each store warehouse in the qty "
+				"its replacement was drawn from there."
+			).format(mwo.name),
+		}
+	)
+	for move in moves:
+		_append_item(se, dict(move))
+	se.insert(ignore_permissions=True)
+	_submit_consuming_stock_entry(se)
+	return se.name
+
+
+def _scale_shares(shares, total_qty):
+	"""``shares`` (``[(warehouse, qty)]``) made to add up to ``total_qty`` exactly: the last
+	share takes the rounding remainder. Same-item shares already add up to the row qty; this
+	only guards the 3-decimal rounding."""
+	total_qty = flt(total_qty, 3)
+	parts = []
+	left = total_qty
+	for index, (warehouse, qty) in enumerate(shares):
+		qty = left if index == len(shares) - 1 else min(flt(qty, 3), left)
+		left = flt(left - qty, 3)
+		parts.append((warehouse, flt(qty, 3)))
+	return parts
+
+
 def _warehouse_shares(source):
 	"""``[(warehouse, qty)]`` the owner's source was consumed from, in source order, when its
 	parts span SEVERAL warehouses; else ``None`` (the mirror leg's single output then goes to
@@ -1096,6 +1336,64 @@ def _split_pure_qty(sources, total_pure_qty):
 			pure_left = flt(pure_left - pure, 3)
 		parts.append((part["batch_no"], qty, pure, part.get("warehouse")))
 	return parts
+
+
+def _find_ref_owner_batch(context, row, company, warehouses, allocated):
+	"""The order's own Ref Customer's batch of ``row``'s finding to swap in, or ``None``.
+
+	Searched like any owner stock (one batch, then several in one warehouse, then across
+	warehouses), but only among ``context.customer``'s batches received for
+	``context.ref_customer``. No lender is asked: another work order's stock is not this Ref
+	Customer's to give.
+	"""
+	batch_nos = ref_owner_batch_names(
+		context.customer, row["item_code"], context.ref_customer
+	)
+	if not batch_nos:
+		return None
+	return find_owner_rm_warehouse(
+		context.customer,
+		row["item_code"],
+		row["qty"],
+		company=company,
+		warehouses=warehouses,
+		allocated=allocated,
+		batch_nos=batch_nos,
+		allow_split=True,
+	)
+
+
+def _no_ref_owner_stock_message(context, row, warehouses, mwo):
+	"""Why Create SNC cannot swap ``row`` by Ref Customer, and what to do."""
+	ref_label = context.ref_customer or _("no Ref Customer")
+	batch_nos = ref_owner_batch_names(
+		context.customer, row["item_code"], context.ref_customer
+	)
+	available = 0.0
+	if batch_nos and warehouses:
+		available = flt(
+			sum(
+				_consumable_batch_qty_map(
+					batch_nos, row["item_code"], warehouses
+				).values()
+			),
+			3,
+		)
+	return _(
+		"Create SNC cannot swap {0} on {1}: batch {2} was received for Ref Customer {3}, so it "
+		"must be replaced by a batch received for the order's Ref Customer {4}. Needed {5}; "
+		"available in store Raw Material warehouses {6}. Receive the finding with a "
+		"<b>Customer Goods Received</b> entry that names Ref Customer {4}, then Create SNC "
+		"again."
+	).format(
+		frappe.bold(row["item_code"]),
+		frappe.bold(mwo.name),
+		frappe.bold(row.get("batch_no") or "-"),
+		frappe.bold(row.get("batch_ref_customer") or "-"),
+		frappe.bold(ref_label),
+		fmt3(row["qty"]),
+		fmt3(available),
+	)
 
 
 def find_owner_batch(
@@ -1195,27 +1493,29 @@ def find_owner_rm_warehouse(
 	return None
 
 
-def _item_group(item_code):
-	return frappe.db.get_value("Item", item_code, "item_group", cache=True)
+def _item_class(item_code):
+	"""The metal-vs-finding class of an item: its template (``Item.variant_of``), e.g. 'M' or
+	'F'. Not ``item_group``: purities of one metal must always convert into each other."""
+	return frappe.db.get_value("Item", item_code, "variant_of", cache=True)
 
 
-def _assert_same_item_group(source_item_code, target_item_code):
-	"""Create SNC repacks only within one item group (metal of one purity into another).
-	Metal is never repacked into a finding, nor a finding into metal."""
-	source_group = _item_group(source_item_code)
-	target_group = _item_group(target_item_code)
-	if source_group != target_group:
+def _assert_same_item_class(source_item_code, target_item_code):
+	"""Create SNC repacks only within one class (metal of one purity into another, e.g. 24KT
+	into 22KT). Metal is never repacked into a finding, nor a finding into metal."""
+	source_class = _item_class(source_item_code)
+	target_class = _item_class(target_item_code)
+	if source_class != target_class:
 		frappe.throw(
 			_(
-				"Create SNC repacks only within one item group: {0} ({1}) cannot be "
-				"repacked into {2} ({3})."
+				"Create SNC repacks only metal into metal or a finding into the same finding: "
+				"{0} ({1}) cannot be repacked into {2} ({3})."
 			).format(
 				frappe.bold(source_item_code),
-				source_group or _("no item group"),
+				source_class or _("no template"),
 				frappe.bold(target_item_code),
-				target_group or _("no item group"),
+				target_class or _("no template"),
 			),
-			title=_("Repack across item groups not allowed"),
+			title=_("Repack across metal and finding not allowed"),
 		)
 
 
@@ -1229,15 +1529,15 @@ def create_repack_metal_conversion(
 	owner_customer=None,
 	target_parts=None,
 ):
-	"""Repack ``source_batch`` into ``required_item_code`` (one item group, see
-	``_assert_same_item_group``).
+	"""Repack ``source_batch`` into ``required_item_code`` (one metal/finding class, see
+	``_assert_same_item_class``).
 
 	Each ``sources`` part is consumed from its own ``warehouse`` (default: the source's).
 	The output goes to the source warehouse -- or, with ``target_parts`` =
 	``[(warehouse, qty)]``, one output row per warehouse: SNC's mirror leg puts the owner's
 	item back into every warehouse its owner leg consumed from.
 	"""
-	_assert_same_item_group(source_batch["item_code"], required_item_code)
+	_assert_same_item_class(source_batch["item_code"], required_item_code)
 	required_purity = _get_item_purity(required_item_code)
 	if not required_purity:
 		frappe.throw(
@@ -1348,7 +1648,11 @@ def create_material_transfer_work_order(
 ):
 	"""Build ONE 'Material Transfer (WORK ORDER)' that mirrors the Make Receive:
 	one row per received borrowed-gold row, each bringing the owner's replacement
-	gold back into the warehouse that borrowed gold was received from."""
+	gold back into the warehouse that borrowed gold was received from.
+
+	A row may name its own ``owner_customer`` (a Ref Customer swap on a Hybrid order brings the
+	customer's finding while the order's other rows bring Regular Stock); otherwise the
+	header's owner applies."""
 	inventory_type = _owner_inventory_type(owner_customer)
 	se = frappe.new_doc("Stock Entry")
 	se.update(
@@ -1367,6 +1671,7 @@ def create_material_transfer_work_order(
 		}
 	)
 	for row in rows:
+		row_owner = row.get("owner_customer", owner_customer)
 		_append_item(
 			se,
 			{
@@ -1376,8 +1681,8 @@ def create_material_transfer_work_order(
 				"batch_no": row["batch_no"],
 				"s_warehouse": row["s_warehouse"],
 				"t_warehouse": row["t_warehouse"],
-				"inventory_type": inventory_type,
-				"customer": owner_customer,
+				"inventory_type": _owner_inventory_type(row_owner),
+				"customer": row_owner,
 				"custom_manufacturing_work_order": mwo.name,
 				"custom_parent_manufacturing_order": mwo.manufacturing_order,
 				"manufacturing_operation": mwo.manufacturing_operation,

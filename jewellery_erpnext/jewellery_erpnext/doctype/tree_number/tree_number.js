@@ -311,7 +311,7 @@ function work_order_dialog(summary) {
 					<td><span class="indicator-pill ${color}">${__(d.status)}</span></td>
 					<td>${link("Employee IR", d.receive_eir)}</td>
 					<td>${d.received_on ? esc(frappe.datetime.str_to_user(d.received_on)) : ""}</td>
-					<td class="text-right">${d.receive_eir ? format_number(d.received_gross_wt) : ""}</td>
+					<td class="text-right">${d.receive_eir ? format_number(d.received_gross_wt_with_finding) : ""}</td>
 				</tr>`;
 			})
 			.join("");
@@ -322,7 +322,7 @@ function work_order_dialog(summary) {
 				<th>${__("Status")}</th>
 				<th>${__("Receive Employee IR")}</th>
 				<th>${__("Received On")}</th>
-				<th class="text-right">${__("Received Gross Wt")}</th>
+				<th class="text-right">${__("Receive Gross Wt + Finding")}</th>
 			</tr></thead>
 			<tbody>${body}</tbody>
 		</table></div>`;

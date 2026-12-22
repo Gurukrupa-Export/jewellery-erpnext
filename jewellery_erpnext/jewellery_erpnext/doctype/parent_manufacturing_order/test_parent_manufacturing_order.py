@@ -5039,19 +5039,15 @@ class TestPMOMaterialRequestRole(UnitTestCase):
 		self.assertTrue(result)
 		get_all.assert_not_called()
 
-	def test_holder_of_a_listed_role_is_allowed(self):
+	def test_holder_of_a_listed_role_is_refused(self):
+		# System Manager only: a role listed in Jewellery Settings no longer grants it,
+		# and the list is not even read.
 		result, get_all = self._can(
 			["Stock User", "Manufacturing Manager"],
 			allowed_roles=["Manufacturing Manager", "PPC"],
 		)
-		self.assertTrue(result)
-		self.assertEqual(
-			get_all.call_args.kwargs["filters"],
-			{
-				"parenttype": "Jewellery Settings",
-				"parentfield": "pmo_material_request_roles",
-			},
-		)
+		self.assertFalse(result)
+		get_all.assert_not_called()
 
 	def test_user_without_a_listed_role_is_refused(self):
 		result, _get_all = self._can(["Stock User"], allowed_roles=["PPC"])
@@ -5424,12 +5420,13 @@ class TestPMOCreateMaterialRequestFlow(IntegrationTestCase):
 		self.assertNothingPending()
 
 	def test_only_allowed_roles_get_the_button_and_the_endpoint(self):
+		# A role listed in Jewellery Settings no longer grants the button: System Manager only.
 		settings = frappe.get_single("Jewellery Settings")
 		settings.set("pmo_material_request_roles", [{"role": "Manufacturing Manager"}])
 		settings.flags.ignore_mandatory = True
 		settings.save(ignore_permissions=True)
-		allowed = self._make_user("pmo-mr-allowed@example.com", "Manufacturing Manager")
-		refused = self._make_user("pmo-mr-refused@example.com", "Stock User")
+		allowed = self._make_user("pmo-mr-allowed@example.com", "System Manager")
+		refused = self._make_user("pmo-mr-refused@example.com", "Manufacturing Manager")
 
 		self.assertTrue(can_create_pmo_material_request(allowed))
 		self.assertFalse(can_create_pmo_material_request(refused))
@@ -5726,8 +5723,8 @@ class TestPMOMaterialRequestEdgeCases(UnitTestCase):
 		self.assertNotIn("Another change", str(raised))
 
 	def test_jewellery_settings_keeps_the_role_field(self):
-		"""The roles are read from this field; losing it from the DocType JSON (a desk
-		re-export, a bad merge) would leave only System Manager able to use the button."""
+		"""The field stays in the DocType JSON so existing settings still load, though Create
+		Material Request is now System Manager only and no longer reads it."""
 		import json
 
 		path = frappe.get_app_path(

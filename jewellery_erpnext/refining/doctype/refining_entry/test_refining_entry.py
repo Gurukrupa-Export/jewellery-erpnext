@@ -438,7 +438,9 @@ class TestRefiningEntry(IntegrationTestCase):
 					"item_code": rtn["rows"][i]["item_code"],
 					"s_warehouse": rtn["rows"][i]["s_warehouse"],
 					"qty": rtn["rows"][i]["reserved_qty"],
-					"pcs": 0,
+					# Stones go back with their pcs: a full receive of a D/G batch must
+					# carry its whole count (create_mr_wo_stock_entry).
+					"pcs": rtn["rows"][i].get("available_to_receive_pcs") or 0,
 					"batch_no": rtn["rows"][i]["batch_no"],
 				}
 			)
@@ -600,7 +602,9 @@ class TestRefiningEntry(IntegrationTestCase):
 					"item_code": rtn["rows"][i]["item_code"],
 					"s_warehouse": rtn["rows"][i]["s_warehouse"],
 					"qty": rtn["rows"][i]["reserved_qty"],
-					"pcs": 0,
+					# Stones go back with their pcs: a full receive of a D/G batch must
+					# carry its whole count (create_mr_wo_stock_entry).
+					"pcs": rtn["rows"][i].get("available_to_receive_pcs") or 0,
 					"batch_no": rtn["rows"][i]["batch_no"],
 				}
 			)

@@ -11,9 +11,7 @@ frappe.ui.form.on("Manufacturing Work Order", {
 				"orange"
 			);
 			if (frm.doc.docstatus == 1) {
-				frm.add_custom_button(__("Material Transfer"), () =>
-					refinery_material_transfer(frm)
-				);
+				frm.add_custom_button(__("Material Transfer"), () => refinery_material_transfer(frm));
 			}
 			return;
 		}
@@ -61,6 +59,10 @@ frappe.ui.form.on("Manufacturing Work Order", {
 												(response.message.transfers || []).join(", ") || __("None"),
 											]
 										) +
+										// Borrowed gold moved on to each store warehouse it was drawn from.
+										(response.message.rebalance
+											? "<br>" + __("Store Transfer: {0}", [response.message.rebalance])
+											: "") +
 										(swaps ? "<br><br>" + __("Taken back from:") + "<br>" + swaps : ""),
 								});
 								frm.reload_doc();
@@ -578,10 +580,39 @@ function refinery_material_transfer(frm) {
 						in_place_edit: false,
 						data: rows.map((d) => ({ ...d, transfer: 1 })),
 						fields: [
-							{ fieldname: "transfer", fieldtype: "Check", label: __("Transfer"), in_list_view: 1, columns: 1 },
-							{ fieldname: "name", fieldtype: "Link", options: "Manufacturing Work Order", label: __("Work Order"), in_list_view: 1, read_only: 1, columns: 4 },
-							{ fieldname: "manufacturing_operation", fieldtype: "Link", options: "Manufacturing Operation", label: __("Operation"), in_list_view: 1, read_only: 1, columns: 3 },
-							{ fieldname: "status", fieldtype: "Data", label: __("Status"), in_list_view: 1, read_only: 1, columns: 2 },
+							{
+								fieldname: "transfer",
+								fieldtype: "Check",
+								label: __("Transfer"),
+								in_list_view: 1,
+								columns: 1,
+							},
+							{
+								fieldname: "name",
+								fieldtype: "Link",
+								options: "Manufacturing Work Order",
+								label: __("Work Order"),
+								in_list_view: 1,
+								read_only: 1,
+								columns: 4,
+							},
+							{
+								fieldname: "manufacturing_operation",
+								fieldtype: "Link",
+								options: "Manufacturing Operation",
+								label: __("Operation"),
+								in_list_view: 1,
+								read_only: 1,
+								columns: 3,
+							},
+							{
+								fieldname: "status",
+								fieldtype: "Data",
+								label: __("Status"),
+								in_list_view: 1,
+								read_only: 1,
+								columns: 2,
+							},
 						],
 					},
 				],

@@ -130,8 +130,8 @@ frappe.ui.form.on("Manufacturing Operation", {
 		if (frm.is_new() || !frm.doc.department || !frm.doc.manufacturing_work_order) {
 			return;
 		}
-		// The closed statuses are decided by can_book_loss alone (CLOSED_STATUSES), so the
-		// list lives in one place.
+		// The statuses (Not Started / WIP) are decided by can_book_loss alone
+		// (BOOKABLE_STATUSES), so the list lives in one place.
 		frappe
 			.call({
 				method: MOP_LOSS_BOOKING_METHOD + ".can_book_loss",
@@ -374,6 +374,9 @@ frappe.ui.form.on("Manufacturing Operation", {
 				created_title: __("Unused/Loose Material Stock Entry Created"),
 				existing_title: __("Existing Unused/Loose Material Stock Entry"),
 				result_label: __("Unused/Loose Material Entry: {0}"),
+				// Converting the material to unused/loose takes it off the work order for good,
+				// so ask once more, with the quantities, before anything is posted.
+				confirm_before_create: true,
 			});
 		}).addClass("btn-primary");
 	},
@@ -846,6 +849,25 @@ function open_wo_transfer_dialog(frm, opts) {
 								fieldname: "qty_to_receive",
 								in_list_view: 1,
 								default: 0,
+								// Receiving a stone line's full qty fills in its full pcs.
+								// The server refuses all of a batch's carats with fewer
+								// than all its pcs, so an untouched 0 would only fail.
+								onchange: function () {
+									const row = this.doc;
+									if (
+										row &&
+										row.is_pcs_item &&
+										!flt(row.pcs_to_receive) &&
+										flt(row.qty_to_receive) > 0 &&
+										flt(row.qty_to_receive) >=
+											flt(row.available_to_receive_qty) - 0.0005
+									) {
+										row.pcs_to_receive = row.available_to_receive_pcs || 0;
+										if (this.grid_row) {
+											this.grid_row.refresh_field("pcs_to_receive");
+										}
+									}
+								},
 							},
 							{
 								label: __("PCS to Receive"),
@@ -947,45 +969,53 @@ function open_wo_transfer_dialog(frm, opts) {
 						return;
 					}
 
-					d.disable_primary_action();
-					frappe.call({
-						method: opts.create_method,
-						args: {
-							se_data: {
-								manufacturing_work_order: frm.doc.manufacturing_work_order,
-								manufacturing_operation: frm.doc.name,
-								manufacturing_order: frm.doc.manufacturing_order,
-								department: frm.doc.department,
-								receive_items: receive_items,
+					const create = () => {
+						d.disable_primary_action();
+						frappe.call({
+							method: opts.create_method,
+							args: {
+								se_data: {
+									manufacturing_work_order: frm.doc.manufacturing_work_order,
+									manufacturing_operation: frm.doc.name,
+									manufacturing_order: frm.doc.manufacturing_order,
+									department: frm.doc.department,
+									receive_items: receive_items,
+								},
+								request_id: request_id,
 							},
-							request_id: request_id,
-						},
-						freeze: true,
-						freeze_message: opts.create_freeze_message,
-						callback: (resp) => {
-							if (resp && resp.message) {
-								const se_link = frappe.utils.get_form_link(
-									resp.message.doctype,
-									resp.message.docname,
-									true
-								);
-								const title = resp.message.idempotent
-									? opts.existing_title
-									: opts.created_title;
-								frappe.msgprint({
-									message: __(opts.result_label, [se_link]),
-									title: title,
-									indicator: "green",
-								});
-								frm.reload_doc();
-							}
-						},
-						error: () => {
-							d.enable_primary_action();
-						},
-					});
+							freeze: true,
+							freeze_message: opts.create_freeze_message,
+							callback: (resp) => {
+								if (resp && resp.message) {
+									const se_link = frappe.utils.get_form_link(
+										resp.message.doctype,
+										resp.message.docname,
+										true
+									);
+									const title = resp.message.idempotent
+										? opts.existing_title
+										: opts.created_title;
+									frappe.msgprint({
+										message: __(opts.result_label, [se_link]),
+										title: title,
+										indicator: "green",
+									});
+									frm.reload_doc();
+								}
+							},
+							error: () => {
+								d.enable_primary_action();
+							},
+						});
 
-					d.hide();
+						d.hide();
+					};
+
+					if (opts.confirm_before_create) {
+						confirm_unused_loose_receive(frm, receive_items, r_.receive_entries, create);
+					} else {
+						create();
+					}
 				},
 			});
 
@@ -1121,3 +1151,57 @@ frappe.ui.form.on("Employee Target Table", {
 		});
 	},
 });
+
+// Second check before "Receive Unused/Loose Material" posts: lists each row's qty against what
+// the operation holds and warns loudly when a row takes all of it, which is the usual sign the
+// button was clicked by mistake. Only "Yes" goes on to create; "No" leaves the dialog open.
+function confirm_unused_loose_receive(frm, receive_items, entries, on_yes) {
+	const esc = frappe.utils.escape_html;
+	const available = {};
+	(entries || []).forEach((e) => (available[e.idx] = flt(e.available_to_receive_qty)));
+
+	let total = 0;
+	let takes_all = false;
+	const rows = receive_items
+		.map((row) => {
+			const avail = available[row.idx] || 0;
+			const full = avail > 0 && flt(row.qty) >= avail;
+			takes_all = takes_all || full;
+			total += flt(row.qty);
+			return `<tr${full ? ' style="color: var(--red-600); font-weight: bold;"' : ""}>
+				<td>${esc(row.item_code || "")}</td>
+				<td>${esc(row.batch_no || "")}</td>
+				<td class="text-right">${format_number(row.qty, null, 3)}</td>
+				<td class="text-right">${format_number(avail, null, 3)}</td>
+			</tr>`;
+		})
+		.join("");
+
+	const warning = takes_all
+		? `<p style="color: var(--red-600); font-weight: bold;">${__(
+				"Warning: this receives ALL the material of the row(s) in red. Nothing will be left on this operation."
+		  )}</p>`
+		: "";
+
+	const message = `
+		<p>${__(
+			"This takes the material below off Manufacturing Operation {0} and converts it to Unused/Loose Material. It cannot be undone from this screen.",
+			[`<b>${esc(frm.doc.name)}</b>`]
+		)}</p>
+		${warning}
+		<table class="table table-bordered table-sm">
+			<thead><tr>
+				<th>${__("Item")}</th><th>${__("Batch")}</th>
+				<th class="text-right">${__("Qty to Receive")}</th>
+				<th class="text-right">${__("Available")}</th>
+			</tr></thead>
+			<tbody>${rows}</tbody>
+			<tfoot><tr>
+				<th colspan="2">${__("Total")}</th>
+				<th class="text-right">${format_number(total, null, 3)}</th><th></th>
+			</tr></tfoot>
+		</table>
+		<p>${__("Are you sure you want to receive this as Unused/Loose Material?")}</p>`;
+
+	frappe.confirm(message, on_yes);
+}

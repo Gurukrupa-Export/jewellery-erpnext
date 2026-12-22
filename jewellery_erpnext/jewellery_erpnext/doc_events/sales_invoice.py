@@ -472,16 +472,26 @@ def get_allowed_item_types(customer, sales_type):
 	customer_payment_term_doc = frappe.get_doc(
 		"Customer Payment Terms", customer_payment_term_name
 	)
-	for row in customer_payment_term_doc.customer_payment_details:
-		item_type = row.item_type
-		e_invoice_item = frappe.get_doc("E Invoice Item", item_type)
-		matched_sales_type_row = None
-		for st_row in e_invoice_item.sales_type:
-			if st_row.sales_type == sales_type:
-				matched_sales_type_row = st_row
-				break
-		if matched_sales_type_row:
-			allowed_item_types.add(item_type)
+	item_types = {
+		row.item_type
+		for row in customer_payment_term_doc.customer_payment_details
+		if row.item_type
+	}
+	if not item_types:
+		return allowed_item_types
+
+	# One query instead of loading every E Invoice Item document.
+	allowed_item_types.update(
+		frappe.get_all(
+			"Sales Type Multiselect",
+			filters={
+				"parenttype": "E Invoice Item",
+				"parent": ["in", list(item_types)],
+				"sales_type": sales_type,
+			},
+			pluck="parent",
+		)
+	)
 
 	return allowed_item_types
 
@@ -655,11 +665,18 @@ def on_submit(self, method):
 				continue
 			bom_doc = _bom_values(row.bom, ["certification_amount"])
 			if bom_doc.certification_amount and separate_hallmarking_invoice:
-				custom_item, hsn_code, uom = frappe.db.get_value(
+				certification_item = frappe.db.get_value(
 					"E Invoice Item",
 					{"is_for_certification": 1},
 					["name", "hsn_code", "uom"],
 				)
+				if not certification_item:
+					frappe.throw(
+						_(
+							"Set up an E Invoice Item with 'Is For Certification' ticked."
+						)
+					)
+				custom_item, hsn_code, uom = certification_item
 				certification_items.append(
 					{
 						"qty": 1,

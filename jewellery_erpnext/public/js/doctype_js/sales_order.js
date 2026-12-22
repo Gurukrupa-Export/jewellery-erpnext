@@ -216,31 +216,37 @@ frappe.ui.form.on("Sales Order", {
 		const bom_rows = (frm.doc.items || []).filter((d) => d.bom);
 		if (!bom_rows.length) return;
 		const item_codes = [...new Set(bom_rows.map((d) => d.item_code))];
-		// One request for every row's price instead of one per row. Default ordering and
-		// first-row-per-item, as the old per-row get_value (limit 1) picked. The promise
-		// is returned so the rates are set before the save goes ahead.
-		return frappe.db
-			.get_list("Item Price", {
-				filters: {
-					item_code: ["in", item_codes],
-					price_list: frm.doc.selling_price_list,
-				},
-				fields: ["item_code", "price_list_rate"],
-				limit: 0,
-			})
-			.then((prices) => {
-				const rate_by_item = {};
-				(prices || []).forEach((p) => {
-					if (!(p.item_code in rate_by_item)) rate_by_item[p.item_code] = p.price_list_rate;
-				});
-				return Promise.all(
-					bom_rows
-						.filter((d) => rate_by_item[d.item_code])
-						.map((d) =>
-							frappe.model.set_value(d.doctype, d.name, "rate", rate_by_item[d.item_code])
-						)
-				);
+		// Chunked so the GET url stays under the server's 4094-char request-line limit
+		// (one request for every item of a large order returned 400 and blocked save/submit).
+		// Each item sits in exactly one chunk, so first-row-per-item is unchanged. The
+		// promise is returned so the rates are set before the save goes ahead.
+		const CHUNK = 100;
+		const chunks = [];
+		for (let i = 0; i < item_codes.length; i += CHUNK) {
+			chunks.push(item_codes.slice(i, i + CHUNK));
+		}
+		return Promise.all(
+			chunks.map((codes) =>
+				frappe.db.get_list("Item Price", {
+					filters: {
+						item_code: ["in", codes],
+						price_list: frm.doc.selling_price_list,
+					},
+					fields: ["item_code", "price_list_rate"],
+					limit: 0,
+				})
+			)
+		).then((results) => {
+			const rate_by_item = {};
+			results.flat().forEach((p) => {
+				if (p && !(p.item_code in rate_by_item)) rate_by_item[p.item_code] = p.price_list_rate;
 			});
+			return Promise.all(
+				bom_rows
+					.filter((d) => rate_by_item[d.item_code])
+					.map((d) => frappe.model.set_value(d.doctype, d.name, "rate", rate_by_item[d.item_code]))
+			);
+		});
 	},
 	onload_post_render(frm) {
 		filter_customer(frm);

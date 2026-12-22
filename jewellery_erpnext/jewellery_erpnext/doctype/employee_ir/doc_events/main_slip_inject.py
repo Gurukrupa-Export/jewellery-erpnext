@@ -61,6 +61,7 @@ from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
 	batch_is_eligible,
 	get_batch_ownership_map,
 	hybrid_requirement,
+	rank_sort_key,
 	throw_no_customer_batch,
 )
 from jewellery_erpnext.jewellery_erpnext.customization.stock.batch_valuation_ledger import (
@@ -125,6 +126,12 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	untouched, so ownership ordering does NOT reach it: no ``s_warehouse``
 	(produce rows), a serial, a ``batch_no`` already picked by the caller, a
 	non-batched item, and finally "no positive batch", which drops the row.
+
+	A consuming draw stamped with a casting tree, out of that tree's own MSL warehouse, takes only
+	the tree's metal (``_tree_draw_claim`` / ``_claim_capped_batches``): its own batches up to what
+	it still owes on each, then other batches of the same owner, never more of any owner than the
+	tree issued, and never another owner's. Without that, one tree's draw ate another tree's
+	customer metal, or more of its own customer's gold than it ever issued.
 	"""
 	item_code = row.get("item_code") if isinstance(row, dict) else row.item_code
 	s_wh = row.get("s_warehouse") if isinstance(row, dict) else row.s_warehouse
@@ -147,15 +154,8 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	# ever see them, and any ownership sort afterwards would be a no-op. Fetch the
 	# whole (already balance-capped) pool, rank it, then allocate ourselves. Same
 	# reasoning as tree_stock_entry._tree_owed_batches.
-	kwargs = frappe._dict(
-		posting_date=se.posting_date,
-		posting_time=se.posting_time,
-		item_code=item_code,
-		warehouse=s_wh,
-		for_stock_levels=False,
-		consider_negative_batches=False,
-	)
-	batches = capped_auto_batch_nos(kwargs) or []
+	batches = _read_source_batches(se, item_code, s_wh)
+	claim = _tree_draw_claim(se, item_code, s_wh, mode)
 
 	# Transfer rows land in a MOP department warehouse where the EIR injection then
 	# creates a Stock Reservation Entry. ERPNext's SRE before_submit independently
@@ -165,16 +165,27 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	# the destination; fall back to the plain FIFO result if none can cover `need`.
 	t_wh = row.get("t_warehouse") if isinstance(row, dict) else row.t_warehouse
 	if t_wh:
+		# Hand over the pool read above: the selector would otherwise re-run the same
+		# capped_auto_batch_nos call (same kwargs, same transaction, nothing written in
+		# between) and get the same rows back.
 		reservable = _select_fifo_batches_reservable_at_dest(
-			se, item_code, s_wh, t_wh, need, mode=mode
+			se,
+			item_code,
+			s_wh,
+			t_wh,
+			need,
+			mode=mode,
+			claim=claim,
+			source_batches=batches,
 		)
 		if reservable is not None:
 			batches = reservable
 
 	pool = [b for b in batches if flt(b.qty) > 0]
-	# A Hybrid order's listed finding draws only its customer's batch (hybrid_findings): the
-	# ownership ranking below prefers customer stock but never matches the customer.
+	# An Outwork / Hybrid finding draws only the batches hybrid_findings allows, best rank
+	# first: the ownership ranking below prefers customer stock but never matches the customer.
 	hybrid = hybrid_requirement(se, row)
+	owners = {}
 	if hybrid:
 		owners = get_batch_ownership_map([b.batch_no for b in pool])
 		pool = [b for b in pool if batch_is_eligible(owners.get(b.batch_no), hybrid)]
@@ -186,22 +197,30 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 		return []
 
 	ranks = batch_priority_map([b.batch_no for b in pool])
-	pool.sort(
-		key=lambda b: batch_sort_key(
-			b.batch_no, ranks.get(b.batch_no), mode or "consume"
+	if claim:
+		pool = _claim_capped_batches(se, claim, pool, ranks, item_code)
+	else:
+		pool.sort(
+			key=lambda b: (
+				rank_sort_key(owners.get(b.batch_no), hybrid) if hybrid else 0,
+				batch_sort_key(b.batch_no, ranks.get(b.batch_no), mode or "consume"),
+			)
 		)
-	)
 
 	available = flt(sum(flt(b.qty) for b in pool))
 	allocation, shortfall = allocate_in_order(
 		[(b.batch_no, flt(b.qty)) for b in pool], need, _fifo_precision()
 	)
 	if round(shortfall, 6) > 0:
+		if claim:
+			_throw_tree_claim_short(se, claim, item_code, s_wh, need, pool, ranks)
 		if hybrid:
 			throw_no_customer_batch(hybrid, item_code, s_wh, need, available)
 		_throw_insufficient(item_code, need, s_wh, available)
 	if not allocation:
 		return []
+	if claim:
+		_record_claim_taken(se, item_code, allocation)
 
 	out = []
 	base = _row_to_append_dict(row)
@@ -226,8 +245,177 @@ def _expand_source_rows_for_fifo(se, row, mode=None):
 	return out
 
 
+def _read_source_batches(se, item_code, s_wh):
+	"""Whole balance-capped batch pool of ``item_code`` in ``s_wh`` at the SE's posting time."""
+	kwargs = frappe._dict(
+		posting_date=se.posting_date,
+		posting_time=se.posting_time,
+		item_code=item_code,
+		warehouse=s_wh,
+		for_stock_levels=False,
+		consider_negative_batches=False,
+	)
+	return capped_auto_batch_nos(kwargs) or []
+
+
 def _fifo_precision():
 	return frappe.get_precision("Stock Entry Detail", "transfer_qty") or 3
+
+
+def _tree_draw_claim(se, item_code, s_wh, mode=None):
+	"""The drawing tree's claim on ``s_wh`` (``tree_stock_entry.tree_draw_claim``), or ``None``.
+
+	Only a CONSUMING draw out of the tree's own MSL warehouse is steered: the casting gain draw
+	(``Material Transfer (WORK ORDER)``) that ``_stamp_se_header`` tags with the tree it casts.
+	The employee's MSL is shared by every tree for that operator, and customer-first FIFO over it
+	let one tree's draw take another tree's customer metal, so that tree's Receive later found
+	nothing of its own ownership left. A loss write-off, a draw from any other warehouse, an
+	untagged entry, or a tree that issued nothing of this item there keeps the plain order.
+	"""
+	if (mode or "consume") != "consume" or not s_wh:
+		return None
+	tree_name = getattr(se, "custom_tree_number", None)
+	if not tree_name or not isinstance(tree_name, str):
+		return None
+	if frappe.db.get_value("Tree Number", tree_name, "msl_warehouse") != s_wh:
+		return None
+
+	# Imported here: tree_stock_entry imports this module.
+	from jewellery_erpnext.jewellery_erpnext.doctype.tree_number.doc_events.tree_stock_entry import (
+		tree_draw_claim,
+	)
+
+	return tree_draw_claim(tree_name, item_code, s_wh)
+
+
+def _claim_owner(batch_no, meta, item_code=None):
+	"""The normalised ``(inventory_type, customer)`` of a batch, exactly as its row is stamped."""
+	meta = meta or {}
+	return normalize_ownership(
+		meta.get("inventory_type"),
+		meta.get("customer"),
+		batch_no=batch_no,
+		item_code=item_code,
+	)
+
+
+def _claim_taken(se, item_code):
+	"""``{batch_no: qty}`` earlier rows of THIS entry already drew under the tree's claim.
+
+	The claim is read from submitted entries, so it cannot see the rows of the entry being built: an
+	entry with two rows of the same item would otherwise let each row spend the whole claim.
+	"""
+	ledger = se.flags.get("tree_claim_taken")
+	if ledger is None:
+		ledger = se.flags.tree_claim_taken = {}
+	return ledger.setdefault(item_code, {})
+
+
+def _record_claim_taken(se, item_code, allocation):
+	taken = _claim_taken(se, item_code)
+	for batch_no, qty in allocation:
+		taken[batch_no] = flt(taken.get(batch_no)) + flt(qty)
+
+
+def _claim_capped_batches(se, claim, batches, ranks, item_code):
+	"""``[_dict(batch_no, qty)]`` a tree's draw may take, in order, each ``qty`` already capped.
+
+	The rule: a draw for a tree takes, of each owner, at most what the tree itself issued of that
+	owner into the MSL warehouse and has not drawn back yet -- however much more of that owner's
+	metal, even of the very same batch, sits in the operator's shared warehouse.
+
+	1. The tree's own batches (``claim.own``), customer metal first as before, each capped at the
+	   smaller of what is physically there and what the tree still owes on that batch.
+	2. Only then other batches of an owner the tree issued (a stand-in for own metal another job
+	   already used up), capped so own and stand-in together never pass ``claim.tier_owed`` of
+	   that owner.
+	3. Nothing of any other owner.
+
+	Earlier rows of the same entry (``_claim_taken``) are subtracted first. ``batches`` are the
+	source pool rows (``batch_no`` / ``qty``); ``ranks`` their ``batch_priority_map``.
+	"""
+	prec = _fifo_precision()
+	eps = (10**-prec) / 2
+	taken = _claim_taken(se, item_code)
+
+	owner_of = {
+		b.batch_no: _claim_owner(b.batch_no, ranks.get(b.batch_no), item_code)
+		for b in batches
+	}
+	tier_left = {t: flt(q, prec) for t, q in (claim.tier_owed or {}).items()}
+	for batch_no, qty in taken.items():
+		tier = owner_of.get(batch_no) or _claim_owner(
+			batch_no, batch_priority_map([batch_no]).get(batch_no), item_code
+		)
+		if tier in tier_left:
+			tier_left[tier] = flt(tier_left[tier] - flt(qty), prec)
+
+	def consume_order(rows):
+		return sorted(
+			rows,
+			key=lambda b: batch_sort_key(b.batch_no, ranks.get(b.batch_no), "consume"),
+		)
+
+	own = consume_order([b for b in batches if b.batch_no in claim.own])
+	others = consume_order(
+		[
+			b
+			for b in batches
+			if b.batch_no not in claim.own and owner_of[b.batch_no] in tier_left
+		]
+	)
+
+	out = []
+	for b in own:
+		tier = owner_of[b.batch_no]
+		cap = min(
+			flt(b.qty) - flt(taken.get(b.batch_no)),
+			flt(claim.own.get(b.batch_no)) - flt(taken.get(b.batch_no)),
+			flt(tier_left.get(tier)),
+		)
+		cap = flt(cap, prec)
+		if cap > eps:
+			out.append(frappe._dict(batch_no=b.batch_no, qty=cap))
+			tier_left[tier] = flt(tier_left[tier] - cap, prec)
+	for b in others:
+		tier = owner_of[b.batch_no]
+		cap = flt(
+			min(flt(b.qty) - flt(taken.get(b.batch_no)), flt(tier_left.get(tier))), prec
+		)
+		if cap > eps:
+			out.append(frappe._dict(batch_no=b.batch_no, qty=cap))
+			tier_left[tier] = flt(tier_left[tier] - cap, prec)
+	return out
+
+
+def _throw_tree_claim_short(se, claim, item_code, s_wh, need, pool, ranks):
+	"""Refuse a tree's draw that would need more of an owner than the tree issued."""
+	prec = _fifo_precision()
+	available = {}
+	for b in pool:
+		tier = _claim_owner(b.batch_no, ranks.get(b.batch_no), item_code)
+		available[tier] = flt(available.get(tier)) + flt(b.qty)
+
+	def label(tier):
+		inventory_type, customer = tier
+		return f"{inventory_type} {customer}" if customer else inventory_type
+
+	lines = [
+		_("{0}: still owed {1}, available to this tree {2}").format(
+			label(t),
+			flt(claim.tier_owed.get(t), prec),
+			flt(available.get(t), prec),
+		)
+		for t in sorted(claim.tiers, key=lambda t: (t[1] is None, label(t)))
+	]
+	frappe.throw(
+		_(
+			"Tree {0}, Item {1}: this receive needs {2} g from {3}, but a tree may only take back "
+			"what it issued there, owner by owner. Other owners' metal in the warehouse, and more "
+			"of an owner than the tree issued, are not used.<br>{4}"
+		).format(claim.tree, item_code, flt(need, prec), s_wh, "<br>".join(lines)),
+		title=_("Tree metal not available"),
+	)
 
 
 def _throw_insufficient(item_code, need, s_wh, got):
@@ -238,7 +426,9 @@ def _throw_insufficient(item_code, need, s_wh, got):
 	)
 
 
-def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mode=None):
+def _select_fifo_batches_reservable_at_dest(
+	se, item_code, s_wh, t_wh, need, mode=None, claim=None, source_batches=None
+):
 	"""Pick source batches that can also be *reserved* at the destination.
 
 	Walks the source warehouse batches in ownership-tier order (then FIFO within a
@@ -247,20 +437,19 @@ def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mod
 	across the rest. Returns a list of ``frappe._dict(batch_no, qty)`` that covers
 	``need``, or ``None`` when the reservable batches cannot cover it (caller falls
 	back to the plain pool, which is ranked the same way).
+
+	``claim`` (``_tree_draw_claim``) replaces that order with the tree's capped pool
+	(``_claim_capped_batches``), so the reservable pick never takes more than the tree issued.
+
+	``source_batches`` is the caller's ``capped_auto_batch_nos`` result for this
+	same (item, ``s_wh``, posting date/time); when given it is used instead of a
+	second identical read. It is only filtered and sorted into a new list here,
+	never mutated.
 	"""
-	all_batches = (
-		capped_auto_batch_nos(
-			frappe._dict(
-				posting_date=se.posting_date,
-				posting_time=se.posting_time,
-				item_code=item_code,
-				warehouse=s_wh,
-				for_stock_levels=False,
-				consider_negative_batches=False,
-			)
-		)
-		or []
-	)
+	if source_batches is not None:
+		all_batches = source_batches
+	else:
+		all_batches = _read_source_batches(se, item_code, s_wh)
 	candidates = [b for b in all_batches if flt(b.get("qty")) > 0]
 	if not candidates:
 		return None
@@ -272,11 +461,6 @@ def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mod
 	ranks = batch_priority_map([c.batch_no for c in candidates])
 	candidates.sort(
 		key=lambda c: ((ranks.get(c.batch_no) or {}).get("creation") or "", c.batch_no)
-	)
-	candidates.sort(
-		key=lambda c: batch_sort_key(
-			c.batch_no, ranks.get(c.batch_no), mode or "consume"
-		)
 	)
 
 	# Destination actual qty (ignoring reservations) and active reserved qty,
@@ -308,20 +492,33 @@ def _select_fifo_batches_reservable_at_dest(se, item_code, s_wh, t_wh, need, mod
 		)
 	}
 
+	# Over-reserved at the destination: even after the transfer adds qty, the batch's
+	# available-to-reserve would stay <= 0, so ERPNext would reject it. Dropped BEFORE the
+	# claim caps, so a same-owner stand-in can take the share an over-reserved own batch
+	# leaves unused.
 	eps = 1e-6
+	candidates = [
+		c
+		for c in candidates
+		if flt(dest_actual.get(c.batch_no, 0.0))
+		- flt(dest_reserved.get(c.batch_no, 0.0))
+		>= -eps
+	]
+
+	if claim:
+		candidates = _claim_capped_batches(se, claim, candidates, ranks, item_code)
+	else:
+		candidates.sort(
+			key=lambda c: batch_sort_key(
+				c.batch_no, ranks.get(c.batch_no), mode or "consume"
+			)
+		)
+
 	allocation = []
 	remaining = need
 	for b in candidates:
 		if remaining <= eps:
 			break
-		# Over-reserved at the destination: even after the transfer adds qty, the
-		# batch's available-to-reserve would stay <= 0, so ERPNext would reject it.
-		if (
-			flt(dest_actual.get(b.batch_no, 0.0))
-			- flt(dest_reserved.get(b.batch_no, 0.0))
-			< -eps
-		):
-			continue
 		take = min(flt(b.qty), remaining)
 		if take <= eps:
 			continue

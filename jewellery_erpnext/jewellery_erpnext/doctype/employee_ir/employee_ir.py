@@ -88,6 +88,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.mould_ut
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.precision import (
 	round_employee_ir_weights_to_precision,
+	set_received_gross_wt_with_finding,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.subcontracting_utils import (
 	create_so_for_subcontracting,
@@ -106,6 +107,8 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.tree_cas
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.validation_utils import (
 	get_loss_qty_in_grams,
+	receive_delay_refuses,
+	throw_receive_delay,
 	validate_duplication_and_gr_wt,
 	validate_employee_ir_receive_delay,
 	validate_loss_qty,
@@ -235,6 +238,10 @@ class EmployeeIR(Document):
 			validate_employee_ir_supplier_limit(self)
 		else:
 			validate_employee_ir_receive_delay(self)
+			# Refused already when this attempt skipped its pre-locks (prelock_receive_submit):
+			# it must not go on without them, so a check that passes only now still refuses.
+			if self.flags.get(RECEIVE_DELAY_REFUSED_FLAG):
+				throw_receive_delay()
 
 	def on_submit(self):
 		from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.close_open import (
@@ -341,6 +348,7 @@ class EmployeeIR(Document):
 		# self.validate_main_slip()
 		# self.update_main_slip()
 		round_employee_ir_weights_to_precision(self)
+		set_received_gross_wt_with_finding(self)
 		self.validate_process_loss()
 		# After validate_process_loss, which rebuilds the automatic loss table of a draft from
 		# the operation rows.
@@ -1393,20 +1401,36 @@ def _posted_customer_loss_rows(employee_ir):
 	)
 
 
+# Set by prelock_receive_submit when the receive-delay rule already refuses the submit attempt.
+RECEIVE_DELAY_REFUSED_FLAG = "receive_delay_refused_before_prelocks"
+
+
 def prelock_receive_submit(eir, submitting=True):
 	"""An Employee Receive SUBMIT takes its Tree / Series / Bin pre-locks before the guard's
 	MOP/MWO block (lock_order RULE D), i.e. before Frappe names the document (a REST
 	insert-and-submit: ``before_insert``) or locks its rows (a saved draft's submit:
 	``check_if_latest``). Decided afresh on every attempt (the flag is per attempt); warn mode
 	keeps the pre-guard placement inside ``on_submit_receive``. ``submitting``: False when the
-	stored document is not a draft (a cancel or an update after submit takes no pre-locks)."""
+	stored document is not a draft (a cancel or an update after submit takes no pre-locks).
+
+	A receive the delay rule refuses (``validate_employee_ir_receive_delay``) takes no pre-locks:
+	it is refused in ``before_submit`` with the same message, after the same checks as before,
+	instead of first waiting up to 50 s for counters it will never use. The rule is read-only;
+	without the pre-locks the guard only reads (``_blocks_now``), as before 11 Dec."""
 	eir.flags[current_operation_guard.RECEIVE_PRELOCKS_FLAG] = False
+	eir.flags[RECEIVE_DELAY_REFUSED_FLAG] = False
 	if (
 		submitting
 		and eir.type == "Receive"
 		and cint(eir.docstatus) == 1
 		and current_operation_guard.enforcing()
 	):
+		# ignore_validate skips before_submit, and with it the delay rule.
+		if not eir.flags.ignore_validate and receive_delay_refuses(eir):
+			# C-06 still comes first, as in take_receive_prelocks: same refusal, same order.
+			_validate_received_gross_wt(eir)
+			eir.flags[RECEIVE_DELAY_REFUSED_FLAG] = True
+			return
 		take_receive_prelocks(eir)
 
 

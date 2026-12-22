@@ -29,6 +29,19 @@ from jewellery_erpnext.jewellery_erpnext.tests import (
 	test_metal_conversion_batch_isolation as mc_isolation,
 )
 
+# Create SNC also refuses unless every work order of the PMO is in the last department
+# (snc._throw_unless_all_in_last_department, covered by test_create_snc_last_department).
+# The work orders here are mocks with no PMO on the site, so that check is switched off.
+_last_department_check = patch.object(snc, "_throw_unless_all_in_last_department")
+
+
+def setUpModule():
+	_last_department_check.start()
+
+
+def tearDownModule():
+	_last_department_check.stop()
+
 
 class _Doc(SimpleNamespace):
 	"""SimpleNamespace that also supports Frappe-style ``.get()`` access."""
@@ -812,7 +825,7 @@ class TestSncFindingSettlement(IntegrationTestCase):
 	"""SNC settles borrowed Finding (F) rows as well as Metal (M) rows.
 
 	A finding is replaced only by the owner's same finding, moved by transfer. Create SNC
-	repacks only within one item group: it never converts the owner's metal into a finding
+	repacks only within one metal/finding class (``Item.variant_of``): it never converts the owner's metal into a finding
 	or a borrowed finding into metal (MAT-STE-74230 / 74231 on gkexport-dummy-v16), so a
 	finding the owner does not hold in a store Raw Material warehouse stops the settlement.
 	"""
@@ -890,6 +903,17 @@ class TestSncFindingSettlement(IntegrationTestCase):
 					snc, "create_material_transfer_work_order", return_value="MT-1"
 				)
 			)
+			# The store-to-store move of a split row's other shares; None (no entry) when the
+			# plan has no split row, as the real one returns.
+			patches["_create_rebalance_transfer"] = enter(
+				patch.object(
+					snc,
+					"_create_rebalance_transfer",
+					side_effect=lambda _mwo, _transfer, moves: "MT-REBALANCE"
+					if moves
+					else None,
+				)
+			)
 			enter(patch.object(snc.frappe.db, "set_value"))
 			result = snc.create_snc(mwo)
 		return result, patches
@@ -926,16 +950,16 @@ class TestSncFindingSettlement(IntegrationTestCase):
 		self.assertEqual([r["item_code"] for r in rows], [M_ITEM, F_ITEM])
 		self.assertEqual(rows[1]["custom_pure_qty"], 0.459)  # 0.5 x 91.75%
 
-	# ---- Create SNC repacks only within one item group -------------------
+	# ---- Create SNC repacks only within one metal/finding class -----------
 
 	def test_conversion_refuses_metal_into_finding_and_finding_into_metal(self):
 		# MAT-STE-74230 (customer 24KT -> finding) and 74231 (regular finding -> 24KT).
 		groups = {
-			M_ITEM: "Metal - V",
-			"M-G-24KT-99.9-Y": "Metal - V",
-			F_ITEM: "Finding - V",
+			M_ITEM: "M",
+			"M-G-24KT-99.9-Y": "M",
+			F_ITEM: "F",
 		}
-		with patch.object(snc, "_item_group", side_effect=groups.get), patch.object(
+		with patch.object(snc, "_item_class", side_effect=groups.get), patch.object(
 			snc.frappe, "new_doc"
 		) as new_doc:
 			for source, target in ((M_ITEM, F_ITEM), (F_ITEM, "M-G-24KT-99.9-Y")):
@@ -954,16 +978,16 @@ class TestSncFindingSettlement(IntegrationTestCase):
 						required_qty=1.0,
 						owner_customer="GJCU0009",
 					)
-				self.assertIn("only within one item group", str(ctx.exception))
+				self.assertIn("only metal into metal", str(ctx.exception))
 				self.assertIn(source, str(ctx.exception))
 				self.assertIn(target, str(ctx.exception))
 		new_doc.assert_not_called()  # refused before any Stock Entry is built
 
-	def test_metal_of_another_purity_stays_in_its_item_group(self):
-		groups = {M_ITEM: "Metal - V", "M-G-24KT-99.9-Y": "Metal - V"}
-		with patch.object(snc, "_item_group", side_effect=groups.get):
-			snc._assert_same_item_group("M-G-24KT-99.9-Y", M_ITEM)  # does not throw
-			snc._assert_same_item_group(M_ITEM, "M-G-24KT-99.9-Y")
+	def test_metal_of_another_purity_stays_in_its_class(self):
+		groups = {M_ITEM: "M", "M-G-24KT-99.9-Y": "M"}
+		with patch.object(snc, "_item_class", side_effect=groups.get):
+			snc._assert_same_item_class("M-G-24KT-99.9-Y", M_ITEM)  # does not throw
+			snc._assert_same_item_class(M_ITEM, "M-G-24KT-99.9-Y")
 
 	# ---- create_snc on finding rows -------------------------------------
 
@@ -1011,7 +1035,8 @@ class TestSncFindingSettlement(IntegrationTestCase):
 	def test_same_item_split_over_two_warehouses_moves_each_part_from_its_own(self):
 		# MWO-KGJPL-EA05130-001-1-91.75-Y-01: the customer's 10.048 g of 22KT sat as 8.399 g in
 		# Model Making RM + 1.649 g in Pre Polish RM. Same item, so no conversion: one
-		# transfer row per part, each from its own warehouse; the receive lands in the first.
+		# transfer row per part, each from its own warehouse; the receive lands whole in the
+		# largest part's warehouse and a store transfer moves the other part on.
 		received = [_receive_row(M_ITEM, 10.048, "Central WO", None, "B-REG-M")]
 		source = {
 			"batch_no": "CUST-15-A",
@@ -1030,6 +1055,16 @@ class TestSncFindingSettlement(IntegrationTestCase):
 			"receive_items"
 		]
 		self.assertEqual([r["t_warehouse"] for r in receive_items], ["Model Making RM"])
+		self.assertEqual([r["qty"] for r in receive_items], [10.048])
+		# The borrowed batch goes on to Pre Polish RM in the 1.649 g taken there.
+		moves = patches["_create_rebalance_transfer"].call_args[0][2]
+		self.assertEqual(
+			[
+				(m["batch_no"], m["qty"], m["s_warehouse"], m["t_warehouse"])
+				for m in moves
+			],
+			[("B-REG-M", 1.649, "Model Making RM", "Pre Polish RM")],
+		)
 		rows = patches["create_material_transfer_work_order"].call_args[0][2]
 		self.assertEqual(
 			[
@@ -1348,7 +1383,7 @@ class TestSncHardening(IntegrationTestCase):
 			snc, "_submit_consuming_stock_entry", side_effect=on_submit
 		), patch.object(
 			snc, "_get_item_purity", side_effect=lambda code: float(code.split("-")[3])
-		), patch.object(snc, "_item_group", side_effect=_template_of), patch.object(
+		), patch.object(snc, "_item_class", side_effect=_template_of), patch.object(
 			snc.frappe.db, "get_value", side_effect=_get_value
 		):
 			snc.create_repack_metal_conversion(
@@ -1640,10 +1675,10 @@ class TestSncConversionCarriesTheLane(lane_downstream._BatchTableCase):
 			)
 			enter(patch.object(snc.frappe.db, "get_value", side_effect=_get_value))
 			# These cases replay MAT-STE-19254's item pair (metal -> finding) to pin the lane
-			# and child-batch naming, which do not depend on the item group. Create SNC no
-			# longer books that pair (TestSncFindingSettlement covers the item-group rule),
-			# so the group check is held level here.
-			enter(patch.object(snc, "_item_group", return_value="SNC-TEST-GROUP"))
+			# and child-batch naming, which do not depend on the item class. Create SNC no
+			# longer books that pair (TestSncFindingSettlement covers the class rule),
+			# so the class check is held level here.
+			enter(patch.object(snc, "_item_class", return_value="SNC-TEST-CLASS"))
 			built.result = snc.create_repack_metal_conversion(
 				mwo=_Doc(
 					name="MWO-WORK-1",
@@ -2137,9 +2172,9 @@ class TestSncLenderSwap(IntegrationTestCase):
 			"_get_snc_source_warehouses": lambda *a, **k: ["Central RM"],
 			"_deferred_receive_warehouse": lambda *a, **k: "Central RM",
 			"find_owner_rm_warehouse": lambda *a, **k: None,
-			"_claim_from_lenders": lambda *a, **k: (lender_takes, [])
-			if lender_takes
-			else None,
+			"_claim_from_lenders": lambda *a, **k: (
+				(lender_takes, []) if lender_takes else None
+			),
 			"find_owner_batch": record("find_owner_batch", lambda *a, **k: next(finds)),
 			"trigger_make_receive": record("receive", {"docname": "MR-A"}),
 			"_swap_with_lender": record(
@@ -2352,8 +2387,9 @@ class TestSncLenderSwap(IntegrationTestCase):
 			patch.object(
 				snc,
 				"get_batch_qty",
-				side_effect=lambda batch_no, warehouse, item_code: (store or 0)
-				- reserved,
+				side_effect=lambda batch_no, warehouse, item_code: (
+					(store or 0) - reserved
+				),
 			)
 		)
 		self.enter(patch.object(snc, "_owner_lenders", return_value=lenders))
@@ -2536,7 +2572,7 @@ class TestSncLenderSwap(IntegrationTestCase):
 		)
 		self.enter(
 			patch.object(
-				snc, "_is_customer_gold", side_effect=lambda m: m.name == "MWO-OWN"
+				snc, "_is_customer_gold", side_effect=lambda m, **k: m.name == "MWO-OWN"
 			)
 		)
 		self.enter(patch.object(snc, "_hybrid_finding_context", return_value=None))
