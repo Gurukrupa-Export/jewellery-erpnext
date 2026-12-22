@@ -317,10 +317,15 @@ def create_snc(mwo):
 	# in the same run would reference a Stock Reservation Entry the first had already
 	# cancelled and recreated.
 	#
-	# A same-item row whose owner stock was split across SEVERAL warehouses returns the
-	# borrowed gold to each of them, in exactly the qty taken there (Model Making 5.000 +
-	# Central 9.900 out -> Model Making 5.000 + Central 9.900 back), not all to the first.
-	# A conversion row keeps one landing warehouse: its mirror leg consumes the borrowed
+	# Every row is received as ONE line out of the work-order warehouse. A same-item row
+	# whose owner stock was split across SEVERAL warehouses lands in the warehouse that gave
+	# the most, and _create_rebalance_transfer below moves the rest on, so each warehouse
+	# gets back exactly what it gave (Model Making 5.000 + Central 9.900 out -> Model Making
+	# 5.000 + Central 9.900 back). Not two receive lines: the work-order warehouse is
+	# normally fully reserved, and ERPNext checks a second outward line of the same item
+	# against the balance it stored after the first (rounded to the site's float precision),
+	# which can fall just under the other work orders' reservations and refuse the receive.
+	# A conversion row keeps its source warehouse: its mirror leg consumes the borrowed
 	# batch there and already puts the owner's item back into each warehouse (target_parts).
 	receive_items = [
 		_receive_item(row, source, convert) for row, source, convert in plan
@@ -339,6 +344,9 @@ def create_snc(mwo):
 		]
 	created["make_receive"] = trigger_make_receive(
 		mwo, receive_items[0]["t_warehouse"], receive_items=receive_items
+	)
+	created["rebalance"] = _create_rebalance_transfer(
+		mwo, original_transfer, _rebalance_moves(plan)
 	)
 	if deferred:
 		created["swaps"] = _settle_deferred_rows(
@@ -1092,14 +1100,93 @@ def _no_owner_stock_message(owner_customer, row, warehouses=None, company=None):
 
 
 def _receive_item(row, source, convert):
-	"""The Make Receive item for one settled row: landed in its source warehouse, or -- for a
-	same-item row drawn from several warehouses -- split by ``t_warehouse_parts`` so each
-	warehouse gets back what its replacement gave up."""
-	item = dict(row, t_warehouse=source["warehouse"])
+	"""The Make Receive item for one settled row: ONE line, landed in its source warehouse --
+	or, for a same-item row drawn from several warehouses, in the one that gave the most
+	(:func:`_rebalance_moves` then sends the other shares on)."""
 	shares = None if convert else _warehouse_shares(source)
-	if shares:
-		item["t_warehouse_parts"] = _scale_shares(shares, row["qty"])
-	return item
+	landing = _landing_warehouse(shares) if shares else source["warehouse"]
+	return dict(row, t_warehouse=landing)
+
+
+def _landing_warehouse(shares):
+	"""The warehouse of the largest share (the first one on a tie)."""
+	return max(shares, key=lambda share: flt(share[1], 3))[0]
+
+
+def _rebalance_moves(plan):
+	"""Store-to-store moves that finish returning borrowed gold per warehouse.
+
+	A same-item row whose owner stock came from several warehouses was received whole into
+	the largest share's warehouse; each other warehouse now gets the borrowed batch in exactly
+	the qty its replacement gave up (14.900 received into Central RM -> 5.000 moved on to
+	Model Making RM). Conversion rows and rows drawn from one warehouse need no move."""
+	moves = []
+	for row, source, convert in plan:
+		shares = None if convert else _warehouse_shares(source)
+		if not shares:
+			continue
+		landing = _landing_warehouse(shares)
+		total_qty = flt(row["qty"], 3)
+		for warehouse, qty in _scale_shares(shares, total_qty):
+			if warehouse == landing or qty <= 0:
+				continue
+			moves.append(
+				{
+					"item_code": row["item_code"],
+					"batch_no": row["batch_no"],
+					"qty": qty,
+					"custom_pure_qty": flt(
+						flt(row.get("custom_pure_qty")) * qty / total_qty, 3
+					)
+					if total_qty
+					else 0.0,
+					"s_warehouse": landing,
+					"t_warehouse": warehouse,
+					"inventory_type": row.get("inventory_type") or "Regular Stock",
+					"customer": row.get("batch_customer"),
+				}
+			)
+	return moves
+
+
+def _create_rebalance_transfer(mwo, original_transfer, moves):
+	"""Submit ONE store-to-store 'Material Transfer' for ``moves``; ``None`` when there are
+	none. Store Raw Material warehouses carry no work-order reservation, so unlike a second
+	Make Receive line out of the work-order warehouse this cannot trip the reserved-stock
+	check. No manufacturing operation is stamped: the gold never re-enters the operation."""
+	if not moves:
+		return None
+	se = frappe.new_doc("Stock Entry")
+	se.update(
+		{
+			# The plain base type: add_to_transit = 0, a direct one-shot move (the same entry
+			# cg_settle books its warehouse-to-warehouse moves with). ``auto_created`` keeps
+			# CustomStockEntry.update_batches from re-picking the batch by FIFO.
+			"stock_entry_type": "Material Transfer",
+			"purpose": "Material Transfer",
+			"add_to_transit": 0,
+			"auto_created": 1,
+			"inventory_type": moves[0]["inventory_type"],
+			"_customer": moves[0]["customer"],
+			"company": mwo.company,
+			"branch": original_transfer.branch,
+			"from_warehouse": moves[0]["s_warehouse"]
+			if len({move["s_warehouse"] for move in moves}) == 1
+			else None,
+			"to_warehouse": moves[0]["t_warehouse"]
+			if len({move["t_warehouse"] for move in moves}) == 1
+			else None,
+			"remarks": _(
+				"Create SNC: borrowed gold of {0} returned to each store warehouse in the qty "
+				"its replacement was drawn from there."
+			).format(mwo.name),
+		}
+	)
+	for move in moves:
+		_append_item(se, dict(move))
+	se.insert(ignore_permissions=True)
+	_submit_consuming_stock_entry(se)
+	return se.name
 
 
 def _scale_shares(shares, total_qty):
@@ -1531,10 +1618,6 @@ def _snc_request_id(mwo, target_warehouse, receive_items):
 		f"{row.get('stock_reservation_entry')}:{row.get('stock_reservation_entry_detail')}"
 		f":{row.get('batch_no')}:{row.get('t_warehouse') or target_warehouse}"
 		f":{flt(row.get('qty'), 3)}"
-		+ "".join(
-			f":{warehouse}={flt(qty, 3)}"
-			for warehouse, qty in (row.get("t_warehouse_parts") or [])
-		)
 		for row in receive_items
 	)
 	key = f"{mwo.name}|{'|'.join(rows)}"
