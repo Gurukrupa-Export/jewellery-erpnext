@@ -7,6 +7,9 @@ from frappe.utils import flt
 from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
 	is_demo_customer,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.making_rate_rule import (
+	metal_uses_rate_per_pc,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	filters_key,
 	run_cached,
@@ -209,7 +212,6 @@ def get_gold_rate(self):
 
 	# Initialize the amount variable
 	amount = 0
-	finding_amount = 0
 	metal_purity_data = frappe._dict()
 
 	# Set rates in metal_detail and finding_detail child tables
@@ -756,7 +758,7 @@ def get_metal_and_finding_making_rate(self, sub_category, setting_type):
 		)
 		if (
 			not subcategory_data.get(subcat_subcategory)
-			and subcategory_data.get(subcat_subcategory) != False
+			and subcategory_data.get(subcat_subcategory) is not False
 		):
 			subquery = run_cached(
 				(
@@ -829,7 +831,7 @@ def get_metal_and_finding_making_rate(self, sub_category, setting_type):
 			# Subquery to check for existence
 			if (
 				not finding_subcategory_data.get(sub_category)
-				and finding_subcategory_data.get(sub_category) != False
+				and finding_subcategory_data.get(sub_category) is not False
 			):
 				subquery = run_cached(
 					("mcp_item_subcategory_count", sub_category, self.customer),
@@ -898,7 +900,6 @@ def get_metal_and_finding_making_rate(self, sub_category, setting_type):
 
 
 def _set_total_making_charges(self, metal, making_charge_details):
-	charges_details = {row.metal_purity: row for row in making_charge_details}
 	# Calculate the making charges for each metal and finding
 	# making_charges = charges_details.get(metal.metal_purity) or {}
 	if len(making_charge_details) > 0:
@@ -919,10 +920,20 @@ def _set_total_making_charges(self, metal, making_charge_details):
 					additional_net_weight = metal.additional_net_weight
 					self.set_additional_rate = True
 			# Calculate the making charges
-			if self.metal_and_finding_weight < (
-				making_charges.get("rate_per_gm_threshold") or 0
-			):
-				metal_making_charges = making_charges.get("rate_per_pc")
+			if metal.parentfield == "metal_detail":
+				# Metal row: threshold < its own weight -> flat Rate per pc as both rate and
+				# amount; otherwise Rate per gm and Rate per gm x weight.
+				use_rate_per_pc = metal_uses_rate_per_pc(
+					metal.quantity, making_charges.get("rate_per_gm_threshold")
+				)
+			else:
+				use_rate_per_pc = self.metal_and_finding_weight < (
+					making_charges.get("rate_per_gm_threshold") or 0
+				)
+			if use_rate_per_pc:
+				metal_making_charges = flt(making_charges.get("rate_per_pc"))
+				if metal.parentfield == "metal_detail":
+					metal.making_rate = metal_making_charges
 			else:
 				metal_making_charges = metal.making_rate * (
 					metal.quantity + additional_net_weight
