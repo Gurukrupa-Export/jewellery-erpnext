@@ -474,13 +474,32 @@ function set_filters_on_parent_table_fields(frm, fields) {
 		});
 	});
 }
+// Live preview of Receive Gross Wt + Finding; validate (doc_events/precision.py) sets the saved value.
+function set_received_gross_wt_with_finding(cdt, cdn) {
+	const row = locals[cdt][cdn];
+	const total = flt(
+		flt(row.received_gross_wt, 3) + flt(row.finding_wt1, 3) + flt(row.finding_wt2, 3),
+		3
+	);
+	if (flt(row.received_gross_wt_with_finding, 3) !== total) {
+		frappe.model.set_value(cdt, cdn, "received_gross_wt_with_finding", total);
+	}
+}
+
 frappe.ui.form.on("Employee IR Operation", {
+	finding_wt1: function (frm, cdt, cdn) {
+		set_received_gross_wt_with_finding(cdt, cdn);
+	},
+	finding_wt2: function (frm, cdt, cdn) {
+		set_received_gross_wt_with_finding(cdt, cdn);
+	},
 	received_gross_wt: function (frm, cdt, cdn) {
 		var child = locals[cdt][cdn];
 		// console.log(child.manufacturing_operation);
 		if (frm.doc.type == "Issue") {
 			frappe.throw(__("Transaction type must be a <b>Receive</b>"));
 		}
+		set_received_gross_wt_with_finding(cdt, cdn);
 		if (child.received_gross_wt && frm.doc.type == "Receive") {
 			var mwo = child.manufacturing_work_order;
 			var gwt = child.gross_wt || 0;
