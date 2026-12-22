@@ -564,6 +564,104 @@ class TestPendingTransit(_Base):
 	def test_nothing_in_transit_saves(self):
 		self._validate({"Waxing RM - KGJPL": "Waxing - KGJPL"}, legs=[], stock=[])
 
+	# -- received by Department IR, waiting for the MOP EOD sync to post it -----------------------
+
+	PRE_POLISH_LEG = frappe._dict(
+		name="MAT-STE-131548",  # the EOD entry of 21 Dec 19:00
+		item_code="M-G-22KT-91.75-Y",
+		qty=12.181,
+		s_warehouse="Assembly WIP WH 13 - KGJPL",
+		t_warehouse="Pre Polish Transit - KGJPL",
+		source_department="Assembly - KGJPL",
+		transit_department="Pre Polish - KGJPL",
+		manufacturing_operation="MOP-RX020K",
+	)
+	PRE_POLISH_STOCK = {
+		"item_code": "M-G-22KT-91.75-Y",
+		"warehouse": "Pre Polish Transit - KGJPL",
+		"department": "Pre Polish - KGJPL",
+		"actual_qty": 12.181,
+	}
+	# Department-IR Receive at 19:32: Pre Polish Transit -> Pre Polish WO, not yet synced
+	RECEIVED_LOG = frappe._dict(
+		manufacturing_operation="MOP-RX020K",
+		from_warehouse="Pre Polish Transit - KGJPL",
+		to_warehouse="Pre Polish WO - KGJPL",
+	)
+
+	def _validate_pre_polish(self, mop_logs, stock=None):
+		self.mop_log_filters = []
+
+		def fake_get_all(doctype, filters=None, fields=None, **kwargs):
+			self.assertEqual(doctype, "MOP Log")
+			self.mop_log_filters.append(filters)
+			return mop_logs
+
+		self.stack.enter_context(
+			patch.object(sr.frappe, "get_all", side_effect=fake_get_all)
+		)
+		self._validate(
+			{"Pre Polish WO - KGJPL": "Pre Polish - KGJPL"},
+			legs=[self.PRE_POLISH_LEG],
+			stock=[stock or self.PRE_POLISH_STOCK],
+		)
+
+	def test_received_and_waiting_for_eod_saves(self):
+		self._validate_pre_polish([self.RECEIVED_LOG])
+		# only unsynced, live logs out of the leg's own transit warehouse count
+		self.assertEqual(
+			self.mop_log_filters,
+			[
+				{
+					"manufacturing_operation": ["in", ["MOP-RX020K"]],
+					"from_warehouse": ["in", ["Pre Polish Transit - KGJPL"]],
+					"is_synced": 0,
+					"is_cancelled": 0,
+				}
+			],
+		)
+
+	def test_not_received_yet_refuses(self):
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate_pre_polish([])
+		self.assertIn(
+			"MAT-STE-131548: M-G-22KT-91.75-Y - 12.181 in Pre Polish Transit - KGJPL",
+			str(raised.exception),
+		)
+
+	def test_a_log_that_stays_in_transit_is_not_a_receive(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._validate_pre_polish(
+				[
+					frappe._dict(
+						self.RECEIVED_LOG, to_warehouse="Pre Polish Transit - KGJPL"
+					)
+				]
+			)
+
+	def test_receive_of_another_operation_does_not_excuse_the_leg(self):
+		with self.assertRaises(frappe.ValidationError):
+			self._validate_pre_polish(
+				[frappe._dict(self.RECEIVED_LOG, manufacturing_operation="MOP-OTHER")]
+			)
+
+	def test_transit_stock_beyond_the_received_leg_still_refuses(self):
+		stock = dict(self.PRE_POLISH_STOCK, actual_qty=20.0)
+		with self.assertRaises(frappe.ValidationError) as raised:
+			self._validate_pre_polish([self.RECEIVED_LOG], stock=stock)
+		message = str(raised.exception)
+		self.assertNotIn("MAT-STE-131548", message)
+		self.assertIn(
+			"M-G-22KT-91.75-Y - 7.819 in Pre Polish Transit - KGJPL "
+			"(to be received by Pre Polish - KGJPL)",
+			message,
+		)
+
+	def test_legs_without_an_operation_skip_the_mop_log_read(self):
+		with patch.object(sr.frappe, "get_all") as get_all:
+			self.assertEqual(sr.received_awaiting_eod(LEGS), set())
+		get_all.assert_not_called()
+
 	def test_hook_is_wired_on_save(self):
 		events = hooks.doc_events["Stock Reconciliation"]
 		validate = events["validate"]
