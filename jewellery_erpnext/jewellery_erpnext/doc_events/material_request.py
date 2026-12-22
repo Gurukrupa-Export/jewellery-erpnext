@@ -1006,6 +1006,25 @@ def _transfer_se_manufacturer(mr, se_doc):
 	return manufacturer
 
 
+def _realign_alternatives_to_reserve(mr, reserve_rows):
+	"""Point each request row whose alternative changed after reservation back at the item
+	its reserve row moved. Written without validation: rows are locked after Draft, and this
+	only restores what the reservation already booked."""
+	rows_by_name = {row.name: row for row in mr.items}
+	for reserved in reserve_rows:
+		row = rows_by_name.get(reserved.material_request_item)
+		if not row or (row.custom_alternative_item or row.item_code) == reserved.item_code:
+			continue
+		frappe.db.set_value(
+			"Material Request Item",
+			row.name,
+			"custom_alternative_item",
+			reserved.item_code,
+			update_modified=False,
+		)
+		row.custom_alternative_item = reserved.item_code
+
+
 def _create_transfer_se(mr_name):
 	"""Core copy + submit, factored out so it can be retried as one idempotent unit."""
 	mr = frappe.get_doc("Material Request", mr_name)
@@ -1050,10 +1069,13 @@ def _create_transfer_se(mr_name):
 	if manufacturer:
 		new_se_doc.manufacturer = manufacturer
 
-	mr_item_to_alternative = {}
-	for item_row in mr.items:
-		if item_row.custom_alternative_item:
-			mr_item_to_alternative[item_row.name] = item_row.custom_alternative_item
+	# The reserve entry already moved ``custom_alternative_item or item_code`` as it stood at
+	# reservation, with that item's own batch, so the transfer moves exactly that. Swapping in
+	# an alternative chosen after reservation paired the reserved batch with another item
+	# ("Batch ... does not belong to Item", KGJPL-MR-MF-26-66012: 6B reserved, 4 set later).
+	# The request row is pointed back at the reserved item so this entry, and the steps
+	# after it, match the row.
+	_realign_alternatives_to_reserve(mr, new_se_doc.items)
 
 	# ``mr`` is already loaded with its child rows, and the copied SE's rows were stamped from
 	# them, so the warehouses are resolved in memory instead of read back. Being in-memory
@@ -1062,10 +1084,6 @@ def _create_transfer_se(mr_name):
 	mri_warehouse_by_name = mri_warehouse_map(new_se_doc.items, mr)
 
 	for row in new_se_doc.items:
-		alternative_item = mr_item_to_alternative.get(row.material_request_item)
-		if alternative_item:
-			row.item_code = alternative_item
-
 		original_t_warehouse = mri_warehouse_by_name.get(row.material_request_item)
 		row.s_warehouse = row.t_warehouse
 		row.t_warehouse = original_t_warehouse
