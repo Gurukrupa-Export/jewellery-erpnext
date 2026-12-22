@@ -23,7 +23,10 @@ that is not pure-mock; it exists because the operator/priority bug was invisible
 asserting against the same model that was wrong.
 """
 
+import inspect
 import json
+import sys
+import types
 from unittest.mock import MagicMock, patch
 
 import frappe
@@ -1233,10 +1236,12 @@ class TestRealDocumentNamingRule(IntegrationTestCase):
 
 	def test_naming_actually_uses_the_rule_and_increments_its_counter(self):
 		rule = self._rule(self.TYPE_A, "ZZA-SE-MINT-.YY.-")
-		before = frappe.db.get_value("Document Naming Rule", rule.name, "counter")
+		# Wherever the installed frappe keeps the count: the rule's own row before 16.68, the
+		# tabSeries row of the resolved prefix (ZZA-SE-MINT-26-) from 16.68.
+		before = shard_mod.effective_rule_counter(rule)
 		doc = self._stub(self.TYPE_A)
 		set_new_name(doc)
-		after = frappe.db.get_value("Document Naming Rule", rule.name, "counter")
+		after = shard_mod.effective_rule_counter(rule)
 		self.assertTrue(
 			doc.name.startswith("ZZA-SE-MINT-"), f"unexpected name {doc.name!r}"
 		)
@@ -1315,3 +1320,108 @@ class TestRealDocumentNamingRule(IntegrationTestCase):
 		frappe.cache_manager.clear_doctype_map("Document Naming Rule", "Stock Entry")
 		frappe.db.commit()
 		return super().tearDown()
+
+
+class TestRuleCounterFollowsFrappe(IntegrationTestCase):
+	"""frappe 16.68 (a533703fb) counts a rule's names in the tabSeries row of its prefix
+	resolved for today; the rule's `counter` field is frozen there. The planner must read and
+	seed the count where the installed frappe keeps it."""
+
+	KEY = "KGJPL-SE-MF-26-"
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _switch(self, on):
+		return patch.object(
+			shard_mod_lock_order, "naming_rules_count_in_series", return_value=on
+		)
+
+	def _rule(self, counter=3):
+		return frappe._dict(
+			name="R1",
+			prefix="KGJPL-SE-MF-.YY.-",
+			prefix_digits=5,
+			counter=counter,
+			disabled=0,
+		)
+
+	def test_before_16_68_the_count_is_the_rules_counter(self):
+		with self._switch(False), patch.object(frappe.db, "sql") as sql:
+			self.assertEqual(shard_mod.effective_rule_counter(self._rule(3)), 3)
+		sql.assert_not_called()
+
+	def test_from_16_68_the_count_is_the_resolved_prefixs_series_row(self):
+		with (
+			self._switch(True),
+			patch.object(shard_mod, "_resolved_prefix", return_value=self.KEY),
+			patch.object(frappe.db, "sql", return_value=((41,),)) as sql,
+		):
+			self.assertEqual(shard_mod.effective_rule_counter(self._rule(3)), 41)
+		self.assertIn("`tabSeries`", sql.call_args.args[0])
+		self.assertEqual(sql.call_args.args[1], (self.KEY,))
+
+	def test_a_series_row_not_yet_created_counts_as_zero(self):
+		with (
+			self._switch(True),
+			patch.object(shard_mod, "_resolved_prefix", return_value=self.KEY),
+			patch.object(frappe.db, "sql", return_value=()),
+		):
+			self.assertEqual(shard_mod.effective_rule_counter(self._rule(3)), 0)
+
+	def _problem(self, on, counter, floor):
+		suffix = MagicMock(return_value=floor)
+		with (
+			self._switch(on),
+			patch.object(shard_mod, "_resolved_prefix", return_value=self.KEY),
+			patch.object(shard_mod, "_max_existing_suffix", suffix),
+			patch.object(shard_mod, "effective_rule_counter", return_value=counter),
+		):
+			problem = shard_mod._namespace_problem(self._rule(), [])
+		return problem, suffix
+
+	def test_stale_check_uses_the_series_count_and_this_years_floor(self):
+		problem, suffix = self._problem(True, counter=5, floor=10)
+		self.assertIn("counter=5 is behind the highest existing name (10)", problem)
+		# The floor is read under the RESOLVED prefix, so last year's names do not count.
+		suffix.assert_called_once_with(self.KEY)
+		problem, _ = self._problem(True, counter=10, floor=10)
+		self.assertIsNone(problem)
+
+	def test_before_16_68_the_stale_check_reads_the_whole_stem(self):
+		problem, suffix = self._problem(False, counter=5, floor=10)
+		self.assertIn("behind the highest existing name", problem)
+		suffix.assert_called_once_with("KGJPL-SE-MF-")
+
+	def _seed(self, on, floor):
+		raise_series = MagicMock()
+		fake = types.ModuleType("frappe.patches.v16_0.seed_naming_rule_series")
+		fake.raise_series = raise_series
+		with (
+			self._switch(on),
+			patch.dict(sys.modules, {fake.__name__: fake}),
+			patch.object(shard_mod, "_resolved_prefix", return_value=self.KEY),
+			patch.object(shard_mod, "_max_existing_suffix", return_value=floor),
+		):
+			shard_mod._seed_rule_series("KGJPL-SE-MF-.YY.-")
+		return raise_series
+
+	def test_a_new_rule_seeds_its_series_row_from_16_68(self):
+		self._seed(True, floor=7).assert_called_once_with(self.KEY, 7)
+
+	def test_an_unused_prefix_needs_no_seed(self):
+		self._seed(True, floor=0).assert_not_called()
+
+	def test_before_16_68_the_series_row_is_left_alone(self):
+		self._seed(False, floor=7).assert_not_called()
+
+	def test_both_rule_creators_seed_the_series(self):
+		for creator in (shard_mod.shard, shard_mod.ensure_rules_for_type):
+			with self.subTest(creator=creator.__name__):
+				source = inspect.getsource(creator)
+				self.assertIn('_seed_rule_series(p["prefix"])', source)
+				self.assertLess(
+					source.index("doc.insert(ignore_permissions=True)"),
+					source.index('_seed_rule_series(p["prefix"])'),
+				)
