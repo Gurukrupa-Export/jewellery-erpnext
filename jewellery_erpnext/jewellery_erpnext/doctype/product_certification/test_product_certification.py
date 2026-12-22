@@ -2010,7 +2010,7 @@ def _resolve_tree(tree=None, slips=None, attr_item="M-G-22KT-91.9-Y", ledger=Non
 		patch(f"{PC_MOD}.frappe.db.get_value", _get_value),
 		patch(f"{PC_MOD}.frappe.get_all", _get_all),
 		patch(
-			"jewellery_erpnext.utils.get_item_from_attribute",
+			"jewellery_erpnext.utils._get_item_from_attribute",
 			lambda *a, **k: attr_item,
 		),
 	):

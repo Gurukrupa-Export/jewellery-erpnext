@@ -300,11 +300,11 @@ def _refresh_msl_tracking(warehouse):
 	if not warehouse:
 		return
 	from jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_tracking import (
-		recalculate_msl_tracking,
+		_recalculate_msl_tracking,
 	)
 
 	try:
-		recalculate_msl_tracking(warehouse)
+		_recalculate_msl_tracking(warehouse)
 	except frappe.QueryDeadlockError:
 		# The booking is already rolled back; logging and carrying on would commit the rest
 		# of the request in a fresh transaction, reporting success for nothing.

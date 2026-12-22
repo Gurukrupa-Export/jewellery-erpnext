@@ -6,6 +6,8 @@ from frappe.model.document import Document
 from frappe.model.mapper import get_mapped_doc
 from frappe.utils import flt, get_link_to_form
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 
 class OperationCardTransfer(Document):
 	def on_submit(self):
@@ -103,6 +105,7 @@ def make_stock_return(source_name, oc_doc, self, target_doc=None):
 
 @frappe.whitelist()
 def get_warehouse_from_operation_card(source_name):
+	require_doc_perm("Operation Card", source_name)
 	OperationWarehouse = frappe.qb.DocType("Operation Warehouse")
 	OperationCard = frappe.qb.DocType("Operation Card")
 

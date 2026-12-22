@@ -4,6 +4,8 @@ import frappe
 from frappe import _
 from frappe.model.mapper import get_mapped_doc
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 
 def create_finding_mwo(self, finding_data=None):
 	if not finding_data:
@@ -208,6 +210,7 @@ def create_se_entry(self, stock_data, central_department, warehouse):
 
 @frappe.whitelist()
 def get_items_for_pmo(source_name, target_doc=None, ignore_permissions=False):
+	require_doc_perm("Parent Manufacturing Order", source_name)
 	if isinstance(target_doc, str):
 		target_doc = frappe.get_doc(json.loads(target_doc))
 

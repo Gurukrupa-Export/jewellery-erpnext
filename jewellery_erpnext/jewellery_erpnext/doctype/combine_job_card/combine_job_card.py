@@ -10,6 +10,11 @@ from frappe.query_builder.functions import IfNull, Sum
 from frappe.utils import add_to_date, get_datetime, time_diff, time_diff_in_hours
 
 from jewellery_erpnext.jewellery_erpnext.doc_events.job_card import make_stock_entry
+from jewellery_erpnext.permissions import (
+	require_doc_perm,
+	require_docs_perm,
+	require_doctype_perm,
+)
 
 
 class OverlapError(frappe.ValidationError):
@@ -472,7 +477,9 @@ class CombineJobCard(Document):
 
 @frappe.whitelist()
 def create_stock_entry(job_cards):
+	require_doctype_perm("Stock Entry", "create")
 	job_cards = json.loads(job_cards)
+	require_docs_perm("Job Card", [jc[0] for jc in job_cards])
 	se_created = []
 	for jc in job_cards:
 		doc = frappe.get_doc("Job Card", jc[0])
@@ -490,7 +497,9 @@ def create_stock_entry(job_cards):
 
 @frappe.whitelist()
 def submit_stock_entry(doclist):
+	require_doctype_perm("Stock Entry", "submit")
 	doclist = json.loads(doclist)
+	require_docs_perm("Stock Entry", [row[0] for row in doclist], "submit")
 	failed = []
 	for name in doclist:
 		try:
@@ -506,6 +515,7 @@ def submit_stock_entry(doclist):
 
 @frappe.whitelist()
 def stock_entry_detail(item):
+	require_doc_perm("Job Card", item)
 	job_card = frappe.get_doc("Job Card", item)
 
 	# JobCard = frappe.qb.DocType("Job Card")

@@ -2,9 +2,12 @@ import frappe
 from erpnext.controllers.item_variant import create_variant, get_variant
 from frappe import _
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+
 
 @frappe.whitelist()
 def item_attribute_query(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Attribute Value", "select")
 	args = {
 		"item_attribute": filters.get("item_attribute"),
 		"txt": "%{0}%".format(txt),
@@ -60,6 +63,7 @@ def item_attribute_query(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def set_wo_items_grade(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Attribute Value", "select")
 	bom_no = frappe.db.get_value("Sales Order Item", {"parent": filters.get("sales_order")}, "bom")
 	frappe.logger("utils").debug(filters.get("sales_order"))
 	diamond_quality = frappe.db.get_value("BOM Diamond Detail", {"parent": bom_no}, "quality")
@@ -93,6 +97,7 @@ def set_wo_items_grade(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def get_item_code(item_code, grade):
+	require_doc_perm("Item", item_code)
 	variant_of = frappe.db.get_value("Item", item_code, "variant_of")
 	if variant_of != "D":
 		return item_code
@@ -115,6 +120,7 @@ def get_item_code(item_code, grade):
 
 @frappe.whitelist()
 def set_metal_purity(sales_order):
+	require_doc_perm("Sales Order", sales_order)
 	bom = frappe.db.get_value("Sales Order Item", {"parent": sales_order}, "bom")
 	remark = frappe.db.get_value("Sales Order Item", {"parent": sales_order}, "remarks")
 	metal_purity = frappe.db.get_value("BOM Metal Detail", {"parent": bom}, "purity_percentage")
@@ -123,6 +129,7 @@ def set_metal_purity(sales_order):
 
 @frappe.whitelist()
 def get_scrap_items(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Item", "select")
 	from pypika import functions as fn
 	manufacturing_operation = filters.get("manufacturing_operation")
 
@@ -144,6 +151,7 @@ def get_scrap_items(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def diamond_grades_query(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Attribute Value", "select")
 	cond = ""
 	args = {
 		"customer": filters.get("customer"),
@@ -170,6 +178,7 @@ def diamond_grades_query(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def get_production_item(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Item", "select")
 	Item = frappe.qb.DocType("Item")
 
 	query = frappe.qb.from_(Item).select(Item.name).where(Item.item_group == "Designs")
@@ -180,12 +189,14 @@ def get_production_item(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def set_warehouses(filters=None):
+	require_doctype_perm("Jewellery Settings", "read")
 	js_values = frappe.db.get_single_value("Jewellery Settings", "*", as_dict=True)
 	return js_values
 
 
 @frappe.whitelist()
 def get_wo_operations(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Operation", "select")
 
 	WorkOrderOperation = frappe.qb.DocType("Work Order Operation")
 
@@ -201,6 +212,7 @@ def get_wo_operations(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def get_parcel_place(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Parcel Place List", "select")
 	ParcelPlaceList = frappe.qb.DocType("Parcel Place List")
 	ParcelPlaceMultiSelect = frappe.qb.DocType("Parcel Place MultiSelect")
 
@@ -219,6 +231,7 @@ def get_parcel_place(doctype, txt, searchfield, start, page_len, filters):
 
 @frappe.whitelist()
 def get_customer_mtel_purity(customer, metal_type, metal_touch):
+	require_doc_perm("Customer", customer)
 	MetalCriteria = frappe.qb.DocType("Metal Criteria")
 	rows = (
 		frappe.qb.from_(MetalCriteria)

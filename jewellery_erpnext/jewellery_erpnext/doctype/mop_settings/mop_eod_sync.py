@@ -84,6 +84,8 @@ from frappe.utils import (
 	nowdate,
 )
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 from .eod_lock import (
 	_SOFT_DEADLINE_MINUTES,
 	release_eod_sync_lock,
@@ -2445,6 +2447,7 @@ def backfill_missing_wip_reservations(mwo=None, dry_run=True):
 	  jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.mop_eod_sync.backfill_missing_wip_reservations \
 	  --kwargs "{'mwo': 'MWO-...', 'dry_run': False}"
 	"""
+	require_doctype_perm("MOP Settings", "write")
 	from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 		get_current_mop_balance_rows,
 	)
@@ -2838,6 +2841,7 @@ def heal_reservation_shortfall(mwo=None, dry_run=True, limit=None, warehouse=Non
 	  jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.mop_eod_sync.heal_reservation_shortfall \
 	  --kwargs "{'mwo': 'MWO-...', 'dry_run': False}"
 	"""
+	require_doctype_perm("MOP Settings", "write")
 	from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 		get_current_mop_balance_rows,
 	)
@@ -4587,6 +4591,7 @@ def verify_eod_batch_qty_cache(limit=200, keys=None):
 	Returns ``{"checked": n, "mismatches": [...]}``. Mismatches are the interesting part;
 	an empty list is the pass condition.
 	"""
+	require_doctype_perm("MOP Settings", "write")
 	limit = cint(limit) or 200
 	if isinstance(keys, str):
 		keys = frappe.parse_json(keys)

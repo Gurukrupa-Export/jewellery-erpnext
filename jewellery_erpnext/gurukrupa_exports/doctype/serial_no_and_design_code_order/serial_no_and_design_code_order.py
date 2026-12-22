@@ -7,6 +7,8 @@ import frappe
 from erpnext.setup.utils import get_exchange_rate
 from frappe.model.document import Document
 
+from jewellery_erpnext.permissions import require_doc_perm, require_doctype_perm
+
 
 class SerialNoandDesignCodeOrder(Document):
 	pass
@@ -14,8 +16,12 @@ class SerialNoandDesignCodeOrder(Document):
 
 @frappe.whitelist()
 def make_quotation(source_name, target_doc=None):
+	require_doc_perm("Serial No and Design Code Order", source_name)
+	require_doctype_perm("Quotation", "create")
 	def set_missing_values(source, target):
-		from erpnext.controllers.accounts_controller import get_default_taxes_and_charges
+		from erpnext.controllers.accounts_controller import (
+			get_default_taxes_and_charges,
+		)
 
 		quotation = frappe.get_doc(target)
 		company_currency = frappe.get_cached_value("Company", quotation.company, "default_currency")

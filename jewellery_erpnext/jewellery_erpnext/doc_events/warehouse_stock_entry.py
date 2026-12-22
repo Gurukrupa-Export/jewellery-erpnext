@@ -50,8 +50,8 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership impor
 
 # --- Reused, stable helpers (do not re-implement) --------------------------------------------
 from jewellery_erpnext.jewellery_erpnext.doc_events.warehouse_tracking import (
+	_recalculate_msl_tracking,
 	get_warehouse_item_tracking,
-	recalculate_msl_tracking,
 	validate_no_prior_period_pending,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.main_slip_inject import (
@@ -75,6 +75,7 @@ from jewellery_erpnext.jewellery_erpnext.lock_order import (
 	lock_bins,
 	preallocate_series_for_docs,
 )
+from jewellery_erpnext.permissions import require_doc_perm
 
 MATERIAL_TRANSFER = "Material Transfer"
 # Ledger-invisible transfer type used for the MSL transfer legs (issue + receive-return). Absent
@@ -269,7 +270,7 @@ def _refresh_tracking(warehouse):
 	deadlock (1213, or 1020 under snapshot isolation): InnoDB has already rolled the whole
 	transaction back by then, so it is re-raised."""
 	try:
-		recalculate_msl_tracking(warehouse)
+		_recalculate_msl_tracking(warehouse)
 	except frappe.QueryDeadlockError:
 		# The move is already rolled back; logging and carrying on would commit the rest of the
 		# request in a fresh transaction, reporting success for nothing.
@@ -287,6 +288,7 @@ def _refresh_tracking(warehouse):
 @frappe.whitelist()
 def get_receivable_items(warehouse):
 	"""Live ``[{item_code, pending_qty}]`` (pending > 0) to seed the Receive dialog grid."""
+	require_doc_perm("Warehouse", warehouse)
 	_validate_msl_warehouse(warehouse)
 	prec = _se_precision()
 	rows = get_warehouse_item_tracking({"warehouse": warehouse})
