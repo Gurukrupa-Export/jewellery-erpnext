@@ -270,21 +270,22 @@ function render_work_order_summary(frm) {
 				return;
 			}
 			let pending_style = summary.pending > 0 ? ' style="color: var(--orange-600)"' : "";
-			let $summary =
-				$(`<div>${heading}<div style="overflow-x:auto"><table class="table table-bordered table-sm">
-				<thead><tr>
-					<th class="text-right">${__("Issued")}</th>
-					<th class="text-right">${__("Received")}</th>
-					<th class="text-right">${__("Pending")}</th>
-					<th>${__("Work Orders")}</th>
-				</tr></thead>
-				<tbody><tr>
-					<td class="text-right">${cint(summary.issued)}</td>
-					<td class="text-right">${cint(summary.received)}</td>
-					<td class="text-right"${pending_style}><b>${cint(summary.pending)}</b></td>
-					<td><button class="btn btn-xs btn-default view-work-orders">${__("View")}</button></td>
-				</tr></tbody>
-			</table></div></div>`);
+			// One row per figure, label on the left and value on the right, sized to its content.
+			let view = `<button class="btn btn-xs btn-default view-work-orders">${__("View")}</button>`;
+			let rows = [
+				[__("Issued"), cint(summary.issued), ""],
+				[__("Received"), cint(summary.received), ""],
+				[__("Pending"), `<b>${cint(summary.pending)}</b>`, pending_style],
+				[__("Work Orders"), view, ""],
+			]
+				.map(([label, value, style]) => {
+					return `<tr><th>${label}</th><td class="text-right"${style}>${value}</td></tr>`;
+				})
+				.join("");
+			let $summary = $(`<div>${heading}<div style="overflow-x:auto">
+				<table class="table table-bordered table-sm" style="width:auto; white-space:nowrap">
+					<tbody>${rows}</tbody>
+				</table></div></div>`);
 			$summary.find(".view-work-orders").on("click", () => work_order_dialog(summary));
 			$wrapper.empty().append($summary);
 		});
