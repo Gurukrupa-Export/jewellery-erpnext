@@ -903,6 +903,17 @@ class TestSncFindingSettlement(IntegrationTestCase):
 					snc, "create_material_transfer_work_order", return_value="MT-1"
 				)
 			)
+			# The store-to-store move of a split row's other shares; None (no entry) when the
+			# plan has no split row, as the real one returns.
+			patches["_create_rebalance_transfer"] = enter(
+				patch.object(
+					snc,
+					"_create_rebalance_transfer",
+					side_effect=lambda _mwo, _transfer, moves: "MT-REBALANCE"
+					if moves
+					else None,
+				)
+			)
 			enter(patch.object(snc.frappe.db, "set_value"))
 			result = snc.create_snc(mwo)
 		return result, patches
@@ -1021,59 +1032,55 @@ class TestSncFindingSettlement(IntegrationTestCase):
 		patches["create_repack_metal_conversion"].assert_not_called()
 		patches["create_material_transfer_work_order"].assert_not_called()
 
-	def test_same_item_row_is_looked_up_in_one_warehouse_only(self):
-		# Outright Finding work order, 10 g of customer finding: the receive put all 10 g in
-		# Waxing RM while 5 g of regular left Waxing RM and 5 g left Model Making RM. A
-		# same-item row is now replaced from ONE warehouse, the one it is received into.
-		received = [_receive_row(F_ITEM, 10.0, "Waxing WO", "GJCU0009", "B-CUST-F")]
+	def test_same_item_split_over_two_warehouses_moves_each_part_from_its_own(self):
+		# MWO-KGJPL-EA05130-001-1-91.75-Y-01: the customer's 10.048 g of 22KT sat as 8.399 g in
+		# Model Making RM + 1.649 g in Pre Polish RM. Same item, so no conversion: one
+		# transfer row per part, each from its own warehouse; the receive lands whole in the
+		# largest part's warehouse and a store transfer moves the other part on.
+		received = [_receive_row(M_ITEM, 10.048, "Central WO", None, "B-REG-M")]
 		source = {
-			"batch_no": "REG-1",
-			"item_code": F_ITEM,
-			"warehouse": "Waxing RM",
-			"qty": 10.0,
+			"batch_no": "CUST-15-A",
+			"item_code": M_ITEM,
+			"warehouse": "Model Making RM",
+			"qty": 10.048,
 			"sources": [
-				{"batch_no": "REG-1", "qty": 6.0},
-				{"batch_no": "REG-2", "qty": 4.0},
+				{"batch_no": "CUST-15-A", "warehouse": "Model Making RM", "qty": 8.399},
+				{"batch_no": "CUST-14-A", "warehouse": "Pre Polish RM", "qty": 1.649},
 			],
 		}
-		_, patches = self._run(self._mwo(), received, 0, find_owner_batch=source)
-		lookup = patches["find_owner_batch"].call_args.kwargs
-		self.assertTrue(lookup["allow_split"])
-		self.assertFalse(lookup["across_warehouses"])
+		_, patches = self._run(self._mwo(), received, 1, find_owner_batch=source)
+		patches["find_owner_rm_warehouse"].assert_not_called()
+		patches["create_repack_metal_conversion"].assert_not_called()
 		receive_items = patches["trigger_make_receive"].call_args.kwargs[
 			"receive_items"
 		]
-		self.assertEqual([r["t_warehouse"] for r in receive_items], ["Waxing RM"])
-		rows = patches["create_material_transfer_work_order"].call_args[0][2]
-		# Both batches come out of the warehouse the customer goods went into.
+		self.assertEqual([r["t_warehouse"] for r in receive_items], ["Model Making RM"])
+		self.assertEqual([r["qty"] for r in receive_items], [10.048])
+		# The borrowed batch goes on to Pre Polish RM in the 1.649 g taken there.
+		moves = patches["_create_rebalance_transfer"].call_args[0][2]
 		self.assertEqual(
-			[(r["batch_no"], r["qty"], r["s_warehouse"]) for r in rows],
-			[("REG-1", 6.0, "Waxing RM"), ("REG-2", 4.0, "Waxing RM")],
+			[
+				(m["batch_no"], m["qty"], m["s_warehouse"], m["t_warehouse"])
+				for m in moves
+			],
+			[("B-REG-M", 1.649, "Model Making RM", "Pre Polish RM")],
 		)
-
-	def test_same_item_spread_over_two_warehouses_is_refused_before_anything_is_booked(
-		self,
-	):
-		# No one store holds the 10 g: Create SNC stops and says where it sits, instead of
-		# receiving 10 g into one store and taking 5 g out of each of two.
-		received = [_receive_row(F_ITEM, 10.0, "Waxing WO", "GJCU0009", "B-CUST-F")]
-		patches = {}
-		with patch.object(
-			snc,
-			"_owner_store_holdings",
-			return_value={"Waxing RM": 5.0, "Model Making RM": 5.0},
-		):
-			with self.assertRaises(frappe.ValidationError) as ctx:
-				self._run(self._mwo(), received, 0, patches=patches)
-		message = str(ctx.exception)
-		self.assertIn("spread over several store Raw Material warehouses", message)
-		self.assertIn("Waxing RM: 5.000, Model Making RM: 5.000", message)
-		self.assertNotIn("held by a Stock Reservation Entry", message)
-		self.assertFalse(
-			patches["find_owner_batch"].call_args.kwargs["across_warehouses"]
+		rows = patches["create_material_transfer_work_order"].call_args[0][2]
+		self.assertEqual(
+			[
+				(r["batch_no"], r["qty"], r["s_warehouse"], r["t_warehouse"])
+				for r in rows
+			],
+			[
+				("CUST-15-A", 8.399, "Model Making RM", "Central WO"),
+				("CUST-14-A", 1.649, "Pre Polish RM", "Central WO"),
+			],
 		)
-		patches["trigger_make_receive"].assert_not_called()
-		patches["create_material_transfer_work_order"].assert_not_called()
+		self.assertAlmostEqual(
+			sum(r["custom_pure_qty"] for r in rows),
+			received[0]["custom_pure_qty"],
+			places=6,
+		)
 
 	def test_conversion_from_two_stores_mirrors_back_into_each_store(self):
 		# The customer's 24KT for 1.0 g of 22KT sits as 0.6 g in Store A + 0.318 g in Store B.
@@ -1525,55 +1532,16 @@ class TestSncHardening(IntegrationTestCase):
 		self.assertNotIn("one warehouse only", message)
 		self.assertIn("held by a Stock Reservation Entry", message)
 
-	def test_no_owner_stock_message_flags_stock_spread_over_warehouses(self):
-		# Enough 22KT in total, but no one store holds 10.048 g: a same-item row is taken
-		# from the one warehouse it is received into, so the stock must be moved together.
+	def test_no_owner_stock_message_flags_reserved_stock(self):
+		# Enough 22KT is on hand (the same item is drawn from any number of warehouses), so
+		# what blocked it is a reservation or another row of the same run.
 		message = self._metal_message(
 			{"Model Making RM": 8.399, "Pre Polish RM": 1.649}, []
 		)
 		self.assertIn(
 			"10.048 g; Model Making RM: 8.399 g, Pre Polish RM: 1.649 g)", message
 		)
-		self.assertIn("spread over several store Raw Material warehouses", message)
-		self.assertIn("move it into one of them", message)
-		self.assertNotIn("held by a Stock Reservation Entry", message)
-
-	def test_no_owner_stock_message_flags_reserved_stock(self):
-		# One store holds enough, yet it did not settle: a reservation or another row of
-		# the same run holds part of it.
-		message = self._metal_message({"Model Making RM": 10.048}, [])
 		self.assertIn("held by a Stock Reservation Entry", message)
-		self.assertNotIn("spread over several", message)
-
-	def _ref_message(self, held):
-		"""The Ref Customer swap message for 10 of a finding received for TNCU0085 on an order
-		for TNCU0057; ``held`` maps ``(batch, warehouse)`` to TNCU0057's batches in store."""
-		context = frappe._dict(customer="GJCU0009", ref_customer="TNCU0057")
-		row = _receive_row(F_ITEM, 10.0, "Waxing WO", "GJCU0009", "B-REF")
-		row["batch_ref_customer"] = "TNCU0085"
-		with patch.object(
-			snc, "ref_owner_batch_names", return_value=[key[0] for key in held]
-		), patch.object(snc, "_consumable_batch_qty_map", return_value=held):
-			return snc._no_ref_owner_stock_message(
-				context,
-				row,
-				["Waxing RM", "Model Making RM"],
-				frappe._dict(name="MWO-1"),
-			)
-
-	def test_no_ref_owner_stock_message_flags_stock_spread_over_warehouses(self):
-		message = self._ref_message(
-			{("R1", "Waxing RM"): 5.0, ("R2", "Model Making RM"): 5.0}
-		)
-		self.assertIn("spread over several store Raw Material warehouses", message)
-		self.assertIn("Waxing RM: 5.000, Model Making RM: 5.000", message)
-		self.assertIn("TNCU0057", message)
-
-	def test_no_ref_owner_stock_message_too_little_keeps_the_receive_advice(self):
-		message = self._ref_message({("R1", "Waxing RM"): 3.0})
-		self.assertNotIn("spread over several", message)
-		self.assertIn("Customer Goods Received", message)
-		self.assertIn("3.000", message)
 
 
 # ---- D6: the conversion lane on SNC's Repack-Metal Conversion -----------
