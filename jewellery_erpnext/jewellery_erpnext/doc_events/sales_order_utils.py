@@ -4,6 +4,8 @@ import frappe
 from frappe.utils import flt
 from openpyxl.utils import get_column_letter
 
+from jewellery_erpnext.permissions import require_doc_perm
+
 
 def customer_tolerance(customer, weight):
 	"""Get customer tolerance for a given weight"""
@@ -126,6 +128,7 @@ def customer_making_details(customer, metal_rate_gst, metal_rate, bom_doc):
 @frappe.whitelist()
 def download_cost_sheet(sales_order):
 	"""Generate and download a COST Sheet Excel file with headers only."""
+	require_doc_perm("Sales Order", sales_order)
 	# Stone code / price-list lookups repeat for every stone row of every item. Memoize
 	# them by their exact arguments for this export: same query, same result, run once.
 	lookup_cache = {}

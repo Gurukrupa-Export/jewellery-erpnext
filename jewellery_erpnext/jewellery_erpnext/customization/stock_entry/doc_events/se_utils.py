@@ -52,6 +52,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.sample_goods import
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.doc_events.filters_query import (
 	refuse_customer_grade_diamond,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 from jewellery_erpnext.utils import bulk_map
 
 #: Stock Entry types that consume a stone into work, where the customer-diamond-grade guard
@@ -896,6 +897,7 @@ def get_jwelex_tag_no(serial_no):
 	Shares ``_row_serials`` / ``_join_tags`` with ``set_jwelex_tag_no`` so the form
 	shows exactly what the server will store.
 	"""
+	require_doctype_perm("Stock Entry", "read")
 	serials = _row_serials(serial_no)
 	return _join_tags(serials, bulk_map("Serial No", serials, ["custom_jwelex_tag_no"]))
 

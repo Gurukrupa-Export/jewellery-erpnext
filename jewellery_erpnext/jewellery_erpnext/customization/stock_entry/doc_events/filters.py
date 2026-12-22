@@ -3,10 +3,13 @@ from frappe.query_builder import Case
 from frappe.query_builder.functions import Locate
 from frappe.utils import cint
 
+from jewellery_erpnext.permissions import require_doctype_perm
+
 
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def item_query_filters(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Item", "select")
 	Item = frappe.qb.DocType("Item")
 
 	loss_variants = frappe.db.get_list("Item", {"custom_is_loss_item": 1}, pluck="name")
@@ -55,6 +58,7 @@ def item_query_filters(doctype, txt, searchfield, start, page_len, filters):
 @frappe.whitelist()
 @frappe.validate_and_sanitize_search_inputs
 def warehouse_query_filters(doctype, txt, searchfield, start, page_len, filters):
+	require_doctype_perm("Stock Entry", "read")
 	filters["department"] = frappe.db.get_value(
 		"Employee", {"user_id": frappe.session.user}, "department"
 	)
