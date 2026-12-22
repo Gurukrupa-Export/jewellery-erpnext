@@ -8,7 +8,7 @@ from jewellery_erpnext.customer_subcontracting.customer_goods_eligibility import
 	get_customer_goods_eligible_items,
 )
 from jewellery_erpnext.customer_subcontracting.doctype.subcontracting_settings.subcontracting_settings import (
-	get_customer_gold_receipt_type,
+	_get_customer_gold_receipt_type,
 )
 from jewellery_erpnext.customer_subcontracting.hybrid_findings import (
 	get_batch_ref_customer_map,
@@ -63,7 +63,7 @@ def _is_eligible_item(item_code, flagged_items):
 def create_parent_batches(doc, method=None):
 	# ``None`` when the Customer Gold flow is off, which leaves the legacy types and the
 	# ``24KT`` token exactly as they were.
-	configured_type = get_customer_gold_receipt_type()
+	configured_type = _get_customer_gold_receipt_type()
 
 	if doc.doctype == "Stock Entry":
 		accepted = _LEGACY_PARENT_BATCH_TYPES + (

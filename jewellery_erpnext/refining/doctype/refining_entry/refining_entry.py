@@ -7,6 +7,7 @@ from frappe.utils import cint, flt, getdate
 from jewellery_erpnext.customer_subcontracting.customer_goods_eligibility import (
 	can_be_customer_goods,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 from jewellery_erpnext.refining import kggk_po
 from jewellery_erpnext.refining.constants import (
 	BATCH_TYPE_UNUSED,
@@ -231,6 +232,13 @@ def resolve_refining_defaults(company=None, department=None, refining_type=None)
 	* ``refinery_flow`` — whether that department runs the Refinery Flow.
 	* ``warehouse`` / ``warehouse_type`` — the Source Department's warehouse for the type.
 	"""
+	require_doctype_perm("Refining Entry", "read")
+	return _resolve_refining_defaults(
+		company=company, department=department, refining_type=refining_type
+	)
+
+
+def _resolve_refining_defaults(company=None, department=None, refining_type=None):
 	out = {
 		"is_external": 1 if is_external_refining_company(company) else None,
 		"refining_department": get_refinery_department(company),
@@ -253,6 +261,7 @@ def resolve_refining_defaults(company=None, department=None, refining_type=None)
 def get_refining_consumable_items():
 	"""The refining consumables a department can send with its scrap (REF-* stock items of the
 	Refining Scrap / Refining Chemical groups; the non-stock service item is left out)."""
+	require_doctype_perm("Item", "read")
 	return frappe.get_all(
 		"Item",
 		filters={
@@ -2078,7 +2087,7 @@ class RefiningEntry(Document):
 		re-fetched when blank or when the department or type changes, internal and external
 		alike, and a warehouse of another department is refused. Multiple-department scrap
 		reads each department's warehouse instead, so it has none of its own."""
-		defaults = resolve_refining_defaults(
+		defaults = _resolve_refining_defaults(
 			company=self.company,
 			department=self.department,
 			refining_type=self.refining_type,

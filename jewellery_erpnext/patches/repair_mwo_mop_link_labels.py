@@ -118,7 +118,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.tree_cas
 	single_tree_or_none,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.employee_ir import (
-	get_repeat_work_orders,
+	_get_repeat_work_orders,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_settings import eod_lock
 
@@ -911,7 +911,7 @@ def repeat_flag_cases(relabels):
 			fields=["manufacturing_operation", "manufacturing_work_order"],
 			order_by="idx asc",
 		)
-		if get_repeat_work_orders(rows, eir.operation, eir.name):
+		if _get_repeat_work_orders(rows, eir.operation, eir.name):
 			continue
 		case = _case("repeat_flags", "Employee IR", eir.name)
 		_summarise(

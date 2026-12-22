@@ -21,6 +21,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.metal_utils import 
 from jewellery_erpnext.jewellery_erpnext.doc_events.supplier_metal_limit import (
 	purity_of,
 )
+from jewellery_erpnext.permissions import require_doctype_perm
 from jewellery_erpnext.utils import bulk_map
 
 PRECISION = 3
@@ -949,6 +950,7 @@ def get_items_for_reconciliation(
 ):
 	"""ERPNext's ``get_items`` for several items at once: every item of ``warehouse`` when
 	``select_all``, else each of ``item_codes``. Permission checks stay ERPNext's."""
+	require_doctype_perm("Stock Reconciliation", "write")
 	args = {
 		"warehouse": warehouse,
 		"posting_date": posting_date,
@@ -983,6 +985,7 @@ def get_items_from_employee_warehouses(
 	the warehouse holds) once per warehouse, while an item-wise call is well under a second. For
 	selected items, a child that holds none of them adds no row even with Ignore Empty Stock
 	unticked."""
+	require_doctype_perm("Stock Reconciliation", "write")
 	if not _as_list(parent_warehouses):
 		frappe.throw(_("Select at least one Parent Warehouse."))
 	warehouses = child_warehouses(parent_warehouses)
