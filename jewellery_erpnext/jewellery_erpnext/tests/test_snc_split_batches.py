@@ -9,7 +9,7 @@ stock" although the warehouse had plenty. Every DB read is stubbed: these tests 
 """
 
 from contextlib import ExitStack, nullcontext
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -858,3 +858,158 @@ class TestMakeReceiveWarehouseParts(IntegrationTestCase):
 		row = {"t_warehouse_parts": [(MODEL_RM, 14.9), (RM, 0)]}
 		with self.assertRaises(frappe.ValidationError):
 			self.parts(row, 14.9, MODEL_RM, 0.001)
+
+
+class TestMakeReceiveSplitEntry(IntegrationTestCase):
+	"""The real ``create_mr_wo_stock_entry`` with ``t_warehouse_parts``: ONE reservation row of
+	14.900 lands as one Stock Entry line per warehouse (Model Making 5.000 + Central 9.900),
+	while the reservation is still settled ONCE for the whole 14.900. Reuses the Make Receive
+	harness of ``test_make_receive_entry_mop_cap`` (DB reads, savepoints and the SE stubbed)."""
+
+	# The shared harness's reservation: SRE-T5, held in the work-order warehouse WH-Y.
+	SRE = "SRE-T5"
+	WO_WAREHOUSE = "WH-Y"
+	MO = "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation"
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _receive(self, req_qty, parts, sre_qty=20.0, mop_qty=20.0):
+		"""Run a Make Receive of ``req_qty`` split by ``parts``; returns
+		``(stock_entry, items lines, original SRE, replacement SRE)``."""
+		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
+			manufacturing_operation as mo_module,
+		)
+		from jewellery_erpnext.jewellery_erpnext.tests.test_make_receive_entry_mop_cap import (
+			_make_get_all_dispatcher,
+			_make_get_value_dispatcher,
+			_make_mo,
+			_mop_log_row,
+		)
+
+		original_sre = MagicMock()
+		for key, value in {
+			"name": self.SRE,
+			"voucher_type": "Sales Order",
+			"voucher_no": "SO-1",
+			"voucher_detail_no": "SOI-1",
+			"item_code": "M-X",
+			"warehouse": self.WO_WAREHOUSE,
+			"voucher_qty": sre_qty,
+			"company": "Test Co",
+			"stock_uom": "Gram",
+			"reservation_based_on": "Qty",
+			"manufacturing_work_order": "MWO-1",
+			"manufacturing_operation": "MOP-1",
+		}.items():
+			setattr(original_sre, key, value)
+
+		stock_entry = MagicMock()
+		stock_entry.doctype = "Stock Entry"
+		stock_entry.name = "STE-SPLIT"
+
+		def _update(values):
+			for key, value in values.items():
+				setattr(stock_entry, key, value)
+
+		stock_entry.update.side_effect = _update
+		replacement_sre = MagicMock()
+		replacement_sre.name = "SRE-SPLIT-REPLACEMENT"
+
+		def _doc_values(doctype, name, fields):
+			doc = mo_module.frappe.get_doc(doctype, name)
+			return frappe._dict({field: getattr(doc, field, None) for field in fields})
+
+		patches = [
+			# flt(x, 3) reads the rounding method; with frappe.db.get_value stubbed below it
+			# would read garbage and round every part to 0.
+			patch.object(frappe, "get_system_settings", side_effect=_settings),
+			patch.object(mo_module, "get_doc_values", side_effect=_doc_values),
+			patch(f"{self.MO}.frappe.get_doc", side_effect=[_make_mo(), original_sre]),
+			patch(f"{self.MO}.frappe.db.get_single_value", return_value=3),
+			patch(
+				f"{self.MO}.frappe.db.get_value",
+				side_effect=_make_get_value_dispatcher(sre_qty=sre_qty),
+			),
+			patch(
+				"frappe.db.get_all",
+				side_effect=_make_get_all_dispatcher(
+					mop_rows=[_mop_log_row(qty=mop_qty)]
+				),
+			),
+			patch(f"{self.MO}.frappe.db.savepoint"),
+			patch(f"{self.MO}.frappe.db.release_savepoint"),
+			patch(f"{self.MO}.frappe.db.rollback"),
+			patch(
+				"erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry.get_available_qty_to_reserve",
+				return_value=40.0,
+			),
+			patch(f"{self.MO}.frappe.get_cached_value", return_value=(0, 0)),
+			patch(f"{self.MO}.frappe.flags", new_callable=MagicMock),
+			patch(
+				f"{self.MO}.frappe.new_doc", side_effect=[stock_entry, replacement_sre]
+			),
+		]
+		for p in patches:
+			p.start()
+			self.addCleanup(p.stop)
+
+		mo_module.create_mr_wo_stock_entry(
+			{
+				"manufacturing_operation": "MOP-1",
+				"receive_items": [
+					{
+						"stock_reservation_entry": self.SRE,
+						"qty": req_qty,
+						"idx": 1,
+						"t_warehouse": MODEL_RM,
+						"t_warehouse_parts": parts,
+					}
+				],
+			},
+			request_id=f"split-{req_qty}-{len(parts)}",
+		)
+		lines = [
+			call.args[1]
+			for call in stock_entry.append.call_args_list
+			if call.args and call.args[0] == "items"
+		]
+		return stock_entry, lines, original_sre, replacement_sre
+
+	def test_split_lands_one_line_per_warehouse(self):
+		stock_entry, lines, _original, _replacement = self._receive(
+			14.9, [(MODEL_RM, 5.0), (RM, 9.9)]
+		)
+		self.assertEqual(
+			[(line["qty"], line["t_warehouse"]) for line in lines],
+			[(5.0, MODEL_RM), (9.9, RM)],
+		)
+		# Every line leaves the reservation's own warehouse, with the same batch.
+		self.assertEqual({line["s_warehouse"] for line in lines}, {self.WO_WAREHOUSE})
+		self.assertEqual(len({line["batch_no"] for line in lines}), 1)
+		# Lines go to two warehouses, so the header target is left blank.
+		self.assertIsNone(stock_entry.to_warehouse)
+
+	def test_split_settles_the_reservation_once_for_the_whole_row(self):
+		_entry, _lines, original, replacement = self._receive(
+			14.9, [(MODEL_RM, 5.0), (RM, 9.9)]
+		)
+		original.cancel.assert_called_once()
+		# 20.000 reserved - 14.900 received = 5.100 still reserved.
+		self.assertAlmostEqual(replacement.reserved_qty, 5.1)
+
+	def test_without_parts_the_row_lands_whole(self):
+		stock_entry, lines, _original, _replacement = self._receive(14.9, [])
+		self.assertEqual(
+			[(line["qty"], line["t_warehouse"]) for line in lines], [(14.9, MODEL_RM)]
+		)
+		self.assertEqual(stock_entry.to_warehouse, MODEL_RM)
+
+	def test_parts_not_adding_up_are_refused(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "add up to"):
+			self._receive(14.9, [(MODEL_RM, 5.0), (RM, 9.0)])
+
+	def test_part_landing_in_the_source_warehouse_is_refused(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot be the same"):
+			self._receive(14.9, [(MODEL_RM, 5.0), (self.WO_WAREHOUSE, 9.9)])
