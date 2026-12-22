@@ -652,9 +652,10 @@ def get_pending_transit_legs():
 	return frappe.db.sql(
 		"""
 		select name, item_code, s_warehouse, t_warehouse, source_department, transit_department,
-			least(leg_qty, in_transit - newer_qty) as qty
+			manufacturing_operation, least(leg_qty, in_transit - newer_qty) as qty
 		from (
 			select straight_join se.name, sle.item_code, sed.s_warehouse, sle.warehouse as t_warehouse,
+				sed.manufacturing_operation,
 				src.department as source_department, tw.department as transit_department,
 				bin.actual_qty as in_transit, sle.actual_qty as leg_qty,
 				sum(sle.actual_qty) over (
@@ -691,6 +692,41 @@ def blocked_departments(legs, departments):
 		if leg.get("source_department") in departments
 		or leg.get("transit_department") in departments
 	]
+
+
+def received_awaiting_eod(legs):
+	"""``{(manufacturing_operation, transit_warehouse)}`` of the legs whose operation was already
+	received out of that Transit warehouse, but only as an unsynced MOP Log.
+
+	A Department IR Receive moves stock between warehouses only virtually (MOP Log
+	``is_synced = 0``); the next MOP EOD sync posts the Stock Entry. Until then the ledger still
+	shows the stock in Transit although the department has it, e.g. the 21 Dec 19:00 EOD put 22
+	work orders into Pre Polish Transit, Pre Polish received them at 19:32, and every Pre Polish
+	reconciliation was refused until the next evening's EOD. Once the EOD has synced the receive
+	the log is no longer unsynced, so stock still sitting in Transit then refuses again.
+	"""
+	pairs = {
+		(leg.get("manufacturing_operation"), leg.get("t_warehouse"))
+		for leg in legs
+		if leg.get("manufacturing_operation") and leg.get("t_warehouse")
+	}
+	if not pairs:
+		return set()
+	rows = frappe.get_all(
+		"MOP Log",
+		filters={
+			"manufacturing_operation": ["in", sorted({mop for mop, _wh in pairs})],
+			"from_warehouse": ["in", sorted({wh for _mop, wh in pairs})],
+			"is_synced": 0,
+			"is_cancelled": 0,
+		},
+		fields=["manufacturing_operation", "from_warehouse", "to_warehouse"],
+	)
+	return {
+		(row.manufacturing_operation, row.from_warehouse)
+		for row in rows
+		if row.to_warehouse and row.to_warehouse != row.from_warehouse
+	} & pairs
 
 
 def get_department_transit_stock(departments):
@@ -758,6 +794,8 @@ def validate_no_pending_transit(self, method=None):
 
 	1. A transfer sent from or to one of this reconciliation's departments and not yet received,
 	   e.g. Waxing -> Model Making Transit refuses both Waxing (sender) and Model Making (receiver).
+	   A leg whose work order was already received by Department IR and only waits for the MOP
+	   EOD sync to post it does not refuse (``received_awaiting_eod``).
 	2. Anything in one of these departments' own Transit warehouses, e.g. any stock in Waxing
 	   Transit refuses a Waxing reconciliation, whatever items the reconciliation lists (also a
 	   work-order reconciliation without Item Codes).
@@ -768,9 +806,16 @@ def validate_no_pending_transit(self, method=None):
 	if not departments:
 		return
 
-	blocking = blocked_departments(get_pending_transit_legs(), departments)
+	legs = blocked_departments(get_pending_transit_legs(), departments)
+	received = received_awaiting_eod(legs)
+	blocking = [
+		leg
+		for leg in legs
+		if (leg.get("manufacturing_operation"), leg.get("t_warehouse")) not in received
+	]
+	# a leg already received (waiting for the EOD) still explains its stock in Transit
 	own_stock = unexplained_transit_stock(
-		get_department_transit_stock(departments), blocking
+		get_department_transit_stock(departments), legs
 	)
 	if not blocking and not own_stock:
 		return
