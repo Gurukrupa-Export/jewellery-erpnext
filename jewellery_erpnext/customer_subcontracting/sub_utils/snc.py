@@ -362,8 +362,14 @@ def create_snc(mwo):
 	# batch where they look for it. One receive, not one per warehouse: a second receive
 	# in the same run would reference a Stock Reservation Entry the first had already
 	# cancelled and recreated.
+	#
+	# A same-item row whose owner stock was split across SEVERAL warehouses returns the
+	# borrowed gold to each of them, in exactly the qty taken there (Model Making 5.000 +
+	# Central 9.900 out -> Model Making 5.000 + Central 9.900 back), not all to the first.
+	# A conversion row keeps one landing warehouse: its mirror leg consumes the borrowed
+	# batch there and already puts the owner's item back into each warehouse (target_parts).
 	receive_items = [
-		dict(row, t_warehouse=source["warehouse"]) for row, source, _convert in plan
+		_receive_item(row, source, convert) for row, source, convert in plan
 	]
 	if deferred:
 		# The borrowed rows a lender settles land in one store warehouse, where the
@@ -1213,6 +1219,31 @@ def _no_owner_stock_message(owner_customer, row, warehouses=None, company=None):
 	return " ".join([message + available + "."] + notes + [rule])
 
 
+def _receive_item(row, source, convert):
+	"""The Make Receive item for one settled row: landed in its source warehouse, or -- for a
+	same-item row drawn from several warehouses -- split by ``t_warehouse_parts`` so each
+	warehouse gets back what its replacement gave up."""
+	item = dict(row, t_warehouse=source["warehouse"])
+	shares = None if convert else _warehouse_shares(source)
+	if shares:
+		item["t_warehouse_parts"] = _scale_shares(shares, row["qty"])
+	return item
+
+
+def _scale_shares(shares, total_qty):
+	"""``shares`` (``[(warehouse, qty)]``) made to add up to ``total_qty`` exactly: the last
+	share takes the rounding remainder. Same-item shares already add up to the row qty; this
+	only guards the 3-decimal rounding."""
+	total_qty = flt(total_qty, 3)
+	parts = []
+	left = total_qty
+	for index, (warehouse, qty) in enumerate(shares):
+		qty = left if index == len(shares) - 1 else min(flt(qty, 3), left)
+		left = flt(left - qty, 3)
+		parts.append((warehouse, flt(qty, 3)))
+	return parts
+
+
 def _warehouse_shares(source):
 	"""``[(warehouse, qty)]`` the owner's source was consumed from, in source order, when its
 	parts span SEVERAL warehouses; else ``None`` (the mirror leg's single output then goes to
@@ -1738,6 +1769,10 @@ def _snc_request_id(mwo, target_warehouse, receive_items):
 		f"{row.get('stock_reservation_entry')}:{row.get('stock_reservation_entry_detail')}"
 		f":{row.get('batch_no')}:{row.get('t_warehouse') or target_warehouse}"
 		f":{flt(row.get('qty'), 3)}"
+		+ "".join(
+			f":{warehouse}={flt(qty, 3)}"
+			for warehouse, qty in (row.get("t_warehouse_parts") or [])
+		)
 		for row in receive_items
 	)
 	key = f"{mwo.name}|{'|'.join(rows)}"
