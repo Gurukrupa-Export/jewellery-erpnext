@@ -183,7 +183,13 @@ class TestSalesOrder(IntegrationTestCase):
 		) as ga:
 			ga.return_value = [
 				frappe._dict(
-					item_code="X", item_name="X", uom="Nos", qty=2, rate=5, amount=10
+					parent="QTN-1",
+					item_code="X",
+					item_name="X",
+					uom="Nos",
+					qty=2,
+					rate=5,
+					amount=10,
 				)
 			]
 			so_events.validate_quotation_item(p)

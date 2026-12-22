@@ -5328,28 +5328,43 @@ def validate_item_dharm(self):
 
 
 def validate_quotation_item(self):
-	if not self.custom_invoice_item:
-		for row in self.items:
-			if row.prevdoc_docname:
-				quotation_id = row.prevdoc_docname
-				invoice_items = frappe.get_all(
-					"Quotation E Invoice Item",
-					filters={"parent": quotation_id},
-					fields=["item_code", "item_name", "uom", "qty", "rate", "amount"],
-				)
-				if invoice_items:
-					for invoice_item in invoice_items:
-						self.append(
-							"custom_invoice_item",
-							{
-								"item_code": invoice_item.item_code,
-								"item_name": invoice_item.item_name,
-								"uom": invoice_item.uom,
-								"qty": invoice_item.qty,
-								"rate": invoice_item.rate,
-								"amount": invoice_item.amount,
-							},
-						)
+	"""Copy each linked quotation's E-Invoice items onto the order, once per quotation.
+
+	One query for all quotations instead of one per order row, and a quotation shared by
+	several rows (the usual case) contributes its invoice items once, not once per row.
+	"""
+	if self.custom_invoice_item:
+		return
+
+	# Distinct quotations in row order, so the invoice table follows the order's rows.
+	quotations = list(
+		dict.fromkeys(row.prevdoc_docname for row in self.items if row.prevdoc_docname)
+	)
+	if not quotations:
+		return
+
+	invoice_items_by_quotation = {}
+	for invoice_item in frappe.get_all(
+		"Quotation E Invoice Item",
+		filters={"parent": ["in", quotations]},
+		fields=["parent", "item_code", "item_name", "uom", "qty", "rate", "amount"],
+		order_by="parent, idx",
+	):
+		invoice_items_by_quotation.setdefault(invoice_item.parent, []).append(invoice_item)
+
+	for quotation in quotations:
+		for invoice_item in invoice_items_by_quotation.get(quotation, []):
+			self.append(
+				"custom_invoice_item",
+				{
+					"item_code": invoice_item.item_code,
+					"item_name": invoice_item.item_name,
+					"uom": invoice_item.uom,
+					"qty": invoice_item.qty,
+					"rate": invoice_item.rate,
+					"amount": invoice_item.amount,
+				},
+			)
 
 
 def validate_sales_type(self):
