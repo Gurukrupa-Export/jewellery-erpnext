@@ -8,6 +8,9 @@ from frappe.utils import flt
 
 def before_validate(self, method):
 	add_item_attributes(self)
+	# Here, not before_insert: Before Insert Server Scripts (e.g. "GK Item 1") run
+	# after app hooks and can still switch the item to non-stock.
+	set_batch_and_serial_no(self)
 
 
 def validate(self, method):
@@ -569,15 +572,18 @@ def before_insert(self, method):
 				else:
 					sequence = total_variant + 1
 					self.serial_no_series = group_abbr[0][0] + f"{sequence:05}"
-	# Last: the branches above can switch an item to a stock item.
-	set_batch_and_serial_no(self)
 
 
 def set_batch_and_serial_no(self):
 	"""New stock items track both batch and serial numbers."""
+	if not self.is_new():
+		return
 	if self.is_stock_item:
 		self.has_batch_no = 1
 		self.has_serial_no = 1
+	elif not self.is_fixed_asset:
+		# Undo the form's tick when a Server Script made the item non-stock (e.g. "- T" templates).
+		self.has_serial_no = 0
 
 
 def get_year_code():
