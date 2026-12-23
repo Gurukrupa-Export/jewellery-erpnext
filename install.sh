@@ -133,6 +133,27 @@ mv \
     apps/gke_customization/gke_customization/fixtures \
     apps/gke_customization/gke_customization/fixtures_disabled
 
+# Frappe version-16 gave the Tag DocType a native "color" field (2026-12-16), while helpdesk
+# `main` still adds its own Custom Field "color" to Tag, so `install-app helpdesk` stops with
+# "A field with the name color already exists in Tag". Drop helpdesk's copy when Frappe already
+# has the field; on a Frappe without it the helpdesk field is left alone.
+python3 - <<'PY'
+import json
+import re
+
+tag_json = "apps/frappe/frappe/desk/doctype/tag/tag.json"
+install_py = "apps/helpdesk/helpdesk/setup/install.py"
+
+native = any(f.get("fieldname") == "color" for f in json.load(open(tag_json)).get("fields", []))
+src = open(install_py).read()
+pattern = re.compile(r'\n[ \t]*\{\s*"fieldname": "color",.*?"insert_after": "app",\s*\},', re.S)
+if native and pattern.search(src):
+    open(install_py, "w").write(pattern.sub("", src, count=1))
+    print("Removed helpdesk's Tag 'color' Custom Field: Frappe's Tag already has it")
+else:
+    print("helpdesk Tag 'color' Custom Field left as is (native=%s)" % native)
+PY
+
 bench --site test_site install-app erpnext
 bench --site test_site install-app hrms
 bench --site test_site install-app payments
