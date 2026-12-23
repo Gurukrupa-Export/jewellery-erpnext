@@ -292,6 +292,10 @@ function render_work_order_summary(frm) {
 				<div style="${FILL_COLUMN} overflow-x:auto">
 					<table class="table table-bordered table-sm"
 						style="width:100%; height:100%; flex:1; margin-bottom:0; white-space:nowrap">
+						<thead><tr>
+							<th style="vertical-align:middle">${__("Status")}</th>
+							<th class="text-right" style="vertical-align:middle">${__("Manufacturing Work Orders")}</th>
+						</tr></thead>
 						<tbody>${rows}</tbody>
 					</table>
 				</div></div>`);
