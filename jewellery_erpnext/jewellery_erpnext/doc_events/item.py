@@ -421,8 +421,25 @@ def set_chain_as_manufacturing_item(self):
 
 
 # Templates whose variants belong in the "- V" group (Client Script Item-Form-118 does the same
-# on the Item form, in the browser only).
-V_GROUP_TEMPLATES = ("M", "ML", "D", "DL", "DBK", "G", "GL", "F", "FL", "O", "OL")
+# on the Item form, in the browser only). The loss templates are every loss_variant of the
+# Variant Loss Table (D/Burn -> DB, D/Missing -> DM, G/Broken -> GB, ...), so a loss item lands
+# in its parent stone's group.
+V_GROUP_TEMPLATES = (
+	"M",
+	"ML",
+	"D",
+	"DL",
+	"DB",
+	"DBK",
+	"DM",
+	"G",
+	"GL",
+	"GB",
+	"F",
+	"FL",
+	"O",
+	"OL",
+)
 
 # The "- V" groups the batch naming handles (here and in customization/batch/batch.py), with
 # the letter in their batch number series.

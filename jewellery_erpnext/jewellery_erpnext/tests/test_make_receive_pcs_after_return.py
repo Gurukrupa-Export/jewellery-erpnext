@@ -20,11 +20,11 @@ from unittest.mock import MagicMock, patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
-from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
-	manufacturing_operation as _mo_module,
-)
 from jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry import (
 	warn_pcs_differs_from_last_receive,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
+	manufacturing_operation as _mo_module,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
 	create_mr_wo_stock_entry,
@@ -527,7 +527,10 @@ class TestReceivePcsBatchTotal(IntegrationTestCase):
 		self.assertEqual([r["pcs"] for r in appended], [18, 5])
 
 	def test_single_row_at_the_count_passes(self):
-		appended = self._receive([("SRE-A", 0.582, 23)], balance_pcs=23)
+		# All 23 pcs with all the batch's 0.582 ct: all pcs needs all carats too.
+		appended = self._receive(
+			[("SRE-A", 0.582, 23)], balance_pcs=23, balance_qty=0.582
+		)
 		self.assertEqual([r["pcs"] for r in appended], [23])
 
 	def test_count_of_zero_or_below_is_left_unchecked(self):
@@ -673,6 +676,25 @@ class TestReceiveAllCaratsAllPcs(TestReceivePcsBatchTotal):
 		)
 		self.assertEqual([r["pcs"] for r in appended], [10])
 
+	def test_all_pcs_with_part_of_the_carats_is_refused(self):
+		# 11 pcs / 10.67 ct received as 11 pcs / 10 ct would leave carats with no stones.
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive([("SRE-A", 0.3, 24)], balance_pcs=24, balance_qty=0.579)
+		self.assertIn(
+			"receiving all 24 pcs must receive all 0.579 ct (entered 0.3)",
+			str(ctx.exception),
+		)
+
+	def test_all_pcs_over_two_rows_with_part_of_the_carats_is_refused(self):
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive(
+				[("SRE-A", 0.2, 20), ("SRE-B", 0.1, 4)],
+				balance_pcs=24,
+				balance_qty=0.579,
+			)
+		self.assertIn("Rows 1, 2", str(ctx.exception))
+		self.assertIn("must receive all 0.579 ct (entered 0.3)", str(ctx.exception))
+
 	def test_count_of_zero_or_below_leaves_a_full_receive_free(self):
 		for balance in (0, -1):
 			appended = self._receive(
@@ -732,6 +754,13 @@ class TestGemstonesFollowTheSameRules(TestReceivePcsBatchTotal):
 			"Receive PCS 26 in this entry exceeds MOP available PCS 24",
 			str(ctx.exception),
 		)
+
+	def test_gemstone_all_pcs_with_part_of_the_carats_is_refused(self):
+		with self.assertRaises(frappe.exceptions.ValidationError) as ctx:
+			self._receive(
+				[("SRE-A", 0.3, 24)], balance_pcs=24, item_code=GEM, balance_qty=0.579
+			)
+		self.assertIn("must receive all 0.579 ct (entered 0.3)", str(ctx.exception))
 
 	def test_gemstone_all_carats_with_all_pcs_passes(self):
 		appended = self._receive(

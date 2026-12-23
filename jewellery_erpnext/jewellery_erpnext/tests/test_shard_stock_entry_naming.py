@@ -1235,26 +1235,24 @@ class TestRealDocumentNamingRule(IntegrationTestCase):
 		self.assertTrue(any(c[0] == self.TYPE_A for c in conflicts))
 
 	def test_naming_actually_uses_the_rule_and_increments_its_counter(self):
-		rule = self._rule(self.TYPE_A, "ZZA-SE-MINT-.YY.-")
-
-		# Wherever the installed frappe keeps the count: the rule's own row before 16.68, the
-		# tabSeries row of the resolved prefix (ZZA-SE-MINT-26-) from 16.68. The row is re-read
-		# each time: before 16.68 frappe bumps `counter` with db.set_value, not on `rule`.
-		def count():
-			fresh = frappe.db.get_value(
-				"Document Naming Rule", rule.name, ["prefix", "counter"], as_dict=True
+		# Asserts the behaviour, not where the counter lives. Frappe version-16 stopped
+		# incrementing ``Document Naming Rule.counter`` (2026-12-08, "key naming rule counters
+		# per resolved prefix") and takes the number from the Series table instead, so reading
+		# the rule's ``counter`` column is 0 -> 0 there. Either way two documents named off the
+		# rule must come out consecutive.
+		self._rule(self.TYPE_A, "ZZA-SE-MINT-.YY.-")
+		first, second = self._stub(self.TYPE_A), self._stub(self.TYPE_A)
+		set_new_name(first)
+		set_new_name(second)
+		for doc in (first, second):
+			self.assertTrue(
+				doc.name.startswith("ZZA-SE-MINT-"), f"unexpected name {doc.name!r}"
 			)
-			return shard_mod.effective_rule_counter(fresh)
-
-		before = count()
-		doc = self._stub(self.TYPE_A)
-		set_new_name(doc)
-		after = count()
-		self.assertTrue(
-			doc.name.startswith("ZZA-SE-MINT-"), f"unexpected name {doc.name!r}"
-		)
-		self.assertEqual(after, before + 1)
-		self.assertFalse(doc.name.startswith("MAT-STE-"))
+			self.assertFalse(doc.name.startswith("MAT-STE-"))
+		prefix, first_no = first.name.rsplit("-", 1)
+		second_prefix, second_no = second.name.rsplit("-", 1)
+		self.assertEqual(prefix, second_prefix)
+		self.assertEqual(int(second_no), int(first_no) + 1)
 
 	def test_real_duplicate_prefix_is_not_coverage(self):
 		# Round-5 P0a against REAL records: two rules, two types, ONE prefix. Frappe resolves

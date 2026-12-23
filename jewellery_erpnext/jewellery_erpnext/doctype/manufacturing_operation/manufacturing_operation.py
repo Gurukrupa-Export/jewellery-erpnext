@@ -5056,9 +5056,11 @@ def create_mr_wo_stock_entry(
 	#   with the batch's whole count, so two rows of one batch could together take
 	#   more: MOP-2612-HST9J8's MAT-STE-112057 took 23 + 5 against 23 and left the
 	#   count at -5;
-	# - receiving all the carats must receive all the pcs. Otherwise stones stay
-	#   on the count with no carats and the next transfer over-counts: dummy
-	#   MOP-2610-JSX5XZ's MAT-STE-75259 took all 0.35 ct as 3 of 4 pcs.
+	# - receiving all the carats must receive all the pcs, and receiving all the
+	#   pcs must receive all the carats. Otherwise stones stay on the count with no
+	#   carats and the next transfer over-counts (dummy MOP-2610-JSX5XZ's
+	#   MAT-STE-75259 took all 0.35 ct as 3 of 4 pcs), or carats stay with no
+	#   stones (11 pcs / 10.67 ct received as 11 pcs / 10 ct).
 	pcs_requested: dict = {}
 	for row in se_data.get("receive_items"):
 		sre_name = row.get("stock_reservation_entry")
@@ -5346,16 +5348,30 @@ def create_mr_wo_stock_entry(
 			}
 		)
 
-	# All the carats of a batch received -> all its pcs must be received. Checked
-	# after every row is in, since the carats can arrive over several rows. A
-	# count of 0 or below carries no pcs signal and stays unchecked, as above.
+	# All the carats of a batch received <-> all its pcs received: part of each, or
+	# all of both. Checked after every row is in, since the carats can arrive over
+	# several rows. A count of 0 or below carries no pcs signal and stays
+	# unchecked, as above.
 	for (item_code, batch_no), asked in pcs_requested.items():
-		if (
-			asked["count"] > 0
-			and asked["carats"] > tolerance
-			and asked["qty"] >= asked["carats"] - tolerance
-			and asked["pcs"] != asked["count"]
-		):
+		if asked["count"] <= 0 or asked["carats"] <= tolerance:
+			continue
+		all_carats = asked["qty"] >= asked["carats"] - tolerance
+		all_pcs = asked["pcs"] == asked["count"]
+		if all_pcs and not all_carats:
+			frappe.throw(
+				_(
+					"Rows {0} item {1} batch {2}: receiving all {3} pcs must receive "
+					"all {4} ct (entered {5}). If the count is wrong, correct it first."
+				).format(
+					", ".join(asked["rows"]),
+					item_code,
+					batch_no,
+					asked["count"],
+					round(asked["carats"], precision),
+					round(asked["qty"], precision),
+				)
+			)
+		if all_carats and not all_pcs:
 			frappe.throw(
 				_(
 					"Rows {0} item {1} batch {2}: receiving all {3} ct must receive "

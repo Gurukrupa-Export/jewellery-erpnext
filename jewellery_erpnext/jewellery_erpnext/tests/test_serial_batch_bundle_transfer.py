@@ -71,8 +71,8 @@ class TestMaterialTransferBundleCall(IntegrationTestCase):
 	def test_a_transit_package_is_relinked_first(self):
 		obj = _bundle(voucher_type="Delivery Note")
 		calls = []
-		obj.make_serial_batch_no_bundle_for_material_transfer = lambda bundle: calls.append(
-			bundle
+		obj.make_serial_batch_no_bundle_for_material_transfer = (
+			lambda bundle: calls.append(bundle)
 		)
 		obj.get_transit_package = lambda: "SBB-TRANSIT"
 		obj.is_packed_entry = lambda: False
@@ -88,7 +88,9 @@ class TestMaterialTransferBundleCall(IntegrationTestCase):
 		obj.make_serial_batch_no_bundle_for_material_transfer = MagicMock()
 		obj.get_transit_package = MagicMock()
 		with patch.object(sbb_utils, "CustomSerialBatchCreation") as creation:
-			creation.return_value.make_serial_and_batch_bundle.return_value = SimpleNamespace()
+			creation.return_value.make_serial_and_batch_bundle.return_value = (
+				SimpleNamespace()
+			)
 			obj.is_rejected_entry = lambda: False
 			obj.set_serial_and_batch_bundle = MagicMock()
 			obj.item_code = "ITEM"
@@ -98,3 +100,49 @@ class TestMaterialTransferBundleCall(IntegrationTestCase):
 			self._run(obj)
 		obj.make_serial_batch_no_bundle_for_material_transfer.assert_not_called()
 		obj.get_transit_package.assert_not_called()
+
+
+class TestTickUseSerialBatchFields(IntegrationTestCase):
+	"""``_tick_use_serial_batch_fields`` mirrors ERPNext's own ``batch_no`` write-back guard."""
+
+	@classmethod
+	def setUpClass(cls):
+		pass
+
+	def _tick(self, sle_kw=None, sn_kw=None, setting=0):
+		obj = _bundle()
+		obj.sle.update(sle_kw or {})
+		fields = dict(
+			is_rejected=0, is_packed=0, has_serial_no=0, has_batch_no=1, entries=[1]
+		)
+		fields.update(sn_kw or {})
+		mock_db = MagicMock()
+		with (
+			patch(f"{sbb_utils.__name__}.frappe.db", mock_db),
+			patch(
+				f"{sbb_utils.__name__}.frappe.get_single_value", return_value=setting
+			),
+		):
+			obj._tick_use_serial_batch_fields(SimpleNamespace(**fields))
+		return mock_db.set_value
+
+	def test_single_batch_inward_row_is_ticked(self):
+		self._tick().assert_called_once_with(
+			"Stock Entry Detail",
+			"SED-1",
+			"use_serial_batch_fields",
+			1,
+			update_modified=False,
+		)
+
+	def test_not_ticked_when_erpnext_did_not_write_batch_no(self):
+		for sle_kw, sn_kw, setting in (
+			({"actual_qty": -1.0}, {}, 0),
+			({"voucher_type": "Delivery Note"}, {}, 0),
+			({}, {"entries": [1, 2]}, 0),
+			({}, {"has_serial_no": 1}, 0),
+			({}, {"is_rejected": 1}, 0),
+			({}, {}, 1),
+		):
+			with self.subTest(sle_kw=sle_kw, sn_kw=sn_kw, setting=setting):
+				self._tick(sle_kw, sn_kw, setting).assert_not_called()

@@ -83,9 +83,12 @@ class TestSetVariantVGroup(IntegrationTestCase):
 			"ML": "Metal",
 			"D": "Diamond",
 			"DL": "Diamond",
+			"DB": "Diamond",
 			"DBK": "Diamond",
+			"DM": "Diamond",
 			"G": "Gemstone",
 			"GL": "Gemstone",
+			"GB": "Gemstone",
 			"F": "Finding",
 			"FL": "Finding",
 		}
@@ -107,7 +110,7 @@ class TestSetVariantVGroup(IntegrationTestCase):
 		self.assertEqual(doc.item_group, "Finding - V")
 
 	def test_other_templates_and_templates_themselves_are_left_alone(self):
-		for variant_of in ("DM", "BOM-ITEM", None, ""):
+		for variant_of in ("DX", "BOM-ITEM", None, ""):
 			doc = _variant(variant_of, "Diamond - T")
 			self.assertFalse(item_events.set_variant_v_group(doc))
 			self.assertEqual(doc.item_group, "Diamond - T")
