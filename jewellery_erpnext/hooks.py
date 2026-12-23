@@ -759,6 +759,7 @@ override_whitelisted_methods = {
 # links -- receipt, settlement JE, Delivery Note and Sales Invoice. Same effect as
 # Customize Form > Links, but on every site.
 override_doctype_dashboards = {
+	"BOM": "jewellery_erpnext.jewellery_erpnext.doc_events.bom_dashboard.get_data",
 	"Stock Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.stock_entry",
 	"Journal Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.journal_entry",
 	"Delivery Note": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.delivery_note",
