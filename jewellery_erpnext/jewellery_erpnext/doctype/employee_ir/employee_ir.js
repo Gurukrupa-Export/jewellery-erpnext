@@ -629,6 +629,12 @@ function set_child_table_item_filter(frm) {
 	};
 }
 
+// Department Operation is readable only by the roles that work these vouchers. A view-only user
+// (Department Voucher Viewer) asking for its flags gets "No permission for Department Operation".
+function can_read_department_operation() {
+	return frappe.model.can_read("Department Operation");
+}
+
 // The Tree Number header field and grid column are only ever filled for a tree (casting)
 // operation -- see doc_events/tree_casting.py. Showing them everywhere would put a
 // permanently blank field on every other department's form and a permanently blank column
@@ -646,6 +652,13 @@ function toggle_tree_number_column(frm) {
 	// while this one is still in flight awaits the real answer instead of reading undefined.
 	if (!frm.doc.operation) {
 		frm.__is_tree_operation = Promise.resolve(apply(false));
+		return;
+	}
+	if (!can_read_department_operation()) {
+		// Show the column only when this voucher already carries a tree.
+		const has_tree =
+			!!frm.doc.tree_number || (frm.doc.employee_ir_operations || []).some((d) => d.tree_number);
+		frm.__is_tree_operation = Promise.resolve(apply(has_tree));
 		return;
 	}
 	frm.__is_tree_operation = frappe.db
@@ -709,6 +722,11 @@ function toggle_finding_repack_columns(frm) {
 		apply(false);
 		return;
 	}
+	if (!can_read_department_operation()) {
+		// The voucher mirrors the operation's flag, and a view-only user never changes it.
+		apply(!!frm.doc.is_finding_repack_reqd);
+		return;
+	}
 	frappe.db
 		.get_value("Department Operation", frm.doc.operation, "is_finding_repack_requirement")
 		.then((r) => {
@@ -732,7 +750,12 @@ function set_finding_repack_item_filters(frm) {
 // still-at-casting siblings of whatever casting tree(s) are already on the form so the operator
 // can complete the tree in one click; the submit-time validator blocks a partial re-issue.
 function add_load_full_casting_tree_button(frm) {
-	if (frm.doc.docstatus !== 0 || frm.doc.type !== "Issue" || !frm.doc.operation) {
+	if (
+		frm.doc.docstatus !== 0 ||
+		frm.doc.type !== "Issue" ||
+		!frm.doc.operation ||
+		!can_read_department_operation()
+	) {
 		return;
 	}
 	frappe.db.get_value("Department Operation", frm.doc.operation, "tree_no_reqd").then((r) => {
