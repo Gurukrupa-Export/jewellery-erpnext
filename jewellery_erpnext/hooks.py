@@ -10,6 +10,7 @@ app_license = "MIT"
 app_include_css = "/assets/jewellery_erpnext/css/jewellery.css"
 app_include_js = [
 	"/assets/jewellery_erpnext/js/override/custom_multi_select_dialog.js",
+	"/assets/jewellery_erpnext/js/override/slow_network_notice.js",
 	# Running timer + live progress on the frozen "Submitting" screen, and a clear message
 	# when a submit's request times out or drops (doc_events/submit_progress.py).
 	"/assets/jewellery_erpnext/js/submit_feedback.js",
