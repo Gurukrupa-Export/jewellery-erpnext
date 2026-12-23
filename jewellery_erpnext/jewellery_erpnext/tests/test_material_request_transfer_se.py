@@ -1167,6 +1167,9 @@ class TestCreateStockEntryReserveMemo(IntegrationTestCase):
 			calls.append((doctype, fieldname))
 			if doctype == "Transfer Type":
 				return "SE Type"
+			# The customer diamond grade check; an order it does not restrict.
+			if doctype == "Parent Manufacturing Order":
+				return None
 			if doctype == "Warehouse" and fieldname == "department":
 				return department_of[filters]
 			if doctype == "Warehouse" and fieldname == "name":
