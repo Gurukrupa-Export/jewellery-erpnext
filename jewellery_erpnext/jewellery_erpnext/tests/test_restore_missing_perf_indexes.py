@@ -192,8 +192,10 @@ class TestRestoreMissingPerfIndexes(IntegrationTestCase):
 	def test_a_fresh_install_runs_it(self):
 		with patch(
 			"jewellery_erpnext.patches.add_customer_gold_rate_snapshot_fields.execute"
+		), patch("jewellery_erpnext.patches.add_batch_component_field.execute"), patch(
+			"jewellery_erpnext.patches.add_sre_warehouse_item_index.execute"
 		), patch(
-			"jewellery_erpnext.patches.add_batch_component_field.execute"
+			"jewellery_erpnext.patches.add_sbe_serial_no_index.execute"
 		), patch.object(perf, "execute") as execute:
 			install._run_schema_patches()
 
