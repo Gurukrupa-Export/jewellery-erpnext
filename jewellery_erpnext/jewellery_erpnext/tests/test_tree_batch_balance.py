@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.exceptions import ValidationError
+from frappe.utils.html_utils import clean_html
 
 from jewellery_erpnext import tree_batch_reconciliation
 from jewellery_erpnext.jewellery_erpnext.doctype.tree_number import (
@@ -180,17 +181,61 @@ class TestBatchBalance(unittest.TestCase):
 		self.assertEqual((b.net, b.pending), (298.19, 298.19))
 		self.assertFalse(b.mismatch)
 
-	def test_another_owners_batch_is_listed_but_not_usable(self):
+	def test_another_owners_batch_is_folded_out_of_the_rows(self):
+		"""Metal the tree can never take is not its batch: one total, not a row each."""
 		with _world(
 			moves={NEW: (411.864, 0.0)},
 			held={NEW: 1009.49, "B-CUST": 50.0},
 			owners={"B-CUST": CUST},
 		):
 			b = tbb.batch_balance(_tree(pending=411.864), METAL, MSL)
+		self.assertEqual(set(_rows(b)), {NEW})
 		self.assertEqual(
-			_rows(b)["B-CUST"], ("Customer Goods / CUST-1", 0.0, 0.0, 50.0, 0.0)
+			(b.others.count, b.others.qty, b.others.owners),
+			(1, 50.0, ["Customer Goods / CUST-1"]),
 		)
+		# The warehouse total still counts it: that is what every open tree competes for.
 		self.assertEqual((b.in_warehouse, b.usable), (1059.49, 1009.49))
+
+	def test_tree_00515_shows_only_its_own_customer_batch(self):
+		"""KGJPL-TR-26-00515 (gkexport-dummy-v16, 17 Dec): issued 1.0 of one customer batch, which
+		tree 00516 then drew; the warehouse held nine Regular Stock batches the tree never
+		touched, and the table listed every one of them."""
+		cg = "GJCU0009-2F12-M-G-22KT-91.75-Y-36-D"
+		regular = {
+			"KG2F102-MGL229175Y0-43R0K": 104.626,
+			"KG2F102-MGL229175Y0-T02A1": 1.0,
+			"KG2F103-MGL229175Y0-L705T": 24.507,
+			"KG2F105-MGL229175Y0-1GO99": 1.469,
+			"KG2F111-MGL229175Y0-OZ444": 1.539,
+			"KG2F113-MGL229175Y0-26T2Q": 2.888,
+			"KG2F113-MGL229175Y0-57NW2": 0.142,
+			"KG2F121-MGL229175Y0-03W2I": 3.53,
+			"KG2F121-MGL229175Y0-5HZ39": 4.5,
+		}
+		with _world(
+			moves={cg: (1.0, 0.0)},
+			held=regular,
+			owners={cg: ("Customer Goods", "GJCU0009")},
+			open_trees=[("KGJPL-TR-26-00515", 1.0)],
+		):
+			b = tbb.batch_balance(_tree("KGJPL-TR-26-00515", 1.0, "Issued"), METAL, MSL)
+		self.assertEqual(
+			_rows(b), {cg: ("Customer Goods / GJCU0009", 1.0, 0.0, 0.0, 0.0)}
+		)
+		self.assertEqual(
+			(b.others.count, b.others.qty, b.others.owners),
+			(9, 144.201, ["Regular Stock"]),
+		)
+		self.assertEqual((b.in_warehouse, b.usable, b.issued), (144.201, 0.0, 1.0))
+
+	def test_a_same_owner_batch_stays_even_when_the_allocation_left_it_out(self):
+		"""The error passes the allocator's pool; a same-tier batch outside it still concerns the
+		tree (the message asks the user to check it), so it keeps its row."""
+		with _world(moves={NEW: (10.0, 0.0)}, held={NEW: 4.0, "B-SAME": 9.0}):
+			b = tbb.batch_balance(_tree(pending=10.0), METAL, MSL, usable={NEW: 4.0})
+		self.assertEqual(_rows(b)["B-SAME"], ("Regular Stock", 0.0, 0.0, 9.0, 0.0))
+		self.assertEqual(b.others.count, 0)
 
 	def test_usable_is_what_the_allocation_offered_when_given(self):
 		"""The error passes the allocator's pool; a pool batch the ledger read misses still shows."""
@@ -257,6 +302,34 @@ class TestRenderHtml(unittest.TestCase):
 		self.assertIn("indicator-pill gray", html)
 		self.assertIn("204.56", html)
 		self.assertNotIn("indicator-pill orange", html)
+
+	def test_the_table_survives_the_error_message_cleaning(self):
+		"""frappe.throw runs the message through clean_html, which drops <th>, <span> and every
+		class: the headings ran together as "BatchOwnershipIssued by this tree..." and the
+		"Short by" pill lost its emphasis."""
+		html = self._html(
+			moves={NEW: (411.864, 0.0)},
+			held={NEW: 959.49, "B-CUST": 50.0},
+			owners={"B-CUST": CUST},
+		)
+		cleaned = clean_html(html)
+		self.assertNotIn("<th>", html)
+		self.assertNotIn("<th ", html)
+		for heading in (
+			"Batch",
+			"Ownership",
+			"Issued by this tree",
+			"Taken out by this tree",
+			"In warehouse now",
+			"Usable for this tree",
+		):
+			self.assertIn(f"<b>{heading}</b></td>", cleaned)
+		self.assertIn('<td align="right">', cleaned)
+		self.assertIn("<b>Short by 7.0</b>", cleaned)
+		self.assertIn(
+			"Other batches in this warehouse (1), not usable for this tree", cleaned
+		)
+		self.assertNotIn("B-CUST", cleaned)
 
 	def test_names_are_escaped(self):
 		html = self._html(
