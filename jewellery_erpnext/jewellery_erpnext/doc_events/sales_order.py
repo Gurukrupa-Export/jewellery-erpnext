@@ -15,6 +15,9 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	clear_kggk_source,
 	set_bom_item_details,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.sales_order_serial_hold import (
+	check_serial_hold,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
@@ -58,6 +61,7 @@ def before_validate(self, method):
 	set_company_address_from_branch(self)
 	validate_sales_type(self)
 	validate_quotation_item(self)
+	check_serial_hold(self)
 	set_repair_serial_bom(self)
 	if should_create_boms_in_background(self):
 		enqueue_bom_creation(self)
@@ -2722,7 +2726,7 @@ def validate_snc(self):
 	status = "Active" if self.docstatus == 2 else "Reserved"
 	set_value_for_names("Serial No", serial_nos, {"status": status})
 
-			# frappe.enqueue(enqueue_submit_bom, job_name="Submitting SO BOM", bom=row.bom)
+	# frappe.enqueue(enqueue_submit_bom, job_name="Submitting SO BOM", bom=row.bom)
 
 
 # def enqueue_submit_bom(bom):

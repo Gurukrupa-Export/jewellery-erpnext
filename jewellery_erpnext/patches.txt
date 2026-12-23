@@ -159,4 +159,5 @@ jewellery_erpnext.patches.renumber_stock_comparison_rows #2026-12-21 Stock Compa
 jewellery_erpnext.patches.backfill_eir_received_gross_wt_with_finding #2026-12-23 Employee IR Operation: Receive Gross Wt + Finding filled on rows saved before the field existed
 jewellery_erpnext.patches.copy_issue_remarks_to_department_ir_receive #2026-12-28 Department IR: Receives show their Issue's Remarks (existing Receives filled)
 jewellery_erpnext.patches.add_stock_entry_source_target_qty_fields #2026-12-29 Stock Entry: source and target totals per material on Repacks, alloy apart from metal, existing entries filled
+jewellery_erpnext.patches.add_sales_order_close_fields #2026-12-23 Closed / Reason on draft Sales Orders replaced by a newer one
 jewellery_erpnext.patches.ensure_read_path_indexes
