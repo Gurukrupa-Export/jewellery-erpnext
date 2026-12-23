@@ -412,21 +412,24 @@ var map_current_doc = function (opts) {
 // Finding Details columns that are attributes of the F template. Each one's dropdown only
 // offers values that exist on an F item together with the row's other picks.
 const FINDING_ATTRIBUTE_FIELDS = [
-	"finding_category",
-	"finding_type",
 	"metal_type",
 	"metal_touch",
 	"metal_purity",
 	"metal_colour",
 	"finding_size",
 ];
+// Finding Category / Finding Sub Category hold a combination from Finding Combination Settings
+// ("Balls + Chains"). They narrow the attribute dropdowns above, so they go in "selected" too.
+const FINDING_COMBINATION_FIELDS = ["finding_category", "finding_type"];
+const FINDING_COMBINATION_METHODS =
+	"jewellery_erpnext.jewellery_erpnext.doctype.finding_combination_settings.finding_combination_settings";
 
 function set_finding_detail_filters(frm) {
 	FINDING_ATTRIBUTE_FIELDS.forEach((fieldname) => {
 		frm.set_query(fieldname, "finding_details", (doc, cdt, cdn) => {
 			const row = locals[cdt][cdn];
 			const selected = {};
-			FINDING_ATTRIBUTE_FIELDS.forEach((other) => {
+			FINDING_ATTRIBUTE_FIELDS.concat(FINDING_COMBINATION_FIELDS).forEach((other) => {
 				if (other !== fieldname && row[other]) selected[other] = row[other];
 			});
 			return {
@@ -435,12 +438,42 @@ function set_finding_detail_filters(frm) {
 			};
 		});
 	});
+	// Autocomplete columns: their options come from Finding Combination Settings.
+	frm.set_query("finding_category", "finding_details", () => ({
+		query: `${FINDING_COMBINATION_METHODS}.category_combination_query`,
+	}));
+	frm.set_query("finding_type", "finding_details", (doc, cdt, cdn) => ({
+		query: `${FINDING_COMBINATION_METHODS}.subcategory_combination_query`,
+		params: { finding_category: locals[cdt][cdn].finding_category || "" },
+	}));
 	// Not an F attribute, so it is not narrowed by the row.
 	frm.set_query("setting_type", "finding_details", () => ({
 		query: "jewellery_erpnext.query.item_attribute_query",
 		filters: { item_attribute: "Setting Type" },
 	}));
 }
+
+frappe.ui.form.on("Manufacturing Plan Finding Detail", {
+	finding_category(frm, cdt, cdn) {
+		// The Sub Category belongs to the Category it was picked for: clear one that is not
+		// configured for the new Category. The user always picks it; nothing is filled in.
+		const row = locals[cdt][cdn];
+		if (!row.finding_type) return;
+		if (!row.finding_category) {
+			frappe.model.set_value(cdt, cdn, "finding_type", "");
+			return;
+		}
+		frappe
+			.xcall(`${FINDING_COMBINATION_METHODS}.subcategory_combination_query`, {
+				finding_category: row.finding_category,
+			})
+			.then((subcategories) => {
+				if (!(subcategories || []).includes(row.finding_type)) {
+					frappe.model.set_value(cdt, cdn, "finding_type", "");
+				}
+			});
+	},
+});
 
 function set_item_attribute_filters_on_fields_in_child_doctype(frm, fields) {
 	fields.map(function (field) {

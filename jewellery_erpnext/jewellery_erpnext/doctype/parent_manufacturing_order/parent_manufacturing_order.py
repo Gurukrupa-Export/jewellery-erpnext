@@ -1139,8 +1139,13 @@ def make_manufacturing_order(
 		row.manufacturing_bom = so_det.get("master_bom")
 
 
-def make_finding_without_so_order(source_doc, row, mp_context=None):
+def make_finding_without_so_order(source_doc, row, mp_context=None, member=None):
 	"""Create one Draft Parent Manufacturing Order from a Without-SO plan's Finding Details row.
+
+	``member`` is one (finding_category, finding_type, item_code) of the row's Finding Category
+	combination (``get_finding_row_members``): the PMO makes that one subcategory, and keeps
+	the row's whole combination in ``finding_combination``. Without it the row's own values
+	are used.
 
 	There is no Sales Order line or Manufacturing Work Order behind the row, so everything the
 	other two paths read off those comes from the row itself. ``row.item_code`` is the finding
@@ -1150,6 +1155,7 @@ def make_finding_without_so_order(source_doc, row, mp_context=None):
 	and the plan's own mode.
 	"""
 	mp_context = mp_context or {}
+	member = member or row
 	manufacturer = mp_context.get("manufacturer") or frappe.defaults.get_user_default(
 		"manufacturer"
 	)
@@ -1162,13 +1168,15 @@ def make_finding_without_so_order(source_doc, row, mp_context=None):
 	doc.department = source_doc.department
 	doc.type = source_doc.select_manufacture_order
 	doc.is_without_so = 1
-	doc.item_code = row.item_code
+	doc.item_code = member.item_code
 	doc.metal_type = row.metal_type
 	doc.metal_touch = row.metal_touch
 	doc.metal_purity = row.metal_purity
 	doc.metal_colour = row.metal_colour
-	doc.finding_category = row.finding_category
-	doc.finding_type = row.finding_type
+	doc.finding_category = member.finding_category
+	doc.finding_type = member.finding_type
+	if row.get("finding_category") or row.get("finding_type"):
+		doc.finding_combination = f"{row.finding_category} / {row.finding_type}"
 	doc.finding_setting_type = row.setting_type
 	doc.finding_size = row.finding_size
 	doc.manufacturing_plan = source_doc.name

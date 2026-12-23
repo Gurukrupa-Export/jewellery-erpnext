@@ -1,0 +1,48 @@
+{
+ "actions": [],
+ "creation": "2026-12-23 12:00:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "help_html",
+  "finding_combinations"
+ ],
+ "fields": [
+  {
+   "fieldname": "help_html",
+   "fieldtype": "HTML",
+   "label": "Help",
+   "options": "<div class='alert alert-info' style='font-size:13px;'><b>Finding Combination Settings</b><ul style='margin:6px 0 0 16px;'><li>Each row is one Finding Category / Finding Subcategory combination offered on a <b>Finding Manufacturing - Without SO</b> Manufacturing Plan.</li><li>Use <b>Select</b> on a row to pick the values; they are shown joined with \" + \", e.g. <b>Balls + Chains</b>.</li><li>Every subcategory must belong to one of the row's categories. On plan submit each subcategory gets its own Parent Manufacturing Order and Work Order per unit of Qty.</li></ul></div>"
+  },
+  {
+   "fieldname": "finding_combinations",
+   "fieldtype": "Table",
+   "label": "Finding Combinations",
+   "options": "Finding Combination Detail"
+  }
+ ],
+ "index_web_pages_for_search": 1,
+ "issingle": 1,
+ "links": [],
+ "modified": "2026-12-23 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Jewellery Erpnext",
+ "name": "Finding Combination Settings",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "sort_field": "creation",
+ "sort_order": "DESC",
+ "states": []
+}
