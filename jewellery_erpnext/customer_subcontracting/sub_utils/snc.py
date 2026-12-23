@@ -543,8 +543,9 @@ def _prelock_settlement_counters(mwo):
 	"""Take the naming counter of every Stock Entry type ``create_snc`` mints, before the
 	Make Receive cancels its reservations and locks its Bins.
 
-	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row
-	and one closing Material Transfer (WORK ORDER). Today all three share ``MAT-STE-``,
+	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row,
+	one closing Material Transfer (WORK ORDER) and, when a replacement came from several
+	stores, the store-to-store Material Transfer(s). Today they all share ``MAT-STE-``,
 	which the Make Receive takes first and the later ones re-enter. Once Stock Entry naming
 	is sharded per type, each type has its own counter, and the conversion and transfer
 	counters would be taken while the Make Receive's Bins are held. Pinning them all here,
@@ -562,6 +563,8 @@ def _prelock_settlement_counters(mwo):
 			"Material Receive (WORK ORDER)",
 			"Repack-Metal Conversion",
 			"Material Transfer (WORK ORDER)",
+			# _create_rebalance_transfer's store-to-store entries
+			"Material Transfer",
 		)
 	)
 	# CM10: a second Create SNC on the same MWO that read it before the first one committed
