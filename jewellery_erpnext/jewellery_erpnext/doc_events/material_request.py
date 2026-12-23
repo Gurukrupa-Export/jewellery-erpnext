@@ -1215,6 +1215,14 @@ def create_stock_entry(self, method):
 	):
 		return
 
+	# Refuse before the reserve entry is built: it moves the stone, and a request refused only
+	# at submit was left holding the reserved stock.
+	refuse_customer_grade_diamond(
+		_diamond_order(self.manufacturing_order),
+		self.items,
+		pmo_name=self.manufacturing_order,
+	)
+
 	se_doc = frappe.new_doc("Stock Entry")
 	se_doc.company = self.company
 
@@ -1428,6 +1436,16 @@ def get_item_details(args, for_update=False):
 DIAMOND_SUBSTITUTION_APPROVER_ROLE = "Diamond Substitution Approver"
 
 
+def _diamond_order(pmo):
+	"""The Parent Manufacturing Order fields the diamond grade rules read."""
+	return frappe.db.get_value(
+		"Parent Manufacturing Order",
+		pmo,
+		["is_customer_diamond", "diamond_grade", "sales_type"],
+		as_dict=True,
+	)
+
+
 def validate_customer_diamond_grade(doc, method=None):
 	"""``before_submit``: a customer-diamond order gets the grade it ordered, or an approved substitute (F11).
 
@@ -1445,12 +1463,7 @@ def validate_customer_diamond_grade(doc, method=None):
 	if not pmo:
 		return
 
-	order = frappe.db.get_value(
-		"Parent Manufacturing Order",
-		pmo,
-		["is_customer_diamond", "diamond_grade", "sales_type"],
-		as_dict=True,
-	)
+	order = _diamond_order(pmo)
 	doc.custom_diamond_substitution_by = None
 	# OR08/HY06: a company-diamond Outright or Hybrid order may not reserve a Customer Diamond
 	# Quality grade. No substitution approval lifts this: it is the wrong owner's stone class.
