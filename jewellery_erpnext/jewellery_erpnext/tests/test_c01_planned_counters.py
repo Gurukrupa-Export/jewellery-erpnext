@@ -245,6 +245,14 @@ class TestReceiveMintTypes(_C01TestCase):
 
 # --------------------------------------------------------------------------- U2
 class TestPreallocateStockEntryCounters(_C01TestCase):
+	def setUp(self):
+		super().setUp()
+		# Rule-row locks, i.e. frappe before 16.68. The 16.68 path (the rule's resolved-prefix
+		# tabSeries row) is covered by test_lock_order.TestNamingRuleCountsInSeries.
+		self.enterContext(
+			patch.object(lock_order, "naming_rules_count_in_series", return_value=False)
+		)
+
 	def test_u2_1_empty_plan_takes_no_lock(self):
 		with (
 			patch.object(lock_order, "series_stubs") as stubs,
@@ -327,6 +335,14 @@ class TestPreallocateStockEntryCounters(_C01TestCase):
 
 # --------------------------------------------------------------------------- U6
 class TestUnplannedCounterGuard(_C01TestCase):
+	def setUp(self):
+		super().setUp()
+		# Rule-row locks, i.e. frappe before 16.68. The 16.68 path (the rule's resolved-prefix
+		# tabSeries row) is covered by test_lock_order.TestNamingRuleCountsInSeries.
+		self.enterContext(
+			patch.object(lock_order, "naming_rules_count_in_series", return_value=False)
+		)
+
 	def _se(self, se_type=RP, company="C", **links):
 		links.setdefault("employee_ir", "EIR-1")
 		return frappe._dict(
