@@ -25,6 +25,25 @@ LOSS_DETAIL_WEIGHT_FIELDS = (
 )
 
 
+def received_gross_wt_with_finding(row, precision=3):
+	"""``received_gross_wt + finding_wt1 + finding_wt2`` of one Employee IR Operation row.
+
+	The same total the EIR summary shows (``html_utils.get_summary_data``), and the one the
+	Tree Number Summary dialog reads (``tree_number._tree_receive_rows``) -- keep the three in step.
+	"""
+	return flt(
+		flt(row.get("received_gross_wt"), precision)
+		+ flt(row.get("finding_wt1"), precision)
+		+ flt(row.get("finding_wt2"), precision),
+		precision,
+	)
+
+
+def set_received_gross_wt_with_finding(doc, precision=3):
+	for child in getattr(doc, "employee_ir_operations", []) or []:
+		child.set("received_gross_wt_with_finding", received_gross_wt_with_finding(child, precision))
+
+
 def round_employee_ir_weights_to_precision(doc, precision=3):
 	for child in getattr(doc, "employee_ir_operations", []) or []:
 		for f in EIR_OPERATION_WEIGHT_FIELDS:

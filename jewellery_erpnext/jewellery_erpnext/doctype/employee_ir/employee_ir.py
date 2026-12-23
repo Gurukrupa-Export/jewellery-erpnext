@@ -82,6 +82,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.mould_ut
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.precision import (
 	round_employee_ir_weights_to_precision,
+	set_received_gross_wt_with_finding,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events.subcontracting_utils import (
 	create_so_for_subcontracting,
@@ -301,6 +302,7 @@ class EmployeeIR(Document):
 		# self.validate_main_slip()
 		# self.update_main_slip()
 		round_employee_ir_weights_to_precision(self)
+		set_received_gross_wt_with_finding(self)
 		self.validate_process_loss()
 		validate_manually_book_loss_details(self)
 		validate_loss_rows_against_gate(self)
