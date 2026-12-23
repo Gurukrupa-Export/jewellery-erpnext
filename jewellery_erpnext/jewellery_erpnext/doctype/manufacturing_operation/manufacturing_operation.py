@@ -5056,9 +5056,11 @@ def create_mr_wo_stock_entry(
 	#   with the batch's whole count, so two rows of one batch could together take
 	#   more: MOP-2612-HST9J8's MAT-STE-112057 took 23 + 5 against 23 and left the
 	#   count at -5;
-	# - receiving all the carats must receive all the pcs. Otherwise stones stay
-	#   on the count with no carats and the next transfer over-counts: dummy
-	#   MOP-2610-JSX5XZ's MAT-STE-75259 took all 0.35 ct as 3 of 4 pcs.
+	# - receiving all the carats must receive all the pcs, and receiving all the
+	#   pcs must receive all the carats. Otherwise stones stay on the count with no
+	#   carats and the next transfer over-counts (dummy MOP-2610-JSX5XZ's
+	#   MAT-STE-75259 took all 0.35 ct as 3 of 4 pcs), or carats stay with no
+	#   stones (11 pcs / 10.67 ct received as 11 pcs / 10 ct).
 	pcs_requested: dict = {}
 	for row in se_data.get("receive_items"):
 		sre_name = row.get("stock_reservation_entry")
@@ -5314,10 +5316,6 @@ def create_mr_wo_stock_entry(
 			else row.get("customer")
 		)
 
-		row_t_warehouse = row.get("t_warehouse") or t_warehouse
-		t_warehouse_parts = _receive_warehouse_parts(
-			row, req_qty, row_t_warehouse, tolerance
-		)
 		validated_rows.append(
 			{
 				"item_code": sre.item_code,
@@ -5325,8 +5323,7 @@ def create_mr_wo_stock_entry(
 				"pcs": req_pcs,
 				"batch_no": batch_no,
 				"s_warehouse": resolved_warehouse,
-				"t_warehouse": row_t_warehouse,
-				"t_warehouse_parts": t_warehouse_parts,
+				"t_warehouse": row.get("t_warehouse") or t_warehouse,
 				"inventory_type": row_inventory_type,
 				"customer": row_customer,
 			}
@@ -5351,16 +5348,30 @@ def create_mr_wo_stock_entry(
 			}
 		)
 
-	# All the carats of a batch received -> all its pcs must be received. Checked
-	# after every row is in, since the carats can arrive over several rows. A
-	# count of 0 or below carries no pcs signal and stays unchecked, as above.
+	# All the carats of a batch received <-> all its pcs received: part of each, or
+	# all of both. Checked after every row is in, since the carats can arrive over
+	# several rows. A count of 0 or below carries no pcs signal and stays
+	# unchecked, as above.
 	for (item_code, batch_no), asked in pcs_requested.items():
-		if (
-			asked["count"] > 0
-			and asked["carats"] > tolerance
-			and asked["qty"] >= asked["carats"] - tolerance
-			and asked["pcs"] != asked["count"]
-		):
+		if asked["count"] <= 0 or asked["carats"] <= tolerance:
+			continue
+		all_carats = asked["qty"] >= asked["carats"] - tolerance
+		all_pcs = asked["pcs"] == asked["count"]
+		if all_pcs and not all_carats:
+			frappe.throw(
+				_(
+					"Rows {0} item {1} batch {2}: receiving all {3} pcs must receive "
+					"all {4} ct (entered {5}). If the count is wrong, correct it first."
+				).format(
+					", ".join(asked["rows"]),
+					item_code,
+					batch_no,
+					asked["count"],
+					round(asked["carats"], precision),
+					round(asked["qty"], precision),
+				)
+			)
+		if all_carats and not all_pcs:
 			frappe.throw(
 				_(
 					"Rows {0} item {1} batch {2}: receiving all {3} ct must receive "
@@ -5383,11 +5394,7 @@ def create_mr_wo_stock_entry(
 	source_warehouses = {vrow["s_warehouse"] for vrow in validated_rows}
 	# Same rule for targets: rows normally share the call's target, but a row may
 	# carry its own, and then the header is left blank.
-	target_warehouses = {
-		warehouse
-		for vrow in validated_rows
-		for warehouse, _qty in vrow["t_warehouse_parts"]
-	}
+	target_warehouses = {vrow["t_warehouse"] for vrow in validated_rows}
 
 	# Build the Stock Entry. All preceding validations succeeded.
 	frappe.db.savepoint("make_receive_entry")
@@ -5414,10 +5421,9 @@ def create_mr_wo_stock_entry(
 		# check -- with per-row targets one row's target may be another row's source.
 		clashing = sorted(
 			{
-				warehouse
+				vrow["t_warehouse"]
 				for vrow in validated_rows
-				for warehouse, _qty in vrow["t_warehouse_parts"]
-				if warehouse == vrow["s_warehouse"]
+				if vrow["t_warehouse"] == vrow["s_warehouse"]
 			}
 		)
 		if clashing:
@@ -5431,27 +5437,21 @@ def create_mr_wo_stock_entry(
 			se_doc.custom_request_id = request_id
 
 		for vrow in validated_rows:
-			# One SE line per target part (one line unless the row was split). The
-			# reservation was validated and is settled once for the whole row above;
-			# only the landing is split. PCS ride on the first line.
-			for index, (part_warehouse, part_qty) in enumerate(
-				vrow["t_warehouse_parts"]
-			):
-				se_doc.append(
-					"items",
-					{
-						"item_code": vrow["item_code"],
-						"qty": part_qty,
-						"pcs": vrow["pcs"] if index == 0 else 0,
-						"use_serial_batch_fields": 1,
-						"batch_no": vrow["batch_no"],
-						"manufacturing_operation": mo.name,
-						"s_warehouse": vrow["s_warehouse"],
-						"t_warehouse": part_warehouse,
-						"inventory_type": vrow["inventory_type"],
-						"customer": vrow["customer"],
-					},
-				)
+			se_doc.append(
+				"items",
+				{
+					"item_code": vrow["item_code"],
+					"qty": vrow["qty"],
+					"pcs": vrow["pcs"],
+					"use_serial_batch_fields": 1,
+					"batch_no": vrow["batch_no"],
+					"manufacturing_operation": mo.name,
+					"s_warehouse": vrow["s_warehouse"],
+					"t_warehouse": vrow["t_warehouse"],
+					"inventory_type": vrow["inventory_type"],
+					"customer": vrow["customer"],
+				},
+			)
 
 		# Preserve existing flag — load-bearing for downstream pcs handling.
 		frappe.flags.update_pcs = True
@@ -5565,45 +5565,6 @@ def create_mr_wo_stock_entry(
 		"sre_actions": sre_outcomes,
 		"idempotent": False,
 	}
-
-
-def _receive_warehouse_parts(row, req_qty, t_warehouse, tolerance):
-	"""``[(warehouse, qty)]`` a receive row lands in.
-
-	A row may carry ``t_warehouse_parts`` -- ``[(warehouse, qty)]`` -- to split its landing
-	across several target warehouses (Create SNC returns borrowed gold to each store warehouse
-	in exactly the qty its replacement was drawn from there). The parts must add up to the
-	row's receive qty. Without parts the row lands whole in ``t_warehouse``, as always.
-	"""
-	parts = row.get("t_warehouse_parts")
-	if not parts:
-		return [(t_warehouse, req_qty)]
-
-	precision = 3
-	cleaned = []
-	for part in parts:
-		warehouse, qty = (
-			(part.get("warehouse"), part.get("qty"))
-			if isinstance(part, dict)
-			else (part[0], part[1])
-		)
-		qty = flt(qty, precision)
-		if not warehouse or qty <= 0:
-			frappe.throw(
-				_(
-					"Row {0}: every target warehouse part needs a warehouse and a qty above 0."
-				).format(row.get("idx") or "?")
-			)
-		cleaned.append((warehouse, qty))
-
-	total = flt(sum(qty for _warehouse, qty in cleaned), precision)
-	if abs(total - flt(req_qty, precision)) > tolerance:
-		frappe.throw(
-			_(
-				"Row {0}: target warehouse parts add up to {1}, but the receive qty is {2}."
-			).format(row.get("idx") or "?", total, flt(req_qty, precision))
-		)
-	return cleaned
 
 
 @frappe.whitelist()

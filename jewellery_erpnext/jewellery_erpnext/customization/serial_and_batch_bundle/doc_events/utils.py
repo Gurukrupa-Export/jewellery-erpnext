@@ -254,7 +254,9 @@ class CustomSerialBatchBundle(SerialBatchBundle):
 		if self.sle.actual_qty > 0 and self.is_material_transfer():
 			self._make_material_transfer_bundle(
 				frappe.db.get_value(
-					"Stock Entry Detail", self.sle.voucher_detail_no, "serial_and_batch_bundle"
+					"Stock Entry Detail",
+					self.sle.voucher_detail_no,
+					"serial_and_batch_bundle",
 				)
 			)
 			return
@@ -282,6 +284,39 @@ class CustomSerialBatchBundle(SerialBatchBundle):
 		).make_serial_and_batch_bundle()
 
 		self.set_serial_and_batch_bundle(sn_doc)
+		self._tick_use_serial_batch_fields(sn_doc)
+
+	def _tick_use_serial_batch_fields(self, sn_doc):
+		"""Tick "Use Serial No / Batch Fields" on a Stock Entry row that just got its batch.
+
+		ERPNext's ``set_serial_and_batch_bundle`` writes the minted batch back onto the row with a
+		raw ``frappe.db.set_value`` (``batch_no`` + the bundle) and leaves ``use_serial_batch_fields``
+		at 0. ``Stock Entry Detail.batch_no`` is ``depends_on: doc.use_serial_batch_fields === 1``, so
+		the produce row of a Repack / Metal Conversion held a batch the grid then hid. Mirror
+		ERPNext's own write-back condition so the flag is set exactly when ``batch_no`` was.
+		"""
+		if (
+			self.sle.voucher_type != "Stock Entry"
+			or self.sle.actual_qty <= 0
+			or sn_doc.is_rejected
+			or sn_doc.is_packed
+			or sn_doc.has_serial_no
+			or not sn_doc.has_batch_no
+			or len(sn_doc.entries) != 1
+			or frappe.get_single_value(
+				"Stock Settings",
+				"do_not_update_serial_batch_on_creation_of_auto_bundle",
+			)
+		):
+			return
+
+		frappe.db.set_value(
+			"Stock Entry Detail",
+			self.sle.voucher_detail_no,
+			"use_serial_batch_fields",
+			1,
+			update_modified=False,
+		)
 
 	def _make_material_transfer_bundle(self, bundle):
 		"""Call erpnext's material-transfer helper with either signature.

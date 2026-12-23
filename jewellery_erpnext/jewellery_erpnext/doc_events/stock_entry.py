@@ -30,6 +30,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.utils.zero_valuation impo
 	should_allow_zero_valuation,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events import supplier_metal_limit
+from jewellery_erpnext.jewellery_erpnext.doc_events.draft_stock_entry_guard import (
+	refuse_while_ir_draft,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import (
 	bold,
 	mop_owners,
@@ -619,44 +622,8 @@ def _destination_problem(row, mop_name, mop, warehouse, routing):
 
 
 def validate_ir(self):
-	if self.auto_created == 0:
-		if self.stock_entry_type in [
-			"Material Receive (WORK ORDER)",
-			"Material Transfer (WORK ORDER)",
-		]:
-			if self.manufacturing_work_order:
-				if self.manufacturing_work_order:
-					dept_ir_mwo = frappe.get_all(
-						"Department IR Operation",
-						filters={
-							"manufacturing_work_order": self.manufacturing_work_order,
-							"docstatus": 0,
-						},
-						fields=["parent"],
-					)
-
-					if dept_ir_mwo:
-						ir_names = ", ".join(
-							f"'{row['parent']}'" for row in dept_ir_mwo
-						)
-						frappe.throw(
-							f"{self.manufacturing_work_order} is already present in Draft :{ir_names} . Please submit or cancel them first."
-						)
-
-					emp_ir_mwo = frappe.get_all(
-						"Employee IR Operation",
-						filters={
-							"manufacturing_work_order": self.manufacturing_work_order,
-							"docstatus": 0,
-						},
-						fields=["parent"],
-					)
-
-					if emp_ir_mwo:
-						ir_names = ", ".join(f"'{row['parent']}'" for row in emp_ir_mwo)
-						frappe.throw(
-							f"{self.manufacturing_work_order} is already present in Draft :{ir_names} . Please submit or cancel them first."
-						)
+	"""Refuse while a draft Employee / Department IR holds the job, however this entry was made."""
+	refuse_while_ir_draft(self)
 
 
 def validate_pcs(self):

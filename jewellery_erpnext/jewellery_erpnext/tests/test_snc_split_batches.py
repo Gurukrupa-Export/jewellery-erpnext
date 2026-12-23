@@ -9,7 +9,7 @@ stock" although the warehouse had plenty. Every DB read is stubbed: these tests 
 """
 
 from contextlib import ExitStack, nullcontext
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
@@ -277,60 +277,6 @@ class TestSNCSplitBatches(IntegrationTestCase):
 		)
 		self.assertEqual(
 			allocated, {("B15A", MODEL_RM): 8.399, ("B14A", POLISH_RM): 1.649}
-		)
-
-	def test_one_warehouse_only_refuses_a_split_across_warehouses(self):
-		# Create SNC's same-item lookup: the borrowed row is received into ONE warehouse and
-		# replaced from that same warehouse, so 8.399 g + 1.649 g in two stores is no match.
-		self._two_store_22kt()
-		allocated = {}
-		self.assertIsNone(
-			snc.find_owner_rm_warehouse(
-				OWNER,
-				GOLD_22,
-				10.048,
-				warehouses=[RM, POLISH_RM, MODEL_RM],
-				allocated=allocated,
-				allow_split=True,
-				across_warehouses=False,
-			)
-		)
-		self.assertEqual(allocated, {})
-
-	def test_one_warehouse_only_still_splits_batches_inside_one_warehouse(self):
-		self._central_rm_split()
-		found = snc.find_owner_batch(
-			OWNER,
-			GOLD_24,
-			NEED_24,
-			warehouses=[RM],
-			allow_split=True,
-			across_warehouses=False,
-		)
-		self.assertEqual(found["warehouse"], RM)
-		self.assertEqual(
-			found["sources"],
-			[{"batch_no": "B04", "qty": 12.0}, {"batch_no": "B05", "qty": 1.777}],
-		)
-
-	def test_one_warehouse_only_takes_the_store_that_holds_it_all(self):
-		# The reported case: 10 g of a finding, 5 g free in Waxing RM and 5 g in Model
-		# Making RM, plus 10 g in a third store. The third store settles it alone.
-		self._stock(
-			["B1", "B2", "B3"],
-			{("B1", RM): 5.0, ("B2", MODEL_RM): 5.0, ("B3", POLISH_RM): 10.0},
-		)
-		found = snc.find_owner_batch(
-			OWNER,
-			GOLD_22,
-			10.0,
-			warehouses=[RM, MODEL_RM, POLISH_RM],
-			allow_split=True,
-			across_warehouses=False,
-		)
-		self.assertEqual(
-			(found["warehouse"], found["batch_no"], found["qty"]),
-			(POLISH_RM, "B3", 10.0),
 		)
 
 	def test_cross_warehouse_split_only_when_the_caller_opts_in(self):
@@ -721,10 +667,15 @@ class TestSNCSplitBatches(IntegrationTestCase):
 
 
 class TestSNCSplitReceive(IntegrationTestCase):
-	"""Create SNC returns borrowed gold to each store warehouse in the qty its replacement was
-	drawn from there: 14.900 of customer finding settled by regular gold taken as Model Making
-	5.000 + Central 9.900 is received back as Model Making 5.000 + Central 9.900, not 14.900
-	into Model Making alone."""
+	"""Create SNC returns the borrowed gold, Regular or customer's, to the store warehouse it
+	was issued from, as ONE Make Receive line per row, and makes no store-to-store transfer:
+	14.900 issued from Central RM and replaced from Model Making 5.000 + Central 9.900 goes back
+	whole to Central RM. With no issue from a store found, it lands as before.
+
+	Two receive lines of one row out of a fully reserved work-order warehouse can be refused
+	by ERPNext's reserved-stock check, which reads the balance it stored after the first."""
+
+	ITEM = "F-G-22KT-91.75-Y"
 
 	def setUp(self):
 		self.stack = ExitStack()
@@ -733,17 +684,23 @@ class TestSNCSplitReceive(IntegrationTestCase):
 			patch.object(frappe, "get_system_settings", side_effect=_settings)
 		)
 
-	@staticmethod
-	def _row(qty=14.9):
+	@classmethod
+	def _row(cls, qty=14.9, customer="CUST-1", batch_no="CUST-B1"):
 		return {
-			"item_code": "F-G-22KT-91.75-Y",
-			"batch_no": "CUST-B1",
+			"item_code": cls.ITEM,
+			"batch_no": batch_no,
 			"qty": qty,
 			"custom_pure_qty": flt(qty * 0.9175, 3),
 			"s_warehouse": "Waxing WO - T",
 			"stock_reservation_entry": "SRE-1",
 			"stock_reservation_entry_detail": None,
+			"inventory_type": "Customer Goods" if customer else "Regular Stock",
+			"batch_customer": customer,
 		}
+
+	@classmethod
+	def _regular_row(cls, qty=14.9):
+		return cls._row(qty, customer=None, batch_no="REG-B9")
 
 	@staticmethod
 	def _split_source():
@@ -753,28 +710,32 @@ class TestSNCSplitReceive(IntegrationTestCase):
 			"qty": 14.9,
 			"sources": [
 				{"batch_no": "REG-B1", "warehouse": MODEL_RM, "qty": 5.0},
-				{"batch_no": "REG-B2", "warehouse": RM, "qty": 9.9},
+				{"batch_no": "REG-B1", "warehouse": RM, "qty": 9.9},
 			],
 		}
 
-	def test_split_source_receives_into_each_warehouse(self):
-		item = snc._receive_item(self._row(), self._split_source(), False)
-		self.assertEqual(item["t_warehouse_parts"], [(MODEL_RM, 5.0), (RM, 9.9)])
-		self.assertEqual(item["t_warehouse"], MODEL_RM)
+	@classmethod
+	def _issued(cls, warehouse, batch_no="CUST-B1"):
+		return {(cls.ITEM, batch_no): warehouse}
 
-	def test_receive_parts_match_transfer_parts(self):
-		row, source = self._row(), self._split_source()
-		received = snc._receive_item(row, source, False)["t_warehouse_parts"]
-		transferred = [
-			(warehouse, qty)
-			for _batch, qty, _pure, warehouse in snc._split_pure_qty(
-				source["sources"], row["custom_pure_qty"]
-			)
-		]
-		self.assertEqual(received, transferred)
+	# ---- the Make Receive: one line per row, into the issue warehouse ----------------
 
-	def test_one_warehouse_split_receives_whole(self):
-		source = {
+	def test_split_customer_row_is_received_whole_into_its_issue_warehouse(self):
+		item = snc._receive_item(
+			self._row(), self._split_source(), False, self._issued(RM)
+		)
+		self.assertEqual(item["t_warehouse"], RM)
+		self.assertEqual(item["qty"], 14.9)
+		self.assertNotIn("t_warehouse_parts", item)
+
+	def test_split_row_with_no_issue_found_lands_in_the_first_share_as_before(self):
+		# No 'Material Transfer (WORK ORDER)' from a store warehouse: the old landing.
+		for issued in (None, {}, self._issued(RM, batch_no="OTHER-BATCH")):
+			item = snc._receive_item(self._row(), self._split_source(), False, issued)
+			self.assertEqual(item["t_warehouse"], MODEL_RM)
+
+	def test_unsplit_customer_row_returns_to_its_issue_warehouse(self):
+		one_warehouse = {
 			"batch_no": "REG-B1",
 			"warehouse": RM,
 			"qty": 14.9,
@@ -783,233 +744,128 @@ class TestSNCSplitReceive(IntegrationTestCase):
 				{"batch_no": "REG-B2", "qty": 9.9},
 			],
 		}
-		item = snc._receive_item(self._row(), source, False)
-		self.assertNotIn("t_warehouse_parts", item)
-		self.assertEqual(item["t_warehouse"], RM)
+		single_batch = {"batch_no": "REG-B1", "warehouse": RM, "qty": 14.9}
+		for source in (one_warehouse, single_batch):
+			self.assertEqual(
+				snc._receive_item(self._row(), source, False, self._issued(POLISH_RM)),
+				dict(self._row(), t_warehouse=POLISH_RM),
+			)
+			# No store issue found: its source warehouse, as before.
+			self.assertEqual(
+				snc._receive_item(self._row(), source, False, {}),
+				dict(self._row(), t_warehouse=RM),
+			)
 
-	def test_single_batch_receives_whole(self):
-		source = {"batch_no": "REG-B1", "warehouse": RM, "qty": 14.9}
-		item = snc._receive_item(self._row(), source, False)
-		self.assertNotIn("t_warehouse_parts", item)
-
-	def test_conversion_row_receives_whole(self):
-		# The conversion's mirror leg already splits the owner's item back per warehouse.
-		item = snc._receive_item(self._row(), self._split_source(), True)
-		self.assertNotIn("t_warehouse_parts", item)
-		self.assertEqual(item["t_warehouse"], MODEL_RM)
-
-	def test_scale_shares_adds_up_exactly(self):
-		parts = snc._scale_shares([(MODEL_RM, 5.0), (RM, 9.9)], 14.9)
-		self.assertEqual(parts, [(MODEL_RM, 5.0), (RM, 9.9)])
-		parts = snc._scale_shares([(MODEL_RM, 5.0), (RM, 9.9)], 14.901)
-		self.assertAlmostEqual(sum(q for _w, q in parts), 14.901, places=6)
-
-	def test_request_id_differs_for_split_receive(self):
-		mwo = frappe._dict(name="MWO-1")
-		whole = [dict(self._row(), t_warehouse=MODEL_RM)]
-		split = [snc._receive_item(self._row(), self._split_source(), False)]
-		self.assertNotEqual(
-			snc._snc_request_id(mwo, MODEL_RM, whole),
-			snc._snc_request_id(mwo, MODEL_RM, split),
-		)
-
-
-class TestMakeReceiveWarehouseParts(IntegrationTestCase):
-	"""``create_mr_wo_stock_entry`` splits a row's landing by ``t_warehouse_parts``."""
-
-	def setUp(self):
-		self.stack = ExitStack()
-		self.addCleanup(self.stack.close)
-		self.stack.enter_context(
-			patch.object(frappe, "get_system_settings", side_effect=_settings)
-		)
-		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
-			manufacturing_operation,
-		)
-
-		self.parts = manufacturing_operation._receive_warehouse_parts
-
-	def test_no_parts_lands_whole_in_target(self):
-		self.assertEqual(self.parts({}, 14.9, RM, 0.001), [(RM, 14.9)])
-
-	def test_parts_split_the_landing(self):
-		row = {"t_warehouse_parts": [(MODEL_RM, 5.0), (RM, 9.9)]}
-		self.assertEqual(
-			self.parts(row, 14.9, MODEL_RM, 0.001), [(MODEL_RM, 5.0), (RM, 9.9)]
-		)
-
-	def test_parts_accept_dicts(self):
-		row = {
-			"t_warehouse_parts": [
-				{"warehouse": MODEL_RM, "qty": 5.0},
-				{"warehouse": RM, "qty": 9.9},
-			]
+	def test_regular_row_returns_to_its_issue_warehouse_with_no_transfer(self):
+		# MWO-KGJPL-RI00913: 14.900 of Regular gold issued from Central RM, replaced by the
+		# customer's gold from Central RM 9.900 + Model Making RM 5.000. The Regular gold goes
+		# back whole to Central RM and stays there.
+		row = self._regular_row()
+		issued = self._issued(RM, batch_no="REG-B9")
+		source = {
+			"batch_no": "CUST-B7",
+			"warehouse": MODEL_RM,
+			"qty": 14.9,
+			"sources": [
+				{"batch_no": "CUST-B7", "warehouse": MODEL_RM, "qty": 5.0},
+				{"batch_no": "CUST-B7", "warehouse": RM, "qty": 9.9},
+			],
 		}
+		single = {"batch_no": "CUST-B7", "warehouse": POLISH_RM, "qty": 14.9}
+		for replacement in (source, single):
+			self.assertEqual(
+				snc._receive_item(row, replacement, False, issued)["t_warehouse"], RM
+			)
+
+	def test_regular_row_with_no_issue_found_lands_as_before(self):
+		row = self._regular_row()
 		self.assertEqual(
-			self.parts(row, 14.9, MODEL_RM, 0.001), [(MODEL_RM, 5.0), (RM, 9.9)]
+			snc._receive_item(row, self._split_source(), False, {})["t_warehouse"],
+			MODEL_RM,
 		)
 
-	def test_parts_not_adding_up_throw(self):
-		row = {"t_warehouse_parts": [(MODEL_RM, 5.0), (RM, 9.0)]}
-		with self.assertRaises(frappe.ValidationError):
-			self.parts(row, 14.9, MODEL_RM, 0.001)
-
-	def test_part_without_qty_throws(self):
-		row = {"t_warehouse_parts": [(MODEL_RM, 14.9), (RM, 0)]}
-		with self.assertRaises(frappe.ValidationError):
-			self.parts(row, 14.9, MODEL_RM, 0.001)
-
-
-class TestMakeReceiveSplitEntry(IntegrationTestCase):
-	"""The real ``create_mr_wo_stock_entry`` with ``t_warehouse_parts``: ONE reservation row of
-	14.900 lands as one Stock Entry line per warehouse (Model Making 5.000 + Central 9.900),
-	while the reservation is still settled ONCE for the whole 14.900. Reuses the Make Receive
-	harness of ``test_make_receive_entry_mop_cap`` (DB reads, savepoints and the SE stubbed)."""
-
-	# The shared harness's reservation: SRE-T5, held in the work-order warehouse WH-Y.
-	SRE = "SRE-T5"
-	WO_WAREHOUSE = "WH-Y"
-	MO = "jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation"
-
-	@classmethod
-	def setUpClass(cls):
-		pass
-
-	def _receive(self, req_qty, parts, sre_qty=20.0, mop_qty=20.0):
-		"""Run a Make Receive of ``req_qty`` split by ``parts``; returns
-		``(stock_entry, items lines, original SRE, replacement SRE)``."""
-		from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation import (
-			manufacturing_operation as mo_module,
+	def test_conversion_row_lands_in_its_source_warehouse(self):
+		# Its mirror leg consumes the borrowed batch there and splits the owner's item back.
+		item = snc._receive_item(
+			self._row(), self._split_source(), True, self._issued(RM)
 		)
-		from jewellery_erpnext.jewellery_erpnext.tests.test_make_receive_entry_mop_cap import (
-			_make_get_all_dispatcher,
-			_make_get_value_dispatcher,
-			_make_mo,
-			_mop_log_row,
+		self.assertEqual(item, dict(self._row(), t_warehouse=MODEL_RM))
+
+	# ---- no store-to-store transfer ------------------------------------------------
+
+	def test_create_snc_makes_no_store_transfer(self):
+		# Borrowed gold goes back to its issue warehouse and stays there; nothing moves it on.
+		for name in (
+			"_rebalance_moves",
+			"_create_rebalance_transfer",
+			"_landing_warehouse",
+		):
+			self.assertFalse(hasattr(snc, name), name)
+
+	def test_request_id_is_unchanged_for_a_whole_receive(self):
+		mwo = frappe._dict(name="MWO-1")
+		item = snc._receive_item(
+			self._row(), self._split_source(), False, self._issued(RM)
+		)
+		self.assertEqual(
+			snc._snc_request_id(mwo, RM, [item]),
+			snc._snc_request_id(mwo, RM, [dict(self._row(), t_warehouse=RM)]),
 		)
 
-		original_sre = MagicMock()
-		for key, value in {
-			"name": self.SRE,
-			"voucher_type": "Sales Order",
-			"voucher_no": "SO-1",
-			"voucher_detail_no": "SOI-1",
-			"item_code": "M-X",
-			"warehouse": self.WO_WAREHOUSE,
-			"voucher_qty": sre_qty,
-			"company": "Test Co",
-			"stock_uom": "Gram",
-			"reservation_based_on": "Qty",
-			"manufacturing_work_order": "MWO-1",
-			"manufacturing_operation": "MOP-1",
-		}.items():
-			setattr(original_sre, key, value)
+	# ---- finding the issue warehouse ------------------------------------------------
 
-		stock_entry = MagicMock()
-		stock_entry.doctype = "Stock Entry"
-		stock_entry.name = "STE-SPLIT"
-
-		def _update(values):
-			for key, value in values.items():
-				setattr(stock_entry, key, value)
-
-		stock_entry.update.side_effect = _update
-		replacement_sre = MagicMock()
-		replacement_sre.name = "SRE-SPLIT-REPLACEMENT"
-
-		def _doc_values(doctype, name, fields):
-			doc = mo_module.frappe.get_doc(doctype, name)
-			return frappe._dict({field: getattr(doc, field, None) for field in fields})
-
-		patches = [
-			# flt(x, 3) reads the rounding method; with frappe.db.get_value stubbed below it
-			# would read garbage and round every part to 0.
-			patch.object(frappe, "get_system_settings", side_effect=_settings),
-			patch.object(mo_module, "get_doc_values", side_effect=_doc_values),
-			patch(f"{self.MO}.frappe.get_doc", side_effect=[_make_mo(), original_sre]),
-			patch(f"{self.MO}.frappe.db.get_single_value", return_value=3),
-			patch(
-				f"{self.MO}.frappe.db.get_value",
-				side_effect=_make_get_value_dispatcher(sre_qty=sre_qty),
+	def test_issue_warehouse_is_the_first_store_issue_of_the_batch(self):
+		issues = [
+			# Batch on the row itself, or only in its Serial and Batch Bundle.
+			frappe._dict(
+				item_code=self.ITEM,
+				batch_no=None,
+				bundle_batch_no="CUST-B1",
+				s_warehouse=RM,
 			),
-			patch(
-				"frappe.db.get_all",
-				side_effect=_make_get_all_dispatcher(
-					mop_rows=[_mop_log_row(qty=mop_qty)]
-				),
+			frappe._dict(
+				item_code=self.ITEM,
+				batch_no="CUST-B1",
+				bundle_batch_no=None,
+				s_warehouse=MODEL_RM,
 			),
-			patch(f"{self.MO}.frappe.db.savepoint"),
-			patch(f"{self.MO}.frappe.db.release_savepoint"),
-			patch(f"{self.MO}.frappe.db.rollback"),
-			patch(
-				"erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry.get_available_qty_to_reserve",
-				return_value=40.0,
+			frappe._dict(
+				item_code=self.ITEM,
+				batch_no="REG-B9",
+				bundle_batch_no="REG-B9",
+				s_warehouse=POLISH_RM,
 			),
-			patch(f"{self.MO}.frappe.get_cached_value", return_value=(0, 0)),
-			patch(f"{self.MO}.frappe.flags", new_callable=MagicMock),
-			patch(
-				f"{self.MO}.frappe.new_doc", side_effect=[stock_entry, replacement_sre]
+			# Another batch of the same item: ignored.
+			frappe._dict(
+				item_code=self.ITEM,
+				batch_no="OTHER",
+				bundle_batch_no=None,
+				s_warehouse=MODEL_RM,
 			),
 		]
-		for p in patches:
-			p.start()
-			self.addCleanup(p.stop)
-
-		mo_module.create_mr_wo_stock_entry(
-			{
-				"manufacturing_operation": "MOP-1",
-				"receive_items": [
-					{
-						"stock_reservation_entry": self.SRE,
-						"qty": req_qty,
-						"idx": 1,
-						"t_warehouse": MODEL_RM,
-						"t_warehouse_parts": parts,
-					}
-				],
-			},
-			request_id=f"split-{req_qty}-{len(parts)}",
-		)
-		lines = [
-			call.args[1]
-			for call in stock_entry.append.call_args_list
-			if call.args and call.args[0] == "items"
-		]
-		return stock_entry, lines, original_sre, replacement_sre
-
-	def test_split_lands_one_line_per_warehouse(self):
-		stock_entry, lines, _original, _replacement = self._receive(
-			14.9, [(MODEL_RM, 5.0), (RM, 9.9)]
-		)
+		rows = [self._row(), self._regular_row(), self._row(batch_no="NEVER-ISSUED")]
+		with patch.object(snc.frappe.db, "sql", return_value=issues) as sql:
+			found = snc._issue_warehouses("MWO-1", rows, [RM, MODEL_RM, POLISH_RM])
 		self.assertEqual(
-			[(line["qty"], line["t_warehouse"]) for line in lines],
-			[(5.0, MODEL_RM), (9.9, RM)],
+			found,
+			{(self.ITEM, "CUST-B1"): RM, (self.ITEM, "REG-B9"): POLISH_RM},
 		)
-		# Every line leaves the reservation's own warehouse, with the same batch.
-		self.assertEqual({line["s_warehouse"] for line in lines}, {self.WO_WAREHOUSE})
-		self.assertEqual(len({line["batch_no"] for line in lines}), 1)
-		# Lines go to two warehouses, so the header target is left blank.
-		self.assertIsNone(stock_entry.to_warehouse)
+		params = sql.call_args[0][1]
+		self.assertEqual(params["mwo"], "MWO-1")
+		self.assertEqual(params["items"], (self.ITEM,))
+		self.assertEqual(params["warehouses"], (RM, MODEL_RM, POLISH_RM))
 
-	def test_split_settles_the_reservation_once_for_the_whole_row(self):
-		_entry, _lines, original, replacement = self._receive(
-			14.9, [(MODEL_RM, 5.0), (RM, 9.9)]
-		)
-		original.cancel.assert_called_once()
-		# 20.000 reserved - 14.900 received = 5.100 still reserved.
-		self.assertAlmostEqual(replacement.reserved_qty, 5.1)
+	def test_issue_lookup_needs_batches_and_store_warehouses(self):
+		with patch.object(snc.frappe.db, "sql") as sql:
+			self.assertEqual(
+				snc._issue_warehouses("MWO-1", [self._row(batch_no=None)], [RM]), {}
+			)
+			self.assertEqual(snc._issue_warehouses("MWO-1", [self._row()], []), {})
+		sql.assert_not_called()
 
-	def test_without_parts_the_row_lands_whole(self):
-		stock_entry, lines, _original, _replacement = self._receive(14.9, [])
+	def test_issue_lookup_query_runs(self):
+		# The real query, on a work order with no entries: no issue, so the old landing.
 		self.assertEqual(
-			[(line["qty"], line["t_warehouse"]) for line in lines], [(14.9, MODEL_RM)]
+			snc._issue_warehouses("MWO-DOES-NOT-EXIST", [self._row()], [RM, MODEL_RM]),
+			{},
 		)
-		self.assertEqual(stock_entry.to_warehouse, MODEL_RM)
-
-	def test_parts_not_adding_up_are_refused(self):
-		with self.assertRaisesRegex(frappe.ValidationError, "add up to"):
-			self._receive(14.9, [(MODEL_RM, 5.0), (RM, 9.0)])
-
-	def test_part_landing_in_the_source_warehouse_is_refused(self):
-		with self.assertRaisesRegex(frappe.ValidationError, "cannot be the same"):
-			self._receive(14.9, [(MODEL_RM, 5.0), (self.WO_WAREHOUSE, 9.9)])
