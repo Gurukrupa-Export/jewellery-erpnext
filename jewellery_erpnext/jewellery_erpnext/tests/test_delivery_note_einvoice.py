@@ -54,6 +54,7 @@ class TestBomCacheKeyedByBom(IntegrationTestCase):
 
 	def test_two_rows_sharing_a_bom_issue_a_single_get_doc_call(self):
 		self_doc = SimpleNamespace(
+			customer=None,
 			items=[
 				_row(1, bom="BOM-SHARED", against_sales_order="SO-1"),
 				_row(2, bom="BOM-SHARED", against_sales_order="SO-1"),

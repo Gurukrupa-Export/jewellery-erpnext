@@ -8,14 +8,24 @@ from frappe import _
 from frappe.utils import flt
 from frappe.utils.background_jobs import is_job_enqueued
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+	zero_bom_values,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	set_bom_item_details,
+)
+from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
+	keep_po_rate,
 )
 
 # Companies allowed to use Sales Type "Hybrid" (3% on company-owned material +
 # 5% on customer-supplied material within the same BOM). Extend this tuple to
 # roll Hybrid out to more companies later.
-HYBRID_ENABLED_COMPANIES = ("KG GK Jewellers Private Limited","Gurukrupa Export Private Limited")
+HYBRID_ENABLED_COMPANIES = (
+	"KG GK Jewellers Private Limited",
+	"Gurukrupa Export Private Limited",
+)
 
 # Placeholder item that carries the aggregated customer-supplied (5%) amount
 # for Hybrid Sales Orders — see add_hybrid_outwork_row().
@@ -996,9 +1006,12 @@ def _get_making_charge(self, doc, touch, ctx, cctx):
 			except requests.exceptions.RequestException as e:
 				frappe.throw(f"Failed to fetch Making Charge: {e}")
 			if not response or not response.get("message"):
-				frappe.throw(
-					f"Unable to fetch Making Charge for Customer: {effective_customer}"
-				)
+				if not is_demo_customer(effective_customer):
+					frappe.throw(
+						f"Unable to fetch Making Charge for Customer: {effective_customer}"
+					)
+				# Demo/zero-price customer: no making charge.
+				response = {"message": frappe._dict()}
 			sub_info = response["message"]
 			mc_name = sub_info.get("parent")
 			threshold = sub_info.get("rate_per_gm_threshold") or 2
@@ -1016,10 +1029,14 @@ def _get_making_charge(self, doc, touch, ctx, cctx):
 				"Making Charge Price", filters=filters, fields=["name"], limit=1
 			)
 			if not mc:
-				frappe.throw(
-					f"Create a valid Making Charge Price for Customer: {effective_customer}, "
-					f"Metal Type: {touch}, Setting Type: {doc.setting_type}"
-				)
+				if not is_demo_customer(effective_customer):
+					frappe.throw(
+						f"Create a valid Making Charge Price for Customer: {effective_customer}, "
+						f"Metal Type: {touch}, Setting Type: {doc.setting_type}"
+					)
+				# Demo/zero-price customer: no Making Charge Price, so every making rate is 0.
+				_making_charge_cache[cache_key] = (None, frappe._dict(), 2)
+				return _making_charge_cache[cache_key]
 
 			mc_name = mc[0]["name"]
 
@@ -1046,6 +1063,10 @@ def _get_making_charge(self, doc, touch, ctx, cctx):
 			sub_rows = [
 				r for r in all_sub_rows if r.subcategory == doc.item_subcategory
 			]
+
+			if not sub_rows and is_demo_customer(effective_customer):
+				# Demo/zero-price customer: no row for this subcategory, so no making charge.
+				sub_rows = [frappe._dict()]
 
 			if not sub_rows:
 				frappe.throw(
@@ -1085,9 +1106,13 @@ def _get_calculated_gold_rate(
 	key = (customer, metal_type, metal_touch, gold_rate_with_gst, gold_gst_rate)
 	if key not in _gold_rate_cache:
 		purity = _get_metal_purity(customer, metal_type, metal_touch)
-		_gold_rate_cache[key] = (float(purity) * gold_rate_with_gst) / (
-			100 + int(gold_gst_rate)
-		)
+		if not purity and is_demo_customer(customer):
+			# Demo customer without Metal Criteria: the piece carries no value anyway.
+			_gold_rate_cache[key] = 0
+		else:
+			_gold_rate_cache[key] = (float(purity) * gold_rate_with_gst) / (
+				100 + int(gold_gst_rate)
+			)
 	return _gold_rate_cache[key]
 
 
@@ -1271,6 +1296,11 @@ def _get_finding_sub_info(mc_name, finding_type, doc):
 	fetch-all cache. Falls back to item_subcategory rows
 	(also from cache) if no direct match.
 	"""
+	if not mc_name:
+		# Only a demo/zero-price customer gets here without a Making Charge Price
+		# (see _get_making_charge): no finding making charge either.
+		return frappe._dict()
+
 	_dmk = _get_data_migration_settings()
 	from_site = _dmk.from_site_1
 	api_key = _dmk.api_key
@@ -1392,7 +1422,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 			if f.is_customer_item:
 				f.rate = 0
 				f.amount = 0
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				if self.sales_type == "Hybrid" and f.finding_category == "Chains":
 					f.making_rate = 0
 				f.wastage_rate = 0
@@ -1404,7 +1434,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 				f.amount = round(f.rate * f.quantity, 2)
 				# f.making_rate    = 550 if f.finding_category != 'Chains' else 200
 				# f.making_rate = operational_cost / total_weight
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				f.wastage_rate = 0
 				f.wastage_amount = 0
 				f.making_amount = round(f.making_rate * f.quantity, 2)
@@ -1428,7 +1458,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 				f.rate = 0
 				f.amount = 0
 				# f.making_rate=operational_cost/total_weight
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				if self.sales_type == "Hybrid" and f.finding_category == "Chains":
 					f.making_rate = 0
 				f.making_amount = round(f.making_rate * f.quantity, 2)
@@ -1482,7 +1512,7 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 			if f.is_customer_item:
 				f.rate = 0
 				f.amount = 0
-				f.making_rate = find_data.get("rate_per_gm")
+				f.making_rate = flt(find_data.get("rate_per_gm"))
 				if self.sales_type == "Hybrid" and f.finding_category == "Chains":
 					f.making_rate = 0
 				f.wastage_rate = 0
@@ -1645,10 +1675,13 @@ def _process_gemstone_detail(self, doc, ctx, cctx):
 					"outwork_handling_charges_rate",
 				],
 			)
-			if not gpc:
+			if not gpc and not is_demo_customer(self.customer):
 				frappe.throw("No Retail Gemstone Price List found")
+			# Demo customer without a price list: rate 0 (the BOM is zeroed afterwards anyway).
 			rate = (
-				gpc[0]["outwork_handling_charges_rate"]
+				0
+				if not gpc
+				else gpc[0]["outwork_handling_charges_rate"]
 				if gem.is_customer_item
 				else gpc[0]["rate"] or 0
 			)
@@ -2072,6 +2105,15 @@ def _process_diamond_detail(self, doc, ctx, row, cctx):
 				latest = None
 
 		# -------- no rate found --------
+		if (
+			not latest
+			and ctx.customer_group != "Internal"
+			and is_demo_customer(self.customer)
+		):
+			# Demo customer without a Diamond Price List row: no value, no message.
+			d.total_diamond_rate = 0
+			d.diamond_rate_for_specified_quantity = 0
+			continue
 		if not (
 			self.company == "KG GK Jewellers Private Limited"
 			or ctx.customer_group == "Internal"
@@ -2731,6 +2773,8 @@ def _process_single_row(self, row, ctx):
 		_process_finding_detail1(self, doc, ctx, cctx)
 		_process_diamond_detail(self, doc, ctx, row, cctx)
 		_update_bom_totals(self, doc, row, ctx, item_code, serial_no, cctx=cctx)
+		if is_demo_customer(self.customer):
+			_zero_demo_row(doc, row)
 
 		doc.save(ignore_permissions=True)
 		row.bom = doc.name
@@ -2751,7 +2795,34 @@ def _process_single_row(self, row, ctx):
 		row.other_bom_rate = doc.other_bom_amount
 		row.making_charge = doc.making_charge
 		row.bom_rate = doc.total_bom_amount
-		row.rate = doc.total_bom_amount
+		# Outwork rows from a Purchase Order keep the rate carried from the Quotation
+		# (see keep_po_rate); amount follows from it in calculate_taxes_and_totals.
+		if not keep_po_rate(self, row):
+			row.rate = doc.total_bom_amount
+
+
+# Sales Order Item value fields set from the BOM by _update_bom_totals.
+_DEMO_ROW_VALUE_FIELDS = (
+	"rate",
+	"amount",
+	"gold_bom_rate",
+	"diamond_bom_rate",
+	"gemstone_bom_rate",
+	"other_bom_rate",
+	"making_charge",
+	"custom_company_owned_amount",
+	"custom_customer_supplied_amount",
+)
+
+
+def _zero_demo_row(doc, row):
+	"""Demo customer: the Sales Order BOM and its row carry no value.
+
+	Weights, purity and quantities computed by the pricing pass are kept.
+	"""
+	zero_bom_values(doc)
+	for fieldname in _DEMO_ROW_VALUE_FIELDS:
+		setattr(row, fieldname, 0)
 
 
 _TRACKING_BOM_AMOUNT_FIELDS = (
@@ -3765,8 +3836,17 @@ def validate_item_dharm(self):
 				)
 			)
 
-		customer_payment_term_doc = frappe.get_doc(
+		customer_payment_term_name = frappe.db.get_value(
 			"Customer Payment Terms", {"customer": self.customer}
+		)
+		if not customer_payment_term_name and is_demo_customer(self.customer):
+			# Demo customer without Customer Payment Terms: no invoice lines to build.
+			self.set("custom_invoice_item", [])
+			return
+
+		customer_payment_term_doc = frappe.get_doc(
+			"Customer Payment Terms",
+			customer_payment_term_name or {"customer": self.customer},
 		)
 
 		e_invoice_items = []

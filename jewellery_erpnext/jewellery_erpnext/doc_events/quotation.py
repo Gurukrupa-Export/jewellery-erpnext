@@ -11,6 +11,9 @@ from openpyxl.utils import get_column_letter
 from jewellery_erpnext.jewellery_erpnext.customization.quotation.doc_events.utils import (
 	update_si,
 )
+from jewellery_erpnext.jewellery_erpnext.customization.utils.demo_customer import (
+	is_demo_customer,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom import update_totals
 from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	calculate_gst_rate,
@@ -21,6 +24,7 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.quotation_pricing import (
 	_apply_standard_pricing,
 )
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
+	keep_po_rate,
 	set_tracking_bom_rate_in_quotation,
 )
 
@@ -164,7 +168,27 @@ def sync_quotation_tax_rate_with_item(self):
 			tax.rate = flt(template_rates[tax.account_head], tax.precision("rate"))
 
 
+def seed_repair_copy_bom(self):
+	"""Use the Repair Order's New BOM as the Copy BOM of a repair row.
+
+	A repair carries two BOMs: ``custom_serial_id_bom`` (the serial's own BOM, unpacked) and
+	``custom_new_bom`` (the BOM the repair is manufactured on). Copy BOM is what the Sales
+	Order, Manufacturing Plan and the Purchase Order to the job worker run on, so it must be
+	the New BOM -- not the item master BOM the later writers would otherwise look up. A Repair
+	Order without a New BOM (Manual / CAD design) keeps that lookup.
+	"""
+	for row in self.items:
+		if (
+			row.get("order_form_type") == "Repair Order"
+			and row.get("custom_new_bom")
+			and not row.get("copy_bom")
+		):
+			row.copy_bom = row.custom_new_bom
+
+
 def validate(self, method):
+	# First, so every copy_bom writer below (and the enqueued BOM job) sees it.
+	seed_repair_copy_bom(self)
 	validate_gold_rate_with_gst(self)
 	sync_quotation_tax_rate_with_item(self)
 	self.calculate_taxes_and_totals()
@@ -822,7 +846,10 @@ def create_tracking_bom_directly(self):
 			# Same as frappe.db.exists: only a Tracking BOM that no longer exists is rebuilt.
 			if (
 				_lookup(
-					tracking_bom_map, "Tracking Bom", row.custom_tracking_bom, "docstatus"
+					tracking_bom_map,
+					"Tracking Bom",
+					row.custom_tracking_bom,
+					"docstatus",
 				)
 				is None
 			):
@@ -1032,7 +1059,9 @@ def _create_single_tracking_bom(
 	row.other_bom_rate = tracking_bom.other_bom_amount
 	row.making_charge = tracking_bom.making_charge
 	row.bom_rate = tracking_bom.total_bom_amount
-	row.rate = tracking_bom.total_bom_amount
+	# Outwork rows pulled from a Purchase Order keep that order's rate (see keep_po_rate).
+	if not keep_po_rate(self, row):
+		row.rate = tracking_bom.total_bom_amount
 
 	return tracking_bom
 
@@ -1230,7 +1259,7 @@ def _apply_customer_pricing(
 				purity = row.metal_purity
 			if purity:
 				metal.metal_purity = purity
-			else:
+			elif not is_demo_customer(tracking_bom.customer):
 				frappe.throw(
 					f"Tracking BOM Metal Detail Row #{idx}: Value missing for: Metal Purity for Metal Touch '{touch}'"
 				)
@@ -1243,7 +1272,7 @@ def _apply_customer_pricing(
 				purity = row.metal_purity
 			if purity:
 				find.metal_purity = purity
-			else:
+			elif not is_demo_customer(tracking_bom.customer):
 				frappe.throw(
 					f"Tracking BOM Finding Detail Row #{idx}: Value missing for: Metal Purity for Metal Touch '{touch}'"
 				)
