@@ -890,7 +890,9 @@ def finding_attribute_query(doctype, txt, searchfield, start, page_len, filters)
 		if other and other != attribute and value:
 			picked[other] = value
 
-	members = get_members(selected.get("finding_category"), selected.get("finding_type"))
+	members = get_members(
+		selected.get("finding_category"), selected.get("finding_type")
+	)
 	if not members:
 		values = _finding_variant_values(attribute, picked, txt)
 	else:

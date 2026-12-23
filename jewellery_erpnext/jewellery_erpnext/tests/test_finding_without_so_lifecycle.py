@@ -623,7 +623,9 @@ def finding_row(**values):
 
 class TestFindingCombinationText(IntegrationTestCase):
 	def test_split_trims_and_drops_repeats(self):
-		self.assertEqual(split_combination(" Balls+Chains + Balls "), ["Balls", "Chains"])
+		self.assertEqual(
+			split_combination(" Balls+Chains + Balls "), ["Balls", "Chains"]
+		)
 		self.assertEqual(split_combination(None), [])
 
 	def test_join_uses_plus_separator(self):
@@ -653,14 +655,19 @@ class TestFindingCombinationSettingsValidate(IntegrationTestCase):
 
 	def test_valid_row_is_rejoined(self, *_mocks):
 		(row,) = self._validate(
-			{"finding_category": "Balls+Chains", "finding_subcategory": "Round Ball+ Rope Chain"}
+			{
+				"finding_category": "Balls+Chains",
+				"finding_subcategory": "Round Ball+ Rope Chain",
+			}
 		)
 		self.assertEqual(row.finding_category, "Balls + Chains")
 		self.assertEqual(row.finding_subcategory, "Round Ball + Rope Chain")
 
 	def test_subcategory_of_unselected_category_is_refused(self, *_mocks):
 		with self.assertRaises(frappe.ValidationError):
-			self._validate({"finding_category": "Balls", "finding_subcategory": "Spring Lock"})
+			self._validate(
+				{"finding_category": "Balls", "finding_subcategory": "Spring Lock"}
+			)
 
 	def test_category_without_its_own_subcategory_is_allowed(self, *_mocks):
 		(row,) = self._validate(
@@ -671,13 +678,24 @@ class TestFindingCombinationSettingsValidate(IntegrationTestCase):
 
 	def test_unknown_value_is_refused(self, *_mocks):
 		with self.assertRaises(frappe.ValidationError):
-			self._validate({"finding_category": "Balls + Coins", "finding_subcategory": "Round Ball"})
+			self._validate(
+				{
+					"finding_category": "Balls + Coins",
+					"finding_subcategory": "Round Ball",
+				}
+			)
 
 	def test_same_combination_in_another_order_is_a_duplicate(self, *_mocks):
 		with self.assertRaises(frappe.ValidationError):
 			self._validate(
-				{"finding_category": "Balls + Chains", "finding_subcategory": "Round Ball + Rope Chain"},
-				{"finding_category": "Chains + Balls", "finding_subcategory": "Rope Chain + Round Ball"},
+				{
+					"finding_category": "Balls + Chains",
+					"finding_subcategory": "Round Ball + Rope Chain",
+				},
+				{
+					"finding_category": "Chains + Balls",
+					"finding_subcategory": "Rope Chain + Round Ball",
+				},
 			)
 
 	def test_empty_side_is_refused(self, *_mocks):
@@ -709,7 +727,8 @@ class TestFindingCombinationMembers(IntegrationTestCase):
 @patch(f"{FCS}.get_combinations", return_value=[BALLS_CHAINS, CHAINS_ONLY])
 @patch(
 	f"{MP}._resolve_existing_variant_item_code",
-	side_effect=lambda row, _table: f"F-{row['finding_category']}-{row['finding_type']}",
+	side_effect=lambda row,
+	_table: f"F-{row['finding_category']}-{row['finding_type']}",
 )
 class TestPlanFindingCombinationRows(IntegrationTestCase):
 	"""A Finding Details row holds a combination; each subcategory in it is its own variant,
@@ -724,7 +743,9 @@ class TestPlanFindingCombinationRows(IntegrationTestCase):
 	def test_single_member_row_gets_item_code(self, *_mocks):
 		row = finding_row(finding_category="Chains", finding_type="Rope Chain")
 		ManufacturingPlan.validate_finding_details(
-			frappe._dict(select_manufacture_order=FINDING_WITHOUT_SO, finding_details=[row])
+			frappe._dict(
+				select_manufacture_order=FINDING_WITHOUT_SO, finding_details=[row]
+			)
 		)
 		self.assertEqual(row.item_code, "F-Chains-Rope Chain")
 
@@ -735,7 +756,9 @@ class TestPlanFindingCombinationRows(IntegrationTestCase):
 			item_code="STALE",
 		)
 		ManufacturingPlan.validate_finding_details(
-			frappe._dict(select_manufacture_order=FINDING_WITHOUT_SO, finding_details=[row])
+			frappe._dict(
+				select_manufacture_order=FINDING_WITHOUT_SO, finding_details=[row]
+			)
 		)
 		self.assertIsNone(row.item_code)
 		self.assertEqual(row.finding_category, "Balls + Chains")
@@ -749,7 +772,9 @@ class TestPlanFindingCombinationRows(IntegrationTestCase):
 		self, _context, _validate, mock_make, _msgprint, *_mocks
 	):
 		row = finding_row(
-			finding_category="Balls + Chains", finding_type="Round Ball + Rope Chain", qty=2
+			finding_category="Balls + Chains",
+			finding_type="Round Ball + Rope Chain",
+			qty=2,
 		)
 		plan = frappe._dict(name="MP-1", finding_details=[row])
 
@@ -784,7 +809,9 @@ class TestFindingAttributeQueryWithCombination(IntegrationTestCase):
 		}
 		with patch(
 			f"{MP}._finding_variant_values",
-			side_effect=lambda _attr, picked, _txt: per_member[picked["Finding Sub-Category"]],
+			side_effect=lambda _attr, picked, _txt: per_member[
+				picked["Finding Sub-Category"]
+			],
 		) as mock_values:
 			result = self.query(
 				"Attribute Value",
@@ -806,9 +833,16 @@ class TestFindingAttributeQueryWithCombination(IntegrationTestCase):
 		self.assertEqual(mock_values.call_args_list[0].args[1]["Metal Type"], "Gold")
 
 	def test_row_without_combination_is_not_narrowed_by_it(self):
-		with patch(f"{MP}._finding_variant_values", return_value=["22KT"]) as mock_values:
+		with patch(
+			f"{MP}._finding_variant_values", return_value=["22KT"]
+		) as mock_values:
 			result = self.query(
-				"Attribute Value", "", "name", 0, 20, {"fieldname": "metal_touch", "selected": {}}
+				"Attribute Value",
+				"",
+				"name",
+				0,
+				20,
+				{"fieldname": "metal_touch", "selected": {}},
 			)
 		self.assertEqual(result, [["22KT"]])
 		mock_values.assert_called_once_with("Metal Touch", {}, "")
@@ -818,7 +852,10 @@ class TestWithoutSoPmoTakesTheMember(IntegrationTestCase):
 	@patch(f"{PMO}.frappe.new_doc")
 	def test_pmo_makes_the_member_and_keeps_the_combination(self, _mock_new_doc):
 		plan = frappe._dict(
-			name="MP-1", company="Co", branch="Br", department="Central - T",
+			name="MP-1",
+			company="Co",
+			branch="Br",
+			department="Central - T",
 			select_manufacture_order=FINDING_WITHOUT_SO,
 		)
 		row = frappe._dict(
@@ -830,12 +867,16 @@ class TestWithoutSoPmoTakesTheMember(IntegrationTestCase):
 			finding_category="Chains", finding_type="Rope Chain", item_code="F-CHAIN"
 		)
 
-		pmo = make_finding_without_so_order(plan, row, {"manufacturer": "MNF-1"}, member=member)
+		pmo = make_finding_without_so_order(
+			plan, row, {"manufacturer": "MNF-1"}, member=member
+		)
 
 		self.assertEqual(pmo.item_code, "F-CHAIN")
 		self.assertEqual(pmo.finding_category, "Chains")
 		self.assertEqual(pmo.finding_type, "Rope Chain")
-		self.assertEqual(pmo.finding_combination, "Balls + Chains / Round Ball + Rope Chain")
+		self.assertEqual(
+			pmo.finding_combination, "Balls + Chains / Round Ball + Rope Chain"
+		)
 
 
 class TestFindingDetailColumnsHoldCombinations(IntegrationTestCase):

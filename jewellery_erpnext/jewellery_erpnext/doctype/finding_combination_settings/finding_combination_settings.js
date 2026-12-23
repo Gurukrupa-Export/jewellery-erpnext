@@ -67,12 +67,7 @@ function open_combination_dialog(frm, cdt, cdn) {
 				return;
 			}
 			frappe.model.set_value(cdt, cdn, "finding_category", categories.join(FCS_SEPARATOR));
-			frappe.model.set_value(
-				cdt,
-				cdn,
-				"finding_subcategory",
-				subcategories.join(FCS_SEPARATOR)
-			);
+			frappe.model.set_value(cdt, cdn, "finding_subcategory", subcategories.join(FCS_SEPARATOR));
 			dialog.hide();
 		},
 	});

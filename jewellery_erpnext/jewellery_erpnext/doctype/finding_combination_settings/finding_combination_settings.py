@@ -81,23 +81,27 @@ class FindingCombinationSettings(Document):
 		row_subcategories = split_combination(row.finding_subcategory)
 		if not row_categories or not row_subcategories:
 			frappe.throw(
-				_("Row {0}: select at least one Finding Category and one Finding Subcategory.").format(
-					row.idx
-				)
+				_(
+					"Row {0}: select at least one Finding Category and one Finding Subcategory."
+				).format(row.idx)
 			)
 
 		unknown = [v for v in row_categories if v not in categories]
 		if unknown:
 			frappe.throw(
 				_("Row {0}: {1} is not a value of Item Attribute {2}.").format(
-					row.idx, ", ".join(frappe.bold(v) for v in unknown), CATEGORY_ATTRIBUTE
+					row.idx,
+					", ".join(frappe.bold(v) for v in unknown),
+					CATEGORY_ATTRIBUTE,
 				)
 			)
 		unknown = [v for v in row_subcategories if v not in subcategories]
 		if unknown:
 			frappe.throw(
 				_("Row {0}: {1} is not a value of Item Attribute {2}.").format(
-					row.idx, ", ".join(frappe.bold(v) for v in unknown), SUBCATEGORY_ATTRIBUTE
+					row.idx,
+					", ".join(frappe.bold(v) for v in unknown),
+					SUBCATEGORY_ATTRIBUTE,
 				)
 			)
 
@@ -109,7 +113,11 @@ class FindingCombinationSettings(Document):
 					_(
 						"Row {0}: Finding Subcategory {1} belongs to Finding Category {2}, "
 						"which is not selected in this row."
-					).format(row.idx, frappe.bold(subcategory), frappe.bold(parent or _("None")))
+					).format(
+						row.idx,
+						frappe.bold(subcategory),
+						frappe.bold(parent or _("None")),
+					)
 				)
 		row.finding_category = join_combination(row_categories)
 		row.finding_subcategory = join_combination(row_subcategories)
@@ -119,9 +127,9 @@ class FindingCombinationSettings(Document):
 		):
 			if len(text) > MAX_LENGTH:
 				frappe.throw(
-					_("Row {0}: {1} is longer than {2} characters; split it into two rows.").format(
-						row.idx, label, MAX_LENGTH
-					)
+					_(
+						"Row {0}: {1} is longer than {2} characters; split it into two rows."
+					).format(row.idx, label, MAX_LENGTH)
 				)
 		return (frozenset(row_categories), frozenset(row_subcategories))
 
@@ -181,7 +189,9 @@ def get_finding_attribute_values(attribute, txt=None, parents=None):
 		frappe.qb.from_(ItemAttributeValue)
 		.left_join(AttributeValue)
 		.on(AttributeValue.name == ItemAttributeValue.attribute_value)
-		.select(ItemAttributeValue.attribute_value, AttributeValue.parent_attribute_value)
+		.select(
+			ItemAttributeValue.attribute_value, AttributeValue.parent_attribute_value
+		)
 		.where(ItemAttributeValue.parent == attribute)
 		.where(ItemAttributeValue.parenttype == "Item Attribute")
 		.orderby(ItemAttributeValue.idx)
@@ -194,8 +204,7 @@ def get_finding_attribute_values(attribute, txt=None, parents=None):
 		query = query.where(ItemAttributeValue.attribute_value.like(f"%{txt}%"))
 
 	return [
-		{"value": value, "description": parent or ""}
-		for value, parent in query.run()
+		{"value": value, "description": parent or ""} for value, parent in query.run()
 	]
 
 
