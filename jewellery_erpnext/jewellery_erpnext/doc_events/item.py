@@ -45,7 +45,8 @@ def skip_variant_update_when_nothing_copied_changed(self):
 				self.get(df.fieldname)
 			):
 				return
-		elif previous.get(df.fieldname) != self.get(df.fieldname):
+		# has_value_changed casts dates: a desk save sends them as text.
+		elif self.has_value_changed(df.fieldname):
 			return
 	self.flags.dont_update_variants = True
 	self.flags.variant_update_skipped_unchanged = True
