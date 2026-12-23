@@ -8,6 +8,9 @@ from frappe.utils import flt
 
 def before_validate(self, method):
 	add_item_attributes(self)
+	# Here, not before_insert: Before Insert Server Scripts (e.g. "GK Item 1") run
+	# after app hooks and can still switch the item to non-stock.
+	clear_serial_no_on_new_non_stock_item(self)
 
 
 def validate(self, method):
@@ -569,6 +572,18 @@ def before_insert(self, method):
 				else:
 					sequence = total_variant + 1
 					self.serial_no_series = group_abbr[0][0] + f"{sequence:05}"
+
+
+def clear_serial_no_on_new_non_stock_item(self):
+	"""Undo the Item form's Has Serial No tick (item.js) when the item ends up non-stock.
+
+	The form ticks Has Serial No on a new Nos stock item, and a Before Insert Server
+	Script (e.g. "GK Item 1" for "- T" templates) can then make it non-stock, which
+	ERPNext rejects. Batch and serial flags are only auto-set in the form, so items
+	created from code (BOM, PMO, SNC, loss items, sync, import) are unchanged.
+	"""
+	if self.is_new() and not self.is_stock_item and not self.is_fixed_asset:
+		self.has_serial_no = 0
 
 
 def get_year_code():

@@ -11,7 +11,29 @@ frappe.ui.form.on("Item", {
 			return { filters: { attribute_type: "subcategory" } };
 		});
 	},
+	onload: function (frm) {
+		// Only a new item with neither flag chosen yet (not a duplicate or a prefilled form).
+		frm.auto_batch_serial = frm.is_new() && !frm.doc.has_batch_no && !frm.doc.has_serial_no;
+		set_batch_and_serial_no(frm);
+	},
+	// ERPNext clears both flags when Maintain Stock is unticked; set them again when it is ticked.
+	is_stock_item: function (frm) {
+		set_batch_and_serial_no(frm);
+	},
+	stock_uom: function (frm) {
+		set_batch_and_serial_no(frm);
+	},
 });
+
+// Items created by hand: whole-piece (Nos) stock items track serial numbers only, all others
+// batches only. Form only, so items created from code keep their existing flags; the user can
+// still untick before saving. doc_events/item.py clears the serial tick if the item ends up non-stock.
+function set_batch_and_serial_no(frm) {
+	if (!frm.auto_batch_serial || !frm.is_new() || !frm.doc.is_stock_item) return;
+	const is_nos = frm.doc.stock_uom === "Nos";
+	frm.set_value("has_serial_no", is_nos ? 1 : 0);
+	frm.set_value("has_batch_no", is_nos ? 0 : 1);
+}
 
 // Create Variant dialog: hide attribute values blocked by the Not Allowed table
 // of the values already selected (Attribute Value -> not_allowed_attribute_values),

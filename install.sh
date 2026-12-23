@@ -9,8 +9,12 @@ pip install uv frappe-bench
 echo "::endgroup::"
 
 echo "::group::Init Bench"
+# Pinned one release back: v16.68.0 made Tag.color a standard field, and helpdesk main
+# still adds it as a custom field, so `install-app helpdesk` fails with
+# "A field with the name color already exists in Tag". Return to version-16 once
+# helpdesk main drops its Tag custom fields (helpdesk develop already has).
 bench init frappe-bench \
-    --frappe-branch version-16 \
+    --frappe-branch v16.67.1 \
     --skip-assets \
     --python "$(which python)"
 
