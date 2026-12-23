@@ -316,6 +316,8 @@ doc_events = {
 			# batch of the order's Ref Customer. At `validate` so it sees the batches
 			# before_validate's update_batches filled; no-op while that table is empty.
 			"jewellery_erpnext.customer_subcontracting.hybrid_findings.validate_hybrid_finding_batches",
+            # Consumables (Material Issue): row Cost Center from the warehouse's Cost Center, by Item Group.
+            "jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.consumable_cost_center.set_consumable_cost_center",
 			# Process control: material moves against a job only in the job's process, by a user
 			# with access to it. Last, so it judges the rows the hooks above settled.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_stock_entry",
