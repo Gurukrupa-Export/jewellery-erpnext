@@ -242,6 +242,9 @@ function render_balance_summary(frm) {
 	);
 }
 
+// Inline style for a wrapper that grows to the height of its column and stacks its content.
+const FILL_COLUMN = "display:flex; flex-direction:column; flex:1 1 auto;";
+
 function render_work_order_summary(frm) {
 	// Issued / Received / Pending work orders, from the tree's Issue Employee IR and the casting
 	// Receives pinned to it. Worked out server-side on every load (tree_number.get_work_order_summary)
@@ -269,8 +272,9 @@ function render_work_order_summary(frm) {
 				);
 				return;
 			}
-			let pending_style = summary.pending > 0 ? ' style="color: var(--orange-600)"' : "";
-			// One row per figure, label on the left and value on the right, sized to its content.
+			let pending_style = summary.pending > 0 ? " color: var(--orange-600);" : "";
+			// One row per figure, label on the left and value on the right. The table fills the
+			// whole column: full width, and full height down to the bottom of the section.
 			let view = `<button class="btn btn-xs btn-default view-work-orders">${__("View")}</button>`;
 			let rows = [
 				[__("Issued"), cint(summary.issued), ""],
@@ -279,15 +283,28 @@ function render_work_order_summary(frm) {
 				[__("Work Orders"), view, ""],
 			]
 				.map(([label, value, style]) => {
-					return `<tr><th>${label}</th><td class="text-right"${style}>${value}</td></tr>`;
+					// Rows grow to fill the column, so centre each label and value in its row.
+					let cell = `vertical-align:middle;${style}`;
+					return `<tr><th style="vertical-align:middle">${label}</th><td class="text-right" style="${cell}">${value}</td></tr>`;
 				})
 				.join("");
-			let $summary = $(`<div>${heading}<div style="overflow-x:auto">
-				<table class="table table-bordered table-sm" style="width:auto; white-space:nowrap">
-					<tbody>${rows}</tbody>
-				</table></div></div>`);
+			let $summary = $(`<div style="${FILL_COLUMN}">${heading}
+				<div style="${FILL_COLUMN} overflow-x:auto">
+					<table class="table table-bordered table-sm"
+						style="width:100%; height:100%; flex:1; margin-bottom:0; white-space:nowrap">
+						<tbody>${rows}</tbody>
+					</table>
+				</div></div>`);
 			$summary.find(".view-work-orders").on("click", () => work_order_dialog(summary));
 			$wrapper.empty().append($summary);
+			// The section's columns already stretch to the same height (.section-body is a flex
+			// row), but the column's own wrappers are only as tall as their content. Stretch this
+			// column's chain -- .form-column > form > the field's wrapper -- so the table above can
+			// fill it. The summary is the only field in its column, so nothing else moves.
+			let $column = $wrapper.closest(".form-column");
+			[$column, $column.children("form"), $wrapper].forEach(($el) =>
+				$el.css({ display: "flex", "flex-direction": "column", flex: "1 1 auto" })
+			);
 		});
 }
 
