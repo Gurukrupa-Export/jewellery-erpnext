@@ -365,7 +365,10 @@ def create_snc(mwo):
 	# second outward line of the same item against the balance it stored after the first
 	# (rounded to the site's float precision), which can fall just under the other work
 	# orders' reservations and refuse the receive. Where each row lands: _receive_warehouse
-	# (back to the store warehouse it was issued from). No store-to-store transfer follows.
+	# (back to the store warehouse it was issued from). A customer's gold received back whose
+	# Regular replacement came from SEVERAL store warehouses is then passed on by
+	# _create_rebalance_transfer, so each store gets back exactly what it lent (Central RM
+	# 9.900 + Model Making RM 5.000 taken -> Central RM 9.900 + Model Making RM 5.000 back).
 	issue_warehouses = _issue_warehouses(
 		mwo.name,
 		[row for row, _source, convert in plan if not convert],
@@ -392,6 +395,9 @@ def create_snc(mwo):
 	_prelock_settlement_counters(mwo)
 	created["make_receive"] = trigger_make_receive(
 		mwo, receive_items[0]["t_warehouse"], receive_items=receive_items
+	)
+	created["rebalance"] = _create_rebalance_transfer(
+		mwo, original_transfer, _rebalance_moves(plan, issue_warehouses)
 	)
 	if deferred:
 		created["swaps"] = _settle_deferred_rows(
@@ -1267,6 +1273,117 @@ def _issue_warehouses(mwo_name, rows, warehouses):
 			if batch_no and key in keys:
 				found.setdefault(key, issue.s_warehouse)
 	return found
+
+
+def _returns_customer_gold(row):
+	"""True when the borrowed row being received back is a customer's gold."""
+	return row.get("inventory_type") == "Customer Goods" or bool(
+		row.get("batch_customer")
+	)
+
+
+def _rebalance_moves(plan, issue_warehouses=None):
+	"""Store-to-store moves that return a customer's gold to each store its replacement came from.
+
+	A customer's gold whose Regular replacement was drawn from several store warehouses is
+	received whole into one of them (:func:`_receive_warehouse`); each OTHER warehouse now gets
+	the customer's batch in exactly the qty of Regular gold it gave up, so its stock in the
+	system matches what is physically there (14.900 received into Central RM -> 5.000 moved on
+	to Model Making RM, which lent 5.000).
+
+	Nothing moves for a conversion row, a row whose replacement came from one warehouse, or
+	Regular gold received back (the customer's gold taken from a store is not that store's own
+	stock): those go back to their receive warehouse and stay there."""
+	moves = []
+	for row, source, convert in plan:
+		if convert or not _returns_customer_gold(row):
+			continue
+		shares = _warehouse_shares(source)
+		if not shares:
+			continue
+		landing = _receive_warehouse(row, source, convert, issue_warehouses)
+		total_qty = flt(row["qty"], 3)
+		for warehouse, qty in _scale_shares(shares, total_qty):
+			if warehouse == landing or qty <= 0:
+				continue
+			moves.append(
+				{
+					"item_code": row["item_code"],
+					"batch_no": row["batch_no"],
+					"qty": qty,
+					"custom_pure_qty": flt(
+						flt(row.get("custom_pure_qty")) * qty / total_qty, 3
+					)
+					if total_qty
+					else 0.0,
+					"s_warehouse": landing,
+					"t_warehouse": warehouse,
+					"inventory_type": row.get("inventory_type") or "Customer Goods",
+					"customer": row.get("batch_customer"),
+				}
+			)
+	return moves
+
+
+def _create_rebalance_transfer(mwo, original_transfer, moves):
+	"""Submit ONE store-to-store 'Material Transfer' for ``moves``, linked to the work order;
+	``None`` when there are none.
+
+	Store Raw Material warehouses carry no work-order reservation, so unlike a second Make
+	Receive line out of the work-order warehouse this cannot trip the reserved-stock check. The
+	header ``manufacturing_work_order`` links it to the order (it shows among the order's Stock
+	Entries); no operation is stamped, as the gold never re-enters the operation, and a plain
+	'Material Transfer' is not a type MOP Settings reserves stock for."""
+	if not moves:
+		return None
+	se = frappe.new_doc("Stock Entry")
+	se.update(
+		{
+			# The plain base type: add_to_transit = 0, a direct one-shot move. ``auto_created``
+			# keeps CustomStockEntry.update_batches from re-picking the batch by FIFO.
+			"stock_entry_type": "Material Transfer",
+			"purpose": "Material Transfer",
+			"add_to_transit": 0,
+			"auto_created": 1,
+			"manufacturing_work_order": mwo.name,
+			"inventory_type": moves[0]["inventory_type"],
+			"_customer": moves[0]["customer"],
+			"company": mwo.company,
+			"branch": original_transfer.branch,
+			"from_warehouse": moves[0]["s_warehouse"]
+			if len({move["s_warehouse"] for move in moves}) == 1
+			else None,
+			"to_warehouse": moves[0]["t_warehouse"]
+			if len({move["t_warehouse"] for move in moves}) == 1
+			else None,
+			"remarks": _(
+				"Create SNC of {0}: the customer's gold returned to each store warehouse in "
+				"the qty of Regular gold taken from there."
+			).format(mwo.name),
+		}
+	)
+	for move in moves:
+		_append_item(se, dict(move))
+	# Linked to the order, but not booked to its current operation (set_manufacturing_refs
+	# would fill it from the work order's pointer).
+	se.flags.skip_manufacturing_refs = True
+	se.insert(ignore_permissions=True)
+	_submit_consuming_stock_entry(se)
+	return se.name
+
+
+def _scale_shares(shares, total_qty):
+	"""``shares`` (``[(warehouse, qty)]``) made to add up to ``total_qty`` exactly: the last
+	share takes the rounding remainder. Same-item shares already add up to the row qty; this
+	only guards the 3-decimal rounding."""
+	total_qty = flt(total_qty, 3)
+	parts = []
+	left = total_qty
+	for index, (warehouse, qty) in enumerate(shares):
+		qty = left if index == len(shares) - 1 else min(flt(qty, 3), left)
+		left = flt(left - qty, 3)
+		parts.append((warehouse, flt(qty, 3)))
+	return parts
 
 
 def _warehouse_shares(source):

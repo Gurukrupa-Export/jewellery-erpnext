@@ -75,6 +75,11 @@ def set_manufacturing_refs(self):
 	mwo_name = getattr(self, "manufacturing_work_order", None)
 	if not mwo_name:
 		return
+	# Opt-in, set by its builder: an entry that only links the work order and never moves gold
+	# through it (Create SNC's store-to-store transfer of the customer's gold) gets no
+	# operation or PMO, so nothing books it to the order's current operation.
+	if (getattr(self, "flags", None) or {}).get("skip_manufacturing_refs"):
+		return
 
 	pmo = getattr(self, "manufacturing_order", None)
 	mop = getattr(self, "manufacturing_operation", None)

@@ -59,6 +59,10 @@ frappe.ui.form.on("Manufacturing Work Order", {
 												(response.message.transfers || []).join(", ") || __("None"),
 											]
 										) +
+										// The customer's gold passed on to each store the Regular gold came from.
+										(response.message.rebalance
+											? "<br>" + __("Store Transfer: {0}", [response.message.rebalance])
+											: "") +
 										(swaps ? "<br><br>" + __("Taken back from:") + "<br>" + swaps : ""),
 								});
 								frm.reload_doc();

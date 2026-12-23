@@ -1932,6 +1932,30 @@ class TestSetManufacturingRefs(_StockEntryTestCase):
 		self.assertEqual(se.manufacturing_operation, "MOP-EARLIER")
 		gv.assert_not_called()
 
+	def test_opt_out_flag_leaves_pmo_and_operation_blank(self):
+		"""Create SNC's store-to-store transfer links the work order but is not booked to its
+		operation: the builder sets ``flags.skip_manufacturing_refs``."""
+		se = _Doc(
+			manufacturing_work_order="MWO-1",
+			manufacturing_order=None,
+			manufacturing_operation=None,
+			flags=frappe._dict(skip_manufacturing_refs=True),
+		)
+		gv = self._run(se, self.MWO)
+		gv.assert_not_called()
+		self.assertIsNone(se.manufacturing_order)
+		self.assertIsNone(se.manufacturing_operation)
+
+	def test_other_flags_still_fill(self):
+		se = _Doc(
+			manufacturing_work_order="MWO-1",
+			manufacturing_order=None,
+			manufacturing_operation=None,
+			flags=frappe._dict(ignore_permissions=True),
+		)
+		self._run(se, self.MWO)
+		self.assertEqual(se.manufacturing_operation, "MOP-1")
+
 	def test_noop_without_mwo(self):
 		se = _Doc(
 			manufacturing_work_order=None,

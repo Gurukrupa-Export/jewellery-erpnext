@@ -903,6 +903,17 @@ class TestSncFindingSettlement(IntegrationTestCase):
 					snc, "create_material_transfer_work_order", return_value="MT-1"
 				)
 			)
+			# The store transfer of a customer's gold to each store that lent Regular gold; None
+			# (no entry) when the plan has no such row, as the real one returns.
+			patches["_create_rebalance_transfer"] = enter(
+				patch.object(
+					snc,
+					"_create_rebalance_transfer",
+					side_effect=lambda _mwo, _transfer, moves: "MT-REBALANCE"
+					if moves
+					else None,
+				)
+			)
 			enter(patch.object(snc.frappe.db, "set_value"))
 			result = snc.create_snc(mwo)
 		return result, patches
@@ -1025,7 +1036,8 @@ class TestSncFindingSettlement(IntegrationTestCase):
 		# MWO-KGJPL-EA05130-001-1-91.75-Y-01: the customer's 10.048 g of 22KT sat as 8.399 g in
 		# Model Making RM + 1.649 g in Pre Polish RM. Same item, so no conversion: one
 		# transfer row per part, each from its own warehouse. The borrowed gold is received
-		# back whole, as one line, and no store transfer follows.
+		# back whole, as one line. It is Regular gold, so no store transfer follows (only a
+		# customer's gold coming back is passed on to each store that lent Regular gold).
 		received = [_receive_row(M_ITEM, 10.048, "Central WO", None, "B-REG-M")]
 		source = {
 			"batch_no": "CUST-15-A",
@@ -1045,6 +1057,7 @@ class TestSncFindingSettlement(IntegrationTestCase):
 		]
 		self.assertEqual([r["t_warehouse"] for r in receive_items], ["Model Making RM"])
 		self.assertEqual([r["qty"] for r in receive_items], [10.048])
+		self.assertEqual(patches["_create_rebalance_transfer"].call_args[0][2], [])
 		rows = patches["create_material_transfer_work_order"].call_args[0][2]
 		self.assertEqual(
 			[
@@ -1095,7 +1108,52 @@ class TestSncFindingSettlement(IntegrationTestCase):
 			[(r["t_warehouse"], r["qty"]) for r in receive_items],
 			[("Central RM", 10.048)],
 		)
-		self.assertNotIn("rebalance", result)  # no store-to-store transfer
+		self.assertEqual(patches["_create_rebalance_transfer"].call_args[0][2], [])
+		self.assertIsNone(result["rebalance"])  # Regular gold back: no store transfer
+
+	def test_customer_gold_back_is_passed_on_to_each_store_that_lent(self):
+		# MWO-KGJPL-BR04555: the customer's gold issued from Central RM, settled by Regular
+		# gold from Central RM 9.900 + Model Making RM 5.000. One receive line into Central RM,
+		# then one store transfer of 5.000 of the customer's batch to Model Making RM.
+		received = [_receive_row(M_ITEM, 14.9, "Central WO", "GJCU0009", "B-CUST-9")]
+		source = {
+			"batch_no": "REG-1",
+			"item_code": M_ITEM,
+			"warehouse": "Central RM",
+			"qty": 14.9,
+			"sources": [
+				{"batch_no": "REG-1", "warehouse": "Central RM", "qty": 9.9},
+				{"batch_no": "REG-1", "warehouse": "Model Making RM", "qty": 5.0},
+			],
+		}
+		result, patches = self._run(
+			self._mwo(),
+			received,
+			0,
+			find_owner_batch=source,
+			_issue_warehouses={(M_ITEM, "B-CUST-9"): "Central RM"},
+		)
+		receive_items = patches["trigger_make_receive"].call_args.kwargs[
+			"receive_items"
+		]
+		self.assertEqual(
+			[(r["t_warehouse"], r["qty"]) for r in receive_items],
+			[("Central RM", 14.9)],
+		)
+		moves = patches["_create_rebalance_transfer"].call_args[0][2]
+		self.assertEqual(
+			[
+				(m["batch_no"], m["qty"], m["s_warehouse"], m["t_warehouse"])
+				for m in moves
+			],
+			[("B-CUST-9", 5.0, "Central RM", "Model Making RM")],
+		)
+		self.assertEqual(result["rebalance"], "MT-REBALANCE")
+		rows = patches["create_material_transfer_work_order"].call_args[0][2]
+		self.assertEqual(
+			sorted((r["qty"], r["s_warehouse"]) for r in rows),
+			[(5.0, "Model Making RM"), (9.9, "Central RM")],
+		)
 
 	def test_conversion_from_two_stores_mirrors_back_into_each_store(self):
 		# The customer's 24KT for 1.0 g of 22KT sits as 0.6 g in Store A + 0.318 g in Store B.
