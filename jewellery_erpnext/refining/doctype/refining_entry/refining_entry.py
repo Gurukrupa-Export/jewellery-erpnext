@@ -390,6 +390,159 @@ def _unsynced_mop_log_counts(mwos):
 	)
 
 
+def _transfer_lane(row):
+	"""The lane a transfer row's batch travels in: rows that share it can share one bundle.
+
+	Item, both warehouses, the row's UOM and its owner (inventory_type, customer), so a
+	customer's metal never shares a row with company stock or another customer's."""
+	return (
+		row.item_code,
+		row.s_warehouse,
+		row.t_warehouse,
+		row.uom,
+		row.get("inventory_type"),
+		row.get("customer"),
+	)
+
+
+def bundle_batch_rows(se, precision=3):
+	"""Fold ``se``'s batch rows into one row per lane, each carrying an Outward Serial and
+	Batch Bundle that lists the lane's batches. Returns how many rows were folded.
+
+	ERPNext posts every Stock Entry row on its own (a bundle, two ledger entries, a
+	future-stock check and a repost of the voucher so far per row), so a Scrap transfer
+	of 5,917 batch rows took 12-14 minutes to submit (RFN-SCP-26-00024). One row per lane
+	moves the same batches and quantities out of the same warehouses at the same
+	per-batch valuation: ERPNext's bundle ledger still records each batch on its own.
+
+	Rows kept as they are: rows without a batch, serial rows, rows that already carry a
+	bundle, rows whose UOM is not the item's stock UOM (the bundle counts stock UOM), and
+	lanes with a single batch. Call after ``_stamp_batch_ownership``, which sets the
+	owner the lane is keyed on."""
+	from erpnext.stock.serial_batch_bundle import SerialBatchCreation
+	from erpnext.stock.utils import get_combine_datetime
+	from frappe.utils import nowdate, nowtime
+
+	stock_uom = bulk_map(
+		"Item",
+		(row.item_code for row in se.items if row.get("batch_no")),
+		["stock_uom"],
+	)
+	lanes = {}
+	for row in se.items:
+		if (
+			not row.get("batch_no")
+			or row.get("serial_no")
+			or row.get("serial_and_batch_bundle")
+			or row.uom != (stock_uom.get(row.item_code) or {}).get("stock_uom")
+		):
+			continue
+		lanes.setdefault(_transfer_lane(row), []).append(row)
+	lanes = {lane: rows for lane, rows in lanes.items() if len(rows) > 1}
+	if not lanes:
+		return 0
+
+	posting_datetime = get_combine_datetime(
+		se.get("posting_date") or nowdate(), se.get("posting_time") or nowtime()
+	)
+	folded = 0
+	items = []
+	for row in se.items:
+		lane = _transfer_lane(row) if row.get("batch_no") else None
+		rows = lanes.get(lane)
+		if not rows:
+			items.append(row.as_dict(no_default_fields=True))
+			continue
+		if row is not rows[0]:
+			continue
+		batches = {}
+		for r in rows:
+			batches[r.batch_no] = flt(
+				batches.get(r.batch_no, 0) + flt(r.qty, precision), precision
+			)
+		qty = flt(sum(batches.values()), precision)
+		bundle = SerialBatchCreation(
+			{
+				"item_code": row.item_code,
+				"warehouse": row.s_warehouse,
+				"voucher_type": "Stock Entry",
+				"posting_datetime": posting_datetime,
+				"qty": qty,
+				"type_of_transaction": "Outward",
+				"company": se.company,
+				"do_not_submit": True,
+			}
+		).make_serial_and_batch_bundle(batch_nos=frappe._dict(batches))
+		items.append(
+			{
+				**row.as_dict(no_default_fields=True),
+				"qty": qty,
+				"batch_no": None,
+				"serial_and_batch_bundle": bundle.name,
+				"use_serial_batch_fields": 0,
+			}
+		)
+		folded += len(rows)
+	se.set("items", [])
+	for item in items:
+		se.append("items", item)
+	return folded
+
+
+def landed_batch_lines(se_name, warehouse, fields):
+	"""``se_name``'s rows into ``warehouse``, one line per batch: a row's own ``batch_no``,
+	or each batch of the bundle a folded row carries (``bundle_batch_rows``), with
+	``qty`` / ``transfer_qty`` that batch's share. Rows that are neither come back as they
+	are. ``fields`` are the Stock Entry Detail fields the caller reads."""
+	read = list(
+		dict.fromkeys(
+			[
+				*fields,
+				"batch_no",
+				"serial_no",
+				"serial_and_batch_bundle",
+				"conversion_factor",
+			]
+		)
+	)
+	rows = frappe.get_all(
+		"Stock Entry Detail",
+		filters={"parent": se_name, "t_warehouse": warehouse},
+		fields=read,
+		order_by="idx asc",
+	)
+	folded = [
+		r.serial_and_batch_bundle
+		for r in rows
+		if not r.batch_no and not r.serial_no and r.serial_and_batch_bundle
+	]
+	entries = {}
+	if folded:
+		for e in frappe.get_all(
+			"Serial and Batch Entry",
+			filters={"parent": ["in", folded], "batch_no": ["is", "set"]},
+			fields=["parent", "batch_no", "qty"],
+			order_by="parent asc, idx asc",
+		):
+			entries.setdefault(e.parent, []).append(e)
+	lines = []
+	for r in rows:
+		if r.batch_no or r.serial_no or not r.serial_and_batch_bundle:
+			lines.append(r)
+			continue
+		for e in entries.get(r.serial_and_batch_bundle, ()):
+			stock_qty = abs(flt(e.qty))
+			lines.append(
+				frappe._dict(
+					r,
+					batch_no=e.batch_no,
+					qty=stock_qty / flt(r.conversion_factor or 1),
+					transfer_qty=stock_qty,
+				)
+			)
+	return lines
+
+
 class RefiningEntry(Document):
 	def before_insert(self):
 		# Set the series before autoname runs (autoname happens before validate), so
@@ -4277,6 +4430,9 @@ class RefiningEntry(Document):
 			# Keep customer-owned metal tagged Customer Goods through the transfer into the
 			# refining/supplier warehouse (auto_created SEs skip the generic backfill).
 			self._stamp_batch_ownership(se)
+			# One row per lane instead of one per batch: the same batches move, in a
+			# fraction of the time (see bundle_batch_rows).
+			bundle_batch_rows(se)
 			se.insert(ignore_permissions=True)
 			se.submit()
 			self.db_set("material_transfer_se", se.name)
@@ -5016,10 +5172,12 @@ class RefiningEntry(Document):
 		brought_in_batches = {}
 		se_names = [self.material_transfer_se, getattr(self, "receiving_se", None)]
 		for se_name in filter(None, se_names):
-			for d in frappe.get_all(
-				"Stock Entry Detail",
-				filters={"parent": se_name, "t_warehouse": self.refining_warehouse},
-				fields=["item_code", "batch_no", "qty", "serial_no"],
+			# Per batch, whether the transfer carries it on its own row or folded into a
+			# lane's bundle (bundle_batch_rows).
+			for d in landed_batch_lines(
+				se_name,
+				self.refining_warehouse,
+				["item_code", "batch_no", "qty", "serial_no"],
 			):
 				brought_in_batches.setdefault(d.item_code, []).append(d)
 
@@ -5385,25 +5543,17 @@ class RefiningEntry(Document):
 		precision = 3
 		min_qty = 0.001
 		groups = {}
+		# Per batch, whether the transfer carries it on its own row or folded into a lane's
+		# bundle (bundle_batch_rows).
 		lines = [
 			(se_name, d)
 			for se_name in filter(None, (self.material_transfer_se, self.receiving_se))
-			for d in frappe.get_all(
-				"Stock Entry Detail",
-				filters={
-					"parent": se_name,
-					"t_warehouse": target_warehouse,
-					"batch_no": ["is", "set"],
-				},
-				fields=[
-					"item_code",
-					"batch_no",
-					"transfer_qty",
-					"stock_uom",
-					"s_warehouse",
-				],
-				order_by="idx asc",
+			for d in landed_batch_lines(
+				se_name,
+				target_warehouse,
+				["item_code", "batch_no", "transfer_qty", "stock_uom", "s_warehouse"],
 			)
+			if d.batch_no
 		]
 		# One read for every line's batch instead of two per line (a transfer carries
 		# thousands); same rule as _batch_is_customer_owned / _batch_customer_owner.
@@ -5476,6 +5626,9 @@ class RefiningEntry(Document):
 				},
 			)
 			self._stamp_batch_ownership(se)
+			# The sources go out as one bundled row per owner, not one row per batch: the
+			# transfer brought thousands of them (see bundle_batch_rows).
+			bundle_batch_rows(se)
 			# Refining items default their expense account to the Refining Scrap warehouse's
 			# own Stock account, which ERPNext rejects as a Difference Account.
 			self.set_dust_receipt_difference_account(se)
