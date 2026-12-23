@@ -39,6 +39,8 @@ COMPANY = "KG GK Jewellers Private Limited"
 MR_WO = "Material Receive (WORK ORDER)"
 MT_WO = "Material Transfer (WORK ORDER)"
 RMC = "Repack-Metal Conversion"
+#: The store-to-store transfer Create SNC makes when a replacement came from several stores.
+MT = "Material Transfer"
 MTTD = "Material Transfer to Department"
 RGC = "Repack-Gemstone Conversion"
 
@@ -449,7 +451,9 @@ class TestCreateSncPrelock(_PrelockCase):
 			[_settle_row(1.0, "B-1"), _settle_row(2.0, "B-2")],
 			owner_batch={"batch_no": "OWN", "warehouse": "Model Making RM"},
 		)
-		self.assertOnePrelockBefore(log, "make_receive", COMPANY, [MR_WO, RMC, MT_WO])
+		self.assertOnePrelockBefore(
+			log, "make_receive", COMPANY, [MR_WO, RMC, MT_WO, MT]
+		)
 		self.assertEqual(log.labels(), ["prelock", "make_receive", "transfer"])
 
 	def test_conversion_path_locks_once_before_the_make_receive(self):
@@ -463,7 +467,9 @@ class TestCreateSncPrelock(_PrelockCase):
 				"qty": 1.2,
 			},
 		)
-		self.assertOnePrelockBefore(log, "make_receive", COMPANY, [MR_WO, RMC, MT_WO])
+		self.assertOnePrelockBefore(
+			log, "make_receive", COMPANY, [MR_WO, RMC, MT_WO, MT]
+		)
 		self.assertEqual(
 			log.labels(),
 			[

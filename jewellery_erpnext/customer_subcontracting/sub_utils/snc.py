@@ -365,10 +365,11 @@ def create_snc(mwo):
 	# second outward line of the same item against the balance it stored after the first
 	# (rounded to the site's float precision), which can fall just under the other work
 	# orders' reservations and refuse the receive. Where each row lands: _receive_warehouse
-	# (back to the store warehouse it was issued from). A customer's gold received back whose
-	# Regular replacement came from SEVERAL store warehouses is then passed on by
-	# _create_rebalance_transfer, so each store gets back exactly what it lent (Central RM
-	# 9.900 + Model Making RM 5.000 taken -> Central RM 9.900 + Model Making RM 5.000 back).
+	# (back to the store warehouse it was issued from). Gold received back whose replacement
+	# came from SEVERAL store warehouses -- a customer's on an Outright order, Regular on an
+	# Outwork one -- is then passed on by _create_rebalance_transfer, so each store gets back
+	# exactly what it lent (Central RM 9.900 + Model Making RM 5.000 taken -> Central RM 9.900
+	# + Model Making RM 5.000 back).
 	issue_warehouses = _issue_warehouses(
 		mwo.name,
 		[row for row, _source, convert in plan if not convert],
@@ -542,8 +543,9 @@ def _prelock_settlement_counters(mwo):
 	"""Take the naming counter of every Stock Entry type ``create_snc`` mints, before the
 	Make Receive cancels its reservations and locks its Bins.
 
-	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row
-	and one closing Material Transfer (WORK ORDER). Today all three share ``MAT-STE-``,
+	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row,
+	one closing Material Transfer (WORK ORDER) and, when a replacement came from several
+	stores, the store-to-store Material Transfer(s). Today they all share ``MAT-STE-``,
 	which the Make Receive takes first and the later ones re-enter. Once Stock Entry naming
 	is sharded per type, each type has its own counter, and the conversion and transfer
 	counters would be taken while the Make Receive's Bins are held. Pinning them all here,
@@ -561,6 +563,8 @@ def _prelock_settlement_counters(mwo):
 			"Material Receive (WORK ORDER)",
 			"Repack-Metal Conversion",
 			"Material Transfer (WORK ORDER)",
+			# _create_rebalance_transfer's store-to-store entries
+			"Material Transfer",
 		)
 	)
 	# CM10: a second Create SNC on the same MWO that read it before the first one committed
@@ -1275,34 +1279,35 @@ def _issue_warehouses(mwo_name, rows, warehouses):
 	return found
 
 
-def _returns_customer_gold(row):
-	"""True when the borrowed row being received back is a customer's gold."""
-	return row.get("inventory_type") == "Customer Goods" or bool(
-		row.get("batch_customer")
-	)
-
-
 def _rebalance_moves(plan, issue_warehouses=None):
-	"""Store-to-store moves that return a customer's gold to each store its replacement came from.
+	"""Store-to-store moves that return the gold received back to each store its replacement
+	came from, in exactly the qty that store gave up.
 
-	A customer's gold whose Regular replacement was drawn from several store warehouses is
-	received whole into one of them (:func:`_receive_warehouse`); each OTHER warehouse now gets
-	the customer's batch in exactly the qty of Regular gold it gave up, so its stock in the
-	system matches what is physically there (14.900 received into Central RM -> 5.000 moved on
-	to Model Making RM, which lent 5.000).
+	A borrowed row whose replacement was drawn from several store warehouses is received whole
+	into one of them (:func:`_receive_warehouse`); each OTHER warehouse then gets the received
+	batch in the qty it lent, so its stock in the system matches what is physically there.
+	Whoever owns the gold coming back:
 
-	Nothing moves for a conversion row, a row whose replacement came from one warehouse, or
-	Regular gold received back (the customer's gold taken from a store is not that store's own
-	stock): those go back to their receive warehouse and stay there."""
+	* Outright: a customer's 14.900 received into Central RM -> 5.000 of it on to Model Making
+	  RM, which lent 5.000 of Regular gold;
+	* Outwork: 6.580 of Regular received into Central RM -> 2.935 on to Model Making RM and
+	  0.847 on to Waxing RM, which lent the customer's gold (MWO-KGJPL-BR00196).
+
+	Nothing moves for a conversion row (its mirror leg already gives each warehouse back its
+	share) or a row whose replacement came from one warehouse."""
 	moves = []
 	for row, source, convert in plan:
-		if convert or not _returns_customer_gold(row):
+		if convert:
 			continue
 		shares = _warehouse_shares(source)
 		if not shares:
 			continue
 		landing = _receive_warehouse(row, source, convert, issue_warehouses)
 		total_qty = flt(row["qty"], 3)
+		customer = row.get("batch_customer") or None
+		inventory_type = row.get("inventory_type") or (
+			"Customer Goods" if customer else "Regular Stock"
+		)
 		for warehouse, qty in _scale_shares(shares, total_qty):
 			if warehouse == landing or qty <= 0:
 				continue
@@ -1318,16 +1323,17 @@ def _rebalance_moves(plan, issue_warehouses=None):
 					else 0.0,
 					"s_warehouse": landing,
 					"t_warehouse": warehouse,
-					"inventory_type": row.get("inventory_type") or "Customer Goods",
-					"customer": row.get("batch_customer"),
+					"inventory_type": inventory_type,
+					"customer": customer,
 				}
 			)
 	return moves
 
 
 def _create_rebalance_transfer(mwo, original_transfer, moves):
-	"""Submit ONE store-to-store 'Material Transfer' for ``moves``, linked to the work order;
-	``None`` when there are none.
+	"""Submit the store-to-store 'Material Transfer' for ``moves``, linked to the work order:
+	ONE per owner (a customer's gold and Regular gold never share a header, which carries the
+	owner). Returns the entry name, several joined by ", ", or ``None`` when there are none.
 
 	Store Raw Material warehouses carry no work-order reservation, so unlike a second Make
 	Receive line out of the work-order warehouse this cannot trip the reserved-stock check. The
@@ -1336,6 +1342,18 @@ def _create_rebalance_transfer(mwo, original_transfer, moves):
 	'Material Transfer' is not a type MOP Settings reserves stock for."""
 	if not moves:
 		return None
+	by_owner = {}
+	for move in moves:
+		by_owner.setdefault((move["inventory_type"], move["customer"]), []).append(move)
+	names = [
+		_submit_rebalance_transfer(mwo, original_transfer, owner_moves)
+		for owner_moves in by_owner.values()
+	]
+	return ", ".join(names)
+
+
+def _submit_rebalance_transfer(mwo, original_transfer, moves):
+	"""One store-to-store 'Material Transfer' for ``moves`` of a single owner."""
 	se = frappe.new_doc("Stock Entry")
 	se.update(
 		{
@@ -1357,8 +1375,8 @@ def _create_rebalance_transfer(mwo, original_transfer, moves):
 			if len({move["t_warehouse"] for move in moves}) == 1
 			else None,
 			"remarks": _(
-				"Create SNC of {0}: the customer's gold returned to each store warehouse in "
-				"the qty of Regular gold taken from there."
+				"Create SNC of {0}: the gold received back returned to each store warehouse "
+				"in the qty taken from there."
 			).format(mwo.name),
 		}
 	)
