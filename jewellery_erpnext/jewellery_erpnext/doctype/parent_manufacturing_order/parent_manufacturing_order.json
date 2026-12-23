@@ -113,6 +113,7 @@
   "column_break_fdpmo",
   "finding_setting_type",
   "finding_size",
+  "finding_combination",
   "is_without_so",
   "parent_details_section",
   "parent_quotation",
@@ -959,6 +960,13 @@
    "read_only": 1
   },
   {
+   "description": "The Finding Category / Finding Sub Category combination of the Manufacturing Plan row this order was raised from.",
+   "fieldname": "finding_combination",
+   "fieldtype": "Small Text",
+   "label": "Finding Combination",
+   "read_only": 1
+  },
+  {
    "default": "0",
    "description": "Raised from a Manufacturing Plan in Finding Manufacturing - Without SO mode.",
    "fieldname": "is_without_so",
@@ -1047,7 +1055,7 @@
    "link_fieldname": "manufacturing_order"
   }
  ],
- "modified": "2026-12-02 12:00:00.000000",
+ "modified": "2026-12-23 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Parent Manufacturing Order",

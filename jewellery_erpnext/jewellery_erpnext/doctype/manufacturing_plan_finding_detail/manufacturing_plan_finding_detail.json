@@ -19,18 +19,20 @@
  ],
  "fields": [
   {
+   "description": "A Finding Category combination from Finding Combination Settings, e.g. Balls + Chains.",
    "fieldname": "finding_category",
-   "fieldtype": "Link",
+   "fieldtype": "Autocomplete",
    "label": "Finding Category",
-   "options": "Attribute Value",
+   "length": 500,
    "reqd": 1,
    "in_list_view": 1
   },
   {
+   "description": "The Finding Subcategory combination configured for the row's Finding Category.",
    "fieldname": "finding_type",
-   "fieldtype": "Link",
+   "fieldtype": "Autocomplete",
    "label": "Finding Sub Category",
-   "options": "Attribute Value",
+   "length": 500,
    "reqd": 1,
    "in_list_view": 1
   },
@@ -95,7 +97,7 @@
    "reqd": 1
   },
   {
-   "description": "Finding variant resolved from the attributes when the plan is saved.",
+   "description": "Finding variant resolved from the attributes when the plan is saved. Blank when the combination holds more than one subcategory: each gets its own variant on its Parent Manufacturing Order.",
    "fieldname": "item_code",
    "fieldtype": "Link",
    "in_list_view": 1,
@@ -108,7 +110,7 @@
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-10-12 15:00:00.000000",
+ "modified": "2026-12-23 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Manufacturing Plan Finding Detail",

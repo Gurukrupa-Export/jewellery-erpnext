@@ -1,0 +1,55 @@
+{
+ "actions": [],
+ "creation": "2026-12-23 12:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "finding_category",
+  "finding_subcategory",
+  "select_values"
+ ],
+ "fields": [
+  {
+   "columns": 4,
+   "description": "Finding Category values joined with \" + \", e.g. Balls + Chains.",
+   "fieldname": "finding_category",
+   "fieldtype": "Small Text",
+   "in_list_view": 1,
+   "label": "Finding Category",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "columns": 5,
+   "description": "Finding Sub-Category values joined with \" + \". Each must belong to one of the row's categories.",
+   "fieldname": "finding_subcategory",
+   "fieldtype": "Small Text",
+   "in_list_view": 1,
+   "label": "Finding Subcategory",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "columns": 1,
+   "fieldname": "select_values",
+   "fieldtype": "Button",
+   "in_list_view": 1,
+   "label": "Select"
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-23 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Jewellery Erpnext",
+ "name": "Finding Combination Detail",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

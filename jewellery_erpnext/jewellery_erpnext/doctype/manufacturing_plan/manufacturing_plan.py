@@ -11,6 +11,13 @@ from frappe.utils import cint, cstr
 from jewellery_erpnext.jewellery_erpnext.doc_events.purchase_order import (
 	make_subcontracting_order,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.finding_combination_settings.finding_combination_settings import (
+	SETTINGS as FINDING_COMBINATION_SETTINGS,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.finding_combination_settings.finding_combination_settings import (
+	find_combination,
+	get_members,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.mould.doc_events.utils import (
 	get_mould_id_map,
 )
@@ -257,14 +264,16 @@ class ManufacturingPlan(Document):
 			)
 
 	def validate_finding_details(self):
-		"""Each Finding Details row raises one Parent Manufacturing Order per unit of Qty, so
-		Qty must be a whole number of at least 1.
+		"""Each Finding Details row raises one Parent Manufacturing Order per subcategory of its
+		combination per unit of Qty, so Qty must be a whole number of at least 1.
 
-		Each row is also resolved to its finding variant here, on save, rather than on submit:
-		every PMO needs an item_code (it is part of the PMO name), and a row whose attributes
-		match no ``F`` variant should fail while the plan is still a draft, naming the row.
-		``F`` variants carry exactly the seven attributes the row asks for, so the match is
-		unique."""
+		Finding Category / Finding Sub Category hold a combination from Finding Combination
+		Settings ("Balls + Chains"). Every subcategory in it, with its own category, is resolved
+		to its finding variant here, on save, rather than on submit: every PMO needs an
+		item_code (it is part of the PMO name), and a member whose attributes match no ``F``
+		variant should fail while the plan is still a draft, naming the row. ``F`` variants
+		carry exactly the seven attributes a member asks for, so each match is unique. The
+		row's Item Code is filled only when the combination has a single member."""
 		# mandatory_depends_on is enforced only in the browser, so the server checks it here.
 		if (
 			self.select_manufacture_order == FINDING_WITHOUT_SO
@@ -278,22 +287,23 @@ class ManufacturingPlan(Document):
 						row.idx
 					)
 				)
-			row.item_code = _resolve_existing_variant_item_code(
-				{**row.as_dict(), "item": "F", "item_variant": None, "item_code": None},
-				_("Finding Details"),
-			)
+			members = get_finding_row_members(row)
+			row.item_code = members[0].item_code if len(members) == 1 else None
 
 	def create_finding_without_so_orders(self):
-		"""Raise one Draft Parent Manufacturing Order per unit of Qty on every Finding Details
-		row. They are left in Draft for the user to review and submit one by one; the
-		Manufacturing Work Order comes from that submit, not from this one."""
+		"""Raise one Draft Parent Manufacturing Order per subcategory of the row's combination
+		per unit of Qty on every Finding Details row, so "Balls + Chains" with Qty 2 gives two
+		Balls and two Chains orders, each with its own Work Order for casting. They are left in
+		Draft for the user to review and submit one by one; the Manufacturing Work Order comes
+		from that submit, not from this one."""
 		mp_context = get_mp_context()
 		validate_finding_without_so_context(mp_context)
 		created = 0
 		for row in self.finding_details:
-			for _i in range(cint(row.qty)):
-				make_finding_without_so_order(self, row, mp_context)
-				created += 1
+			for member in get_finding_row_members(row):
+				for _i in range(cint(row.qty)):
+					make_finding_without_so_order(self, row, mp_context, member=member)
+					created += 1
 
 		frappe.msgprint(
 			_("{0} Parent Manufacturing Order(s) created in Draft").format(created)
@@ -794,15 +804,58 @@ def map_docs(method, source_names, target_doc, args=None):
 
 
 # Finding Details fieldname -> the ``F`` template's variant attribute it holds.
+# Finding Category / Finding Sub Category are not here: they hold a combination from Finding
+# Combination Settings, resolved into (Finding Category, Finding Sub-Category) members by
+# get_finding_row_members().
 FINDING_ATTRIBUTE_FIELDS = {
-	"finding_category": "Finding Category",
-	"finding_type": "Finding Sub-Category",
 	"metal_type": "Metal Type",
 	"metal_touch": "Metal Touch",
 	"metal_purity": "Metal Purity",
 	"metal_colour": "Metal Colour",
 	"finding_size": "Finding Size",
 }
+
+
+def get_finding_row_members(row):
+	"""The (Finding Category, Finding Sub-Category, item_code) members of a Finding Details row:
+	one per subcategory of the row's combination, with the ``F`` variant it makes.
+
+	The row's two texts are put in the order the settings list them, so the saved row always
+	reads the same as the combination."""
+	combination = find_combination(row.finding_category, row.finding_type)
+	if not combination:
+		frappe.throw(
+			_(
+				"Finding Details Row #{0}: {1} / {2} is not a combination in {3}."
+			).format(
+				row.idx,
+				frappe.bold(row.finding_category or "-"),
+				frappe.bold(row.finding_type or "-"),
+				frappe.bold(FINDING_COMBINATION_SETTINGS),
+			)
+		)
+	row.finding_category = combination.finding_category
+	row.finding_type = combination.finding_subcategory
+
+	members = []
+	for category, subcategory in get_members(row.finding_category, row.finding_type):
+		item_code = _resolve_existing_variant_item_code(
+			{
+				**row.as_dict(),
+				"finding_category": category,
+				"finding_type": subcategory,
+				"item": "F",
+				"item_variant": None,
+				"item_code": None,
+			},
+			_("Finding Details"),
+		)
+		members.append(
+			frappe._dict(
+				finding_category=category, finding_type=subcategory, item_code=item_code
+			)
+		)
+	return members
 
 
 @frappe.whitelist()
@@ -814,9 +867,11 @@ def finding_attribute_query(doctype, txt, searchfield, start, page_len, filters)
 	The plain attribute query offers every value of the attribute, so a row could be built
 	from values that each exist but never together on one item -- and only fail on save,
 	when no variant matches. Narrowing here keeps each pick on a combination that exists.
+	When the row has a Finding Category combination, a value is offered only if it exists
+	for every member of it, since each member becomes its own variant.
 
 	``filters`` carries ``fieldname`` (the column being searched) and ``selected``
-	({fieldname: value} for the row's other filled attributes)."""
+	({fieldname: value} for the row's other filled columns)."""
 	if isinstance(filters, str):
 		filters = json.loads(filters)
 	filters = filters or {}
@@ -829,17 +884,45 @@ def finding_attribute_query(doctype, txt, searchfield, start, page_len, filters)
 	if isinstance(selected, str):
 		selected = json.loads(selected)
 
-	conditions = []
-	values = {
-		"attribute": attribute,
-		"txt": f"%{txt}%",
-		"start": cint(start),
-		"page_len": cint(page_len),
-	}
-	for i, (fieldname, value) in enumerate(selected.items()):
+	picked = {}
+	for fieldname, value in selected.items():
 		other = FINDING_ATTRIBUTE_FIELDS.get(fieldname)
-		if not other or other == attribute or not value:
-			continue
+		if other and other != attribute and value:
+			picked[other] = value
+
+	members = get_members(
+		selected.get("finding_category"), selected.get("finding_type")
+	)
+	if not members:
+		values = _finding_variant_values(attribute, picked, txt)
+	else:
+		values = None
+		for category, subcategory in members:
+			member_values = _finding_variant_values(
+				attribute,
+				{
+					**picked,
+					"Finding Category": category,
+					"Finding Sub-Category": subcategory,
+				},
+				txt,
+			)
+			if values is None:
+				values = member_values
+			else:
+				keep = set(member_values)
+				values = [v for v in values if v in keep]
+
+	start = cint(start)
+	return [[value] for value in values[start : start + cint(page_len)]]
+
+
+def _finding_variant_values(attribute, picked, txt):
+	"""The distinct values of ``attribute`` on enabled ``F`` variants that also carry every
+	{attribute: value} in ``picked``."""
+	conditions = []
+	values = {"attribute": attribute, "txt": f"%{cstr(txt)}%"}
+	for i, (other, value) in enumerate(picked.items()):
 		conditions.append(
 			f"""AND EXISTS (
 				SELECT 1 FROM `tabItem Variant Attribute` o{i}
@@ -851,7 +934,7 @@ def finding_attribute_query(doctype, txt, searchfield, start, page_len, filters)
 		values[f"attr_{i}"] = other
 		values[f"val_{i}"] = value
 
-	return frappe.db.sql(
+	return frappe.db.sql_list(
 		f"""
 		SELECT DISTINCT v.attribute_value
 		FROM `tabItem Variant Attribute` v
@@ -862,7 +945,6 @@ def finding_attribute_query(doctype, txt, searchfield, start, page_len, filters)
 			AND v.attribute_value LIKE %(txt)s
 			{" ".join(conditions)}
 		ORDER BY v.attribute_value
-		LIMIT %(start)s, %(page_len)s
 		""",
 		values,
 	)
