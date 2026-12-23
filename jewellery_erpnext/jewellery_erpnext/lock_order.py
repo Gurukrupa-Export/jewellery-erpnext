@@ -463,8 +463,9 @@ def document_naming_rule_for_doc(doc):
 	WITHOUT incrementing it — or ``None`` when no rule governs this doc and it falls back
 	to its naming series.
 
-	A Document Naming Rule counter lives in the ``tabDocument Naming Rule`` row itself
-	(not ``tabSeries``); when a rule matches, frappe's naming precedence
+	Before frappe 16.68 a Document Naming Rule counter lives in the ``tabDocument Naming
+	Rule`` row itself; from 16.68 it is the ``tabSeries`` row of the rule's resolved prefix
+	(see :func:`naming_rules_count_in_series`). Either way, when a rule matches, frappe's naming precedence
 	(``set_naming_from_document_naming_rule`` runs *before* the naming-series path) uses
 	it INSTEAD of the naming series. Pre-locking must therefore pin whichever of the two
 	a doc actually uses. Resolution reuses frappe's own rule map + ``evaluate_filters`` so
@@ -494,6 +495,51 @@ def document_naming_rule_for_doc(doc):
 	except Exception:
 		return None
 	return None
+
+
+_RULES_COUNT_IN_SERIES = None
+
+
+def naming_rules_count_in_series():
+	"""True when the installed frappe counts Document Naming Rule names in ``tabSeries``.
+
+	frappe 16.68 (frappe a533703fb, "key naming rule counters per resolved prefix") made
+	``DocumentNamingRule.apply`` call ``getseries(parse_naming_series(prefix, doc))``: the
+	count lives in the ``tabSeries`` row of the RESOLVED prefix (``KGJPL-SE-MF-26-``), and the
+	rule's own ``counter`` field no longer drives naming. The same release ships
+	``frappe.patches.v16_0.seed_naming_rule_series``, which seeds those rows from the names
+	already issued, so that patch module being present is the feature check.
+	"""
+	global _RULES_COUNT_IN_SERIES
+	if _RULES_COUNT_IN_SERIES is None:
+		import importlib.util
+
+		try:
+			found = importlib.util.find_spec(
+				"frappe.patches.v16_0.seed_naming_rule_series"
+			)
+		except (ImportError, ValueError):
+			found = None
+		_RULES_COUNT_IN_SERIES = found is not None
+	return _RULES_COUNT_IN_SERIES
+
+
+def naming_rule_series_key(rule_name, doc=None):
+	"""The ``tabSeries`` key a rule increments for ``doc`` once the count lives there.
+
+	Resolved exactly as frappe's ``DocumentNamingRule.apply`` does,
+	``parse_naming_series(rule.prefix, doc=doc)``, without incrementing or locking it.
+	``None`` on any failure: pre-locking is best-effort and must never break a submit.
+	"""
+	try:
+		from frappe.model.naming import parse_naming_series
+
+		prefix = frappe.get_cached_value("Document Naming Rule", rule_name, "prefix")
+		if not prefix:
+			return None
+		return parse_naming_series(prefix, doc=doc) or None
+	except Exception:
+		return None
 
 
 def series_stubs(company, *stock_entry_types):
@@ -575,8 +621,10 @@ def preallocate_series_for_docs(*docs):
 	``patches/shard_stock_entry_naming_by_type.py``. See :func:`_mints_new_name`.
 
 	Respects frappe's naming precedence: when an active Document Naming Rule governs a
-	doc, its ``tabDocument Naming Rule.counter`` row is the lock to pin — the
-	naming-series ``tabSeries`` row is NOT used for that doc, so it is deliberately not
+	doc, the rule's counter is the lock to pin — its ``tabDocument Naming Rule.counter`` row,
+	or from frappe 16.68 the ``tabSeries`` row of its resolved prefix
+	(:func:`naming_rule_series_key`) — and the doc's naming-series ``tabSeries`` row is NOT
+	used for that doc, so it is deliberately not
 	locked (locking it would add needless contention on a row this doc never increments,
 	the exact F-001 hot row we are relieving). Otherwise the naming-series ``tabSeries``
 	row is pinned via :func:`series_prefix_for_doc` + :func:`preallocate_series`. This is
@@ -604,7 +652,14 @@ def preallocate_series_for_docs(*docs):
 			# no unrelated transaction wants. An already-named doc will never increment it
 			# again, so there is nothing to pin — skip it and stop paying for the lock.
 			if _mints_new_name(d):
-				dnr_names.add(dnr)
+				if naming_rules_count_in_series():
+					# frappe >= 16.68: the rule increments the tabSeries row of its resolved
+					# prefix, not its own row; pin that row with the other series rows.
+					key = naming_rule_series_key(dnr, d)
+					if key:
+						series_prefixes.append(key)
+				else:
+					dnr_names.add(dnr)
 			continue
 		# NOT SHARDED: this doc falls back to a `tabSeries` row shared with every other doc
 		# of its doctype — including the nested ones an on_submit cascade mints while
@@ -695,12 +750,19 @@ def lock_stock_entry_counter_nowait(doc):
 	Granted at once (also when this transaction already holds the row) or refused at once,
 	so a late acquisition can never queue (1205) or close a cycle (1213). The counter is
 	resolved from ``doc`` itself, the way ``set_new_name`` will resolve it: its Document
-	Naming Rule when one matches, otherwise its naming-series ``tabSeries`` row.
+	Naming Rule when one matches (the rule row, or from frappe 16.68 the ``tabSeries`` row
+	of the rule's resolved prefix), otherwise its naming-series ``tabSeries`` row.
 
 	Returns ``(kind, key)`` for the row taken, or ``None`` when ``doc`` names off no counter.
 	"""
 	rule = document_naming_rule_for_doc(doc)
-	if rule:
+	if rule and naming_rules_count_in_series():
+		# frappe >= 16.68: the rule increments the tabSeries row of its resolved prefix.
+		kind, key = "series", naming_rule_series_key(rule, doc)
+		if not key:
+			return None
+		sql = "SELECT `current` FROM `tabSeries` WHERE name = %s FOR UPDATE NOWAIT"
+	elif rule:
 		kind, key = "rule", rule
 		sql = "SELECT `counter` FROM `tabDocument Naming Rule` WHERE name = %s FOR UPDATE NOWAIT"
 	else:

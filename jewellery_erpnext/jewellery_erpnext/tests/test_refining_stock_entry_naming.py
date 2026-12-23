@@ -542,13 +542,27 @@ class TestLockOrderFollowsSeries(UnitTestCase):
 
 	def test_a_naming_rule_still_wins(self):
 		# frappe applies a matching Document Naming Rule before the naming series; the
-		# pre-lock follows the rule and leaves tabSeries alone.
-		se = self._se(SERIES)
-		series, get_value = self._locked_series(se, dnr="_T-RULE")
-		self.assertEqual(series, [])
-		get_value.assert_called_once_with(
-			"Document Naming Rule", "_T-RULE", "counter", for_update=True
-		)
+		# pre-lock follows the rule and leaves the refining series row alone. Before frappe
+		# 16.68 the rule counts in its own row; from 16.68 in its resolved-prefix tabSeries row.
+		for on, rule_key in ((False, None), (True, "_T-RULE-26-")):
+			with (
+				self.subTest(counts_in_series=on),
+				patch.object(
+					lock_order, "naming_rules_count_in_series", return_value=on
+				),
+				patch.object(
+					lock_order, "naming_rule_series_key", return_value=rule_key
+				),
+			):
+				series, get_value = self._locked_series(self._se(SERIES), dnr="_T-RULE")
+				if on:
+					self.assertEqual(series, [rule_key])
+					get_value.assert_not_called()
+				else:
+					self.assertEqual(series, [])
+					get_value.assert_called_once_with(
+						"Document Naming Rule", "_T-RULE", "counter", for_update=True
+					)
 
 
 class _FakePropertySetters:
