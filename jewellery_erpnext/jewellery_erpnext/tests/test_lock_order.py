@@ -477,11 +477,20 @@ class TestNamingRuleCountsInSeries(IntegrationTestCase):
 class TestSeriesStubs(IntegrationTestCase):
 	"""series_stubs must build one Stock Entry stub per DISTINCT type (order-
 	preserving dedupe), each carrying company + stock_entry_type, so
-	preallocate_series_for_docs can pin every nested SE type's naming counter."""
+	preallocate_series_for_docs can pin every nested SE type's naming counter.
+
+	Pinned to frappe before 16.68, where a rule counts in its own row; kggk_prod CI runs a newer
+	frappe, where it counts in tabSeries -- that path is TestNamingRuleCountsInSeries."""
 
 	@classmethod
 	def setUpClass(cls):
 		pass
+
+	def setUp(self):
+		super().setUp()
+		self.enterContext(
+			patch.object(lock_order, "naming_rules_count_in_series", return_value=False)
+		)
 
 	def test_one_stub_per_distinct_type_with_fields(self):
 		stubs = lock_order.series_stubs("Test Co", "Repack", "Manufacture", "Repack")
