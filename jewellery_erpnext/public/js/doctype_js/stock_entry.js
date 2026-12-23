@@ -2293,3 +2293,37 @@ function make_customer_gold_return_mr(frm, row, qty) {
 		frappe.set_route("Form", "Material Request", mr.name);
 	});
 }
+
+
+// Consumables: show the right Cost Center on the form before saving (same rule as on save).
+frappe.ui.form.on("Stock Entry", {
+	refresh(frm) {
+		if (frm.is_new()) jewellery_set_consumable_cost_centers(frm);
+	},
+	stock_entry_type(frm) {
+		jewellery_set_consumable_cost_centers(frm);
+	},
+});
+ 
+frappe.ui.form.on("Stock Entry Detail", {
+	item_code(frm) {
+		jewellery_set_consumable_cost_centers(frm);
+	},
+	s_warehouse(frm) {
+		jewellery_set_consumable_cost_centers(frm);
+	},
+});
+ 
+function jewellery_set_consumable_cost_centers(frm) {
+	frappe.after_ajax(() => {
+		frappe.call({
+			method: "jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.consumable_cost_center.get_consumable_cost_centers",
+			args: { doc: frm.doc },
+			callback(r) {
+				Object.entries(r.message || {}).forEach(([cdn, cost_center]) => {
+					frappe.model.set_value("Stock Entry Detail", cdn, "cost_center", cost_center);
+				});
+			},
+		});
+	});
+}
