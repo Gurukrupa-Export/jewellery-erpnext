@@ -96,6 +96,9 @@ def _get_holds(doc):
 	).run(as_dict=True)
 
 	is_manager = CLOSE_ROLE in frappe.get_roles()
+	serials = _serials(doc)
+	# Once per order: an order sharing many serials would otherwise be read once for each.
+	left_out = {name: _left_out(name, serials) for name in {r.name for r in rows}}
 	return [
 		{
 			"sales_order": r.name,
@@ -103,7 +106,7 @@ def _get_holds(doc):
 			"docstatus": r.docstatus,
 			"can_close": r.docstatus == 0
 			and (is_manager or r.owner == frappe.session.user),
-			"left_out": _left_out(r.name, _serials(doc)),
+			"left_out": left_out[r.name],
 		}
 		for r in rows
 	]
@@ -157,6 +160,7 @@ def _close(name, serials, reason):
 	old.db_set(
 		{
 			"custom_closed": 1,
+			"status": "Closed",  # so the status filter and reports do not count it as Draft
 			"custom_closed_reason": reason,
 			"custom_closed_by": frappe.session.user,
 			"custom_closed_on": now_datetime(),
