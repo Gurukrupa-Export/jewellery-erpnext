@@ -190,16 +190,22 @@ function render_balance_summary(frm) {
 
 	let body = rows
 		.map((row) => {
-			let pending = flt(row.issue_qty) - flt(row.receive_qty) - flt(row.loss_qty);
+			// Rounded to the ledger's qty precision (3, tree_material_balance.qty_precision) before the
+			// sign test: unrounded, float noise such as 1170.060 - 1169.990 - 0.070 = -1e-13 flagged
+			// ~4 in 10 fully balanced rows as over-drawn.
+			let pending = flt(flt(row.issue_qty) - flt(row.receive_qty) - flt(row.loss_qty), 3);
 			// Surface an over-draw instead of letting it hide in a column of numbers.
-			let flag = pending < 0 ? ' <span class="indicator-pill red">over-drawn</span>' : "";
+			let flag =
+				pending < 0
+					? ' <span class="indicator-pill red" style="white-space:nowrap">over-drawn</span>'
+					: "";
 			// Received splits by provenance and the halves must add back up. A gap means a
 			// writer drifted (or the row predates the split and was never backfilled), so
 			// show it rather than quietly rendering three numbers that do not reconcile.
 			let split = flt(row.wo_receive_qty) + flt(row.manual_receive_qty);
 			let split_flag =
 				Math.abs(split - flt(row.receive_qty)) > 0.0005
-					? ' <span class="indicator-pill orange">unsplit</span>'
+					? ' <span class="indicator-pill orange" style="white-space:nowrap">unsplit</span>'
 					: "";
 			return `<tr>
 				<td>${frappe.utils.escape_html(row.item_code || "")}</td>
@@ -213,28 +219,40 @@ function render_balance_summary(frm) {
 		})
 		.join("");
 
+	// width:auto overrides Bootstrap's .table width:100%, which spread the leftover width across
+	// every column as empty space: each column is now as wide as its widest header or value.
+	// nowrap keeps every header and value on one line; the wrapper scrolls on narrow screens.
+	let columns = [
+		[__("Item"), ""],
+		[__("Issued"), "text-right"],
+		[__("Received"), "text-right"],
+		[__("Receive MWO"), "text-right"],
+		[__("Receive unused Material"), "text-right"],
+		[__("Loss"), "text-right"],
+		[__("Pending"), "text-right"],
+	];
+	let header = columns.map(([label, cls]) => `<th class="${cls}">${label}</th>`).join("");
 	frm.dashboard.add_section(
-		`<div style="overflow-x:auto"><table class="table table-bordered table-sm">
-			<thead><tr>
-				<th>${__("Item")}</th>
-				<th class="text-right">${__("Issued")}</th>
-				<th class="text-right">${__("Received")}</th>
-				<th class="text-right">${__("Receive MWO")}</th>
-				<th class="text-right">${__("Receive unused Material")}</th>
-				<th class="text-right">${__("Loss")}</th>
-				<th class="text-right">${__("Pending")}</th>
-			</tr></thead>
+		`<div style="overflow-x:auto"><table class="table table-bordered table-sm" style="width:auto; white-space:nowrap">
+			<thead><tr>${header}</tr></thead>
 			<tbody>${body}</tbody>
 		</table></div>`,
 		__("Material Balance")
 	);
 }
 
+// Inline style for a wrapper that grows to the height of its column and stacks its content.
+const FILL_COLUMN = "display:flex; flex-direction:column; flex:1 1 auto;";
+
 function render_work_order_summary(frm) {
 	// Issued / Received / Pending work orders, from the tree's Issue Employee IR and the casting
-	// Receives pinned to it. Worked out server-side on every load (tree_number.get_work_order_summary).
-	// Every refresh resets the dashboard, so a reply that lands after a newer refresh (or after the
-	// form moved to another tree) is dropped -- otherwise two quick reloads would show it twice.
+	// Receives pinned to it. Worked out server-side on every load (tree_number.get_work_order_summary)
+	// and drawn into the tree_number_summary HTML field, beside Posting Date ... Company Abbr.
+	let $wrapper = frm.fields_dict.tree_number_summary && frm.fields_dict.tree_number_summary.$wrapper;
+	if (!$wrapper) return;
+	// Cleared first so a tree opened after another never shows the previous tree's numbers, and a
+	// reply that lands after a newer refresh (or after the form moved to another tree) is dropped.
+	$wrapper.empty();
 	let token = (frm.__wo_summary_token = (frm.__wo_summary_token || 0) + 1);
 	let name = frm.doc.name;
 	frappe
@@ -246,30 +264,50 @@ function render_work_order_summary(frm) {
 			if (token !== frm.__wo_summary_token || frm.doc.name !== name) return;
 			let summary = r.message;
 			if (!summary) return;
+			let heading = `<label class="control-label">${__("Tree Number Summary")}</label>`;
 			if (!summary.issued) {
-				frm.dashboard.add_section(
-					`<p class="text-muted">${__("No work orders issued to this tree.")}</p>`,
-					__("Tree Number Summary")
+				$wrapper.html(
+					`${heading}<p class="text-muted">${__("No work orders issued to this tree.")}</p>`
 				);
 				return;
 			}
-			let pending_style = summary.pending > 0 ? ' style="color: var(--orange-600)"' : "";
-			let $section = $(`<div style="overflow-x:auto"><table class="table table-bordered table-sm">
-				<thead><tr>
-					<th class="text-right">${__("Issued")}</th>
-					<th class="text-right">${__("Received")}</th>
-					<th class="text-right">${__("Pending")}</th>
-					<th>${__("Work Orders")}</th>
-				</tr></thead>
-				<tbody><tr>
-					<td class="text-right">${cint(summary.issued)}</td>
-					<td class="text-right">${cint(summary.received)}</td>
-					<td class="text-right"${pending_style}><b>${cint(summary.pending)}</b></td>
-					<td><button class="btn btn-xs btn-default view-work-orders">${__("View")}</button></td>
-				</tr></tbody>
-			</table></div>`);
-			$section.find(".view-work-orders").on("click", () => work_order_dialog(summary));
-			frm.dashboard.add_section($section, __("Tree Number Summary"));
+			let pending_style = summary.pending > 0 ? " color: var(--orange-600);" : "";
+			// One row per figure, label on the left and value on the right. The table fills the
+			// whole column: full width, and full height down to the bottom of the section.
+			let view = `<button class="btn btn-xs btn-default view-work-orders">${__("View")}</button>`;
+			let rows = [
+				[__("Issued"), cint(summary.issued), ""],
+				[__("Received"), cint(summary.received), ""],
+				[__("Pending"), `<b>${cint(summary.pending)}</b>`, pending_style],
+				[__("Work Orders"), view, ""],
+			]
+				.map(([label, value, style]) => {
+					// Rows grow to fill the column, so centre each label and value in its row.
+					let cell = `vertical-align:middle;${style}`;
+					return `<tr><th style="vertical-align:middle">${label}</th><td class="text-right" style="${cell}">${value}</td></tr>`;
+				})
+				.join("");
+			let $summary = $(`<div style="${FILL_COLUMN}">${heading}
+				<div style="${FILL_COLUMN} overflow-x:auto">
+					<table class="table table-bordered table-sm"
+						style="width:100%; height:100%; flex:1; margin-bottom:0; white-space:nowrap">
+						<thead><tr>
+							<th style="vertical-align:middle">${__("Status")}</th>
+							<th class="text-right" style="vertical-align:middle">${__("Manufacturing Work Orders")}</th>
+						</tr></thead>
+						<tbody>${rows}</tbody>
+					</table>
+				</div></div>`);
+			$summary.find(".view-work-orders").on("click", () => work_order_dialog(summary));
+			$wrapper.empty().append($summary);
+			// The section's columns already stretch to the same height (.section-body is a flex
+			// row), but the column's own wrappers are only as tall as their content. Stretch this
+			// column's chain -- .form-column > form > the field's wrapper -- so the table above can
+			// fill it. The summary is the only field in its column, so nothing else moves.
+			let $column = $wrapper.closest(".form-column");
+			[$column, $column.children("form"), $wrapper].forEach(($el) =>
+				$el.css({ display: "flex", "flex-direction": "column", flex: "1 1 auto" })
+			);
 		});
 }
 
@@ -293,7 +331,7 @@ function work_order_dialog(summary) {
 					<td><span class="indicator-pill ${color}">${__(d.status)}</span></td>
 					<td>${link("Employee IR", d.receive_eir)}</td>
 					<td>${d.received_on ? esc(frappe.datetime.str_to_user(d.received_on)) : ""}</td>
-					<td class="text-right">${d.receive_eir ? format_number(d.received_gross_wt) : ""}</td>
+					<td class="text-right">${d.receive_eir ? format_number(d.received_gross_wt_with_finding) : ""}</td>
 				</tr>`;
 			})
 			.join("");
@@ -304,7 +342,7 @@ function work_order_dialog(summary) {
 				<th>${__("Status")}</th>
 				<th>${__("Receive Employee IR")}</th>
 				<th>${__("Received On")}</th>
-				<th class="text-right">${__("Received Gross Wt")}</th>
+				<th class="text-right">${__("Receive Gross Wt + Finding")}</th>
 			</tr></thead>
 			<tbody>${body}</tbody>
 		</table></div>`;
