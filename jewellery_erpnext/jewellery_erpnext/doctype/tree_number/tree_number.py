@@ -265,7 +265,7 @@ def build_work_order_summary(issued_rows, receive_rows):
 
 	``issued_rows``: dicts with ``manufacturing_work_order``, ``item_code``.
 	``receive_rows``: dicts with ``manufacturing_work_order``, ``receive_eir``, ``received_on``,
-	``received_gross_wt``.
+	``received_gross_wt_with_finding``.
 	A work order is counted once however many rows name it. A receive for a work order that is not
 	on the Issue is ignored -- the tree's counts can never add up to more than it issued.
 	"""
@@ -295,8 +295,9 @@ def build_work_order_summary(issued_rows, receive_rows):
 				"receive_eir": receive.get("receive_eir"),
 				"received_on": receive.get("received_on"),
 				# The Issue side carries no weight (a casting Issue goes out as wax), so the only
-				# gross weight there is to show is what came back.
-				"received_gross_wt": receive.get("received_gross_wt"),
+				# gross weight there is to show is what came back -- findings repacked out of the
+				# tree on the Receive (finding_wt1 / finding_wt2) included.
+				"received_gross_wt_with_finding": receive.get("received_gross_wt_with_finding"),
 			}
 		)
 	# Pending first: that is the list the user opens the dialog for.
@@ -346,10 +347,17 @@ def _tree_receive_rows(tree_name, operation, mwos):
 		return []
 	# Driven by the issued work orders so it can use manufacturing_work_order_index;
 	# Employee IR Operation.tree_number has no index.
+	# Receive Gross Wt + Finding is summed from its parts rather than read from the stored
+	# received_gross_wt_with_finding, so a Receive submitted before that field existed shows the
+	# same total. Same formula as precision.received_gross_wt_with_finding.
 	return frappe.db.sql(
 		"""
 		SELECT eiro.manufacturing_work_order, eir.name AS receive_eir, eir.date_time AS received_on,
-			eiro.received_gross_wt
+			ROUND(
+				IFNULL(eiro.received_gross_wt, 0) + IFNULL(eiro.finding_wt1, 0)
+				+ IFNULL(eiro.finding_wt2, 0),
+				3
+			) AS received_gross_wt_with_finding
 		FROM `tabEmployee IR Operation` eiro
 		JOIN `tabEmployee IR` eir ON eir.name = eiro.parent
 		WHERE eiro.manufacturing_work_order IN %(mwos)s

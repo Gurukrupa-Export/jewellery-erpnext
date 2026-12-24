@@ -340,10 +340,23 @@ def _namespace_problem(rule, all_rows):
 			f"independent counters can mint the same name"
 		)
 
-	floor = _max_existing_suffix(prefix.split(".")[0])
-	if frappe.utils.cint(rule.get("counter")) < floor:
+	from jewellery_erpnext.jewellery_erpnext.lock_order import (
+		naming_rules_count_in_series,
+	)
+
+	if naming_rules_count_in_series():
+		# frappe >= 16.68 counts per RESOLVED prefix (one row per year), so the floor is the
+		# highest name under that same resolved prefix, not under every year of the stem.
+		stem = _resolved_prefix(prefix)
+		if not stem:
+			return f"prefix {prefix!r} cannot be resolved to its naming counter"
+	else:
+		stem = prefix.split(".")[0]
+	floor = _max_existing_suffix(stem)
+	counter = effective_rule_counter(rule)
+	if counter < floor:
 		return (
-			f"counter={rule.get('counter')} is behind the highest existing name "
+			f"counter={counter} is behind the highest existing name "
 			f"({floor}) for prefix {prefix!r} — would re-issue used names"
 		)
 	return None
@@ -556,6 +569,59 @@ def _max_existing_suffix(stem):
 		(stem + "%",),
 	)
 	return int(row[0][0] or 0)
+
+
+def _resolved_prefix(prefix):
+	"""``prefix`` resolved for today (``KGJPL-SE-MF-.YY.-`` -> ``KGJPL-SE-MF-26-``): the
+	``tabSeries`` key frappe >= 16.68 counts a rule's names under. Shard prefixes use only
+	date parts, so no document is needed. ``None`` when it cannot be resolved."""
+	from frappe.model.naming import parse_naming_series
+
+	try:
+		return parse_naming_series((prefix or "").strip()) or None
+	except Exception:
+		return None
+
+
+def effective_rule_counter(rule):
+	"""The count a rule's next name continues from, wherever the installed frappe keeps it.
+
+	Before frappe 16.68: the rule's own ``counter`` field. From 16.68 (see
+	``lock_order.naming_rules_count_in_series``): the ``tabSeries`` row of the rule's prefix
+	resolved for today; the ``counter`` field is frozen there and no longer drives naming.
+	"""
+	from jewellery_erpnext.jewellery_erpnext.lock_order import (
+		naming_rules_count_in_series,
+	)
+
+	if not naming_rules_count_in_series():
+		return frappe.utils.cint(rule.get("counter"))
+	key = _resolved_prefix(rule.get("prefix"))
+	if not key:
+		return 0
+	row = frappe.db.sql("SELECT `current` FROM `tabSeries` WHERE name = %s", (key,))
+	return frappe.utils.cint(row[0][0]) if row else 0
+
+
+def _seed_rule_series(prefix):
+	"""frappe >= 16.68 only: move a new rule's ``tabSeries`` row up to the highest name
+	already issued under its resolved prefix, forward only, with frappe's own
+	``seed_naming_rule_series.raise_series``. Before 16.68 the ``counter`` written on the rule
+	does this, and the row is left alone."""
+	from jewellery_erpnext.jewellery_erpnext.lock_order import (
+		naming_rules_count_in_series,
+	)
+
+	if not naming_rules_count_in_series():
+		return
+	key = _resolved_prefix(prefix)
+	if not key:
+		return
+	floor = _max_existing_suffix(key)
+	if floor:
+		from frappe.patches.v16_0.seed_naming_rule_series import raise_series
+
+		raise_series(key, floor)
 
 
 def _historical_counts():
@@ -869,6 +935,8 @@ def shard(company=None, confirm=False, all_types=True):
 			}
 		)
 		doc.insert(ignore_permissions=True)
+		# frappe >= 16.68 counts in tabSeries, not in `counter`: seed that row too.
+		_seed_rule_series(p["prefix"])
 		# Record the full identity, not just the name, so a later re-enable can PROVE the
 		# rule still represents this (company, type, prefix) rather than infer it.
 		created_entries.append(
@@ -1134,6 +1202,8 @@ def ensure_rules_for_type(setype, company=None):
 				}
 			)
 			doc.insert(ignore_permissions=True)
+			# frappe >= 16.68 counts in tabSeries, not in `counter`: seed that row too.
+			_seed_rule_series(p["prefix"])
 			# Record the FULL identity, exactly as shard() does. Recording a bare name here
 			# gave hook-created rules strictly weaker drift protection than shard-created
 			# ones: _validate_recorded_rule falls into its legacy branch and cannot prove the
