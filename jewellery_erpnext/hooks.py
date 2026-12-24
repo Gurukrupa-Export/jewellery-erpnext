@@ -89,6 +89,7 @@ doctype_js = {
 }
 
 doctype_list_js = {
+	"Sales Order": "public/js/doctype_list/sales_order_list.js",
 	"Payment Entry": "public/js/doctype_list/payment_entry_list.js",
 }
 
