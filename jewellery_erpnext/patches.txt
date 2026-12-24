@@ -178,3 +178,4 @@ jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-17
 jewellery_erpnext.patches.set_stock_reconciliation_purity_difference #2026-12-18 Pure Positive / Negative Qty on existing Purity-wise Difference rows
 jewellery_erpnext.patches.set_stock_comparison_physical_difference #2026-12-18 Stock Comparison difference = physical - Stock Reconciliation, pure weight truncated
 jewellery_erpnext.patches.backfill_eir_received_gross_wt_with_finding #2026-12-22 Employee IR Operation: Receive Gross Wt + Finding filled on rows saved before the field existed
+jewellery_erpnext.patches.renumber_stock_comparison_rows #2026-12-21 Stock Comparison rows numbered 1..n again (dropped rows left gaps: 4, 17, 21, 23)
