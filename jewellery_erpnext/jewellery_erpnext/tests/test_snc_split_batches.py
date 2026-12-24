@@ -664,3 +664,188 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			# 2 g in store + 3 g lent cannot cover 5 g + 1 g.
 			self._settle_with_lender(3.0)
 		self.assertFalse(snc.trigger_make_receive.called)
+
+
+class TestSNCSplitReceive(IntegrationTestCase):
+	"""Create SNC returns borrowed gold to each store warehouse in the qty its replacement was
+	drawn from there: 14.900 of customer finding settled by regular gold taken as Model Making
+	5.000 + Central 9.900 ends as Model Making 5.000 + Central 9.900.
+
+	The Make Receive keeps ONE line per row (out of the work-order warehouse, into the largest
+	share's warehouse) and a store-to-store transfer moves the other shares on. Two receive
+	lines of one row out of a fully reserved work-order warehouse can be refused by ERPNext's
+	reserved-stock check, which reads the balance it stored after the first line."""
+
+	def setUp(self):
+		self.stack = ExitStack()
+		self.addCleanup(self.stack.close)
+		self.stack.enter_context(
+			patch.object(frappe, "get_system_settings", side_effect=_settings)
+		)
+
+	@staticmethod
+	def _row(qty=14.9):
+		return {
+			"item_code": "F-G-22KT-91.75-Y",
+			"batch_no": "CUST-B1",
+			"qty": qty,
+			"custom_pure_qty": flt(qty * 0.9175, 3),
+			"s_warehouse": "Waxing WO - T",
+			"stock_reservation_entry": "SRE-1",
+			"stock_reservation_entry_detail": None,
+			"inventory_type": "Customer Goods",
+			"batch_customer": "CUST-1",
+		}
+
+	@staticmethod
+	def _split_source():
+		return {
+			"batch_no": "REG-B1",
+			"warehouse": MODEL_RM,
+			"qty": 14.9,
+			"sources": [
+				{"batch_no": "REG-B1", "warehouse": MODEL_RM, "qty": 5.0},
+				{"batch_no": "REG-B1", "warehouse": RM, "qty": 9.9},
+			],
+		}
+
+	# ---- the Make Receive: one line per row ----------------------------------------
+
+	def test_split_row_is_received_as_one_line_into_the_largest_share(self):
+		item = snc._receive_item(self._row(), self._split_source(), False)
+		self.assertEqual(item["t_warehouse"], RM)
+		self.assertEqual(item["qty"], 14.9)
+		self.assertNotIn("t_warehouse_parts", item)
+
+	def test_equal_shares_land_in_the_first_warehouse(self):
+		source = self._split_source()
+		source["sources"] = [
+			{"batch_no": "REG-B1", "warehouse": MODEL_RM, "qty": 5.0},
+			{"batch_no": "REG-B2", "warehouse": RM, "qty": 5.0},
+		]
+		item = snc._receive_item(self._row(10.0), source, False)
+		self.assertEqual(item["t_warehouse"], MODEL_RM)
+
+	def test_unsplit_rows_land_in_their_source_warehouse_as_before(self):
+		one_warehouse = {
+			"batch_no": "REG-B1",
+			"warehouse": RM,
+			"qty": 14.9,
+			"sources": [
+				{"batch_no": "REG-B1", "qty": 5.0},
+				{"batch_no": "REG-B2", "qty": 9.9},
+			],
+		}
+		single_batch = {"batch_no": "REG-B1", "warehouse": RM, "qty": 14.9}
+		for source in (one_warehouse, single_batch):
+			self.assertEqual(
+				snc._receive_item(self._row(), source, False),
+				dict(self._row(), t_warehouse=RM),
+			)
+
+	def test_conversion_row_lands_in_its_source_warehouse(self):
+		# Its mirror leg consumes the borrowed batch there and splits the owner's item back.
+		item = snc._receive_item(self._row(), self._split_source(), True)
+		self.assertEqual(item, dict(self._row(), t_warehouse=MODEL_RM))
+		self.assertEqual(
+			snc._rebalance_moves([(self._row(), self._split_source(), True)]), []
+		)
+
+	# ---- the store-to-store moves -----------------------------------------------------
+
+	def test_rebalance_moves_the_other_share_on(self):
+		moves = snc._rebalance_moves([(self._row(), self._split_source(), False)])
+		self.assertEqual(len(moves), 1)
+		move = moves[0]
+		self.assertEqual(
+			(move["s_warehouse"], move["t_warehouse"], move["qty"]), (RM, MODEL_RM, 5.0)
+		)
+		# The borrowed batch itself, with its own ownership -- not the owner's replacement.
+		self.assertEqual(move["batch_no"], "CUST-B1")
+		self.assertEqual(move["inventory_type"], "Customer Goods")
+		self.assertEqual(move["customer"], "CUST-1")
+		self.assertEqual(
+			move["custom_pure_qty"], flt(flt(14.9 * 0.9175, 3) * 5.0 / 14.9, 3)
+		)
+
+	def test_each_warehouse_ends_with_what_it_gave(self):
+		row, source = self._row(), self._split_source()
+		landing = snc._receive_item(row, source, False)["t_warehouse"]
+		ends = {landing: row["qty"]}
+		for move in snc._rebalance_moves([(row, source, False)]):
+			ends[move["s_warehouse"]] = flt(ends[move["s_warehouse"]] - move["qty"], 3)
+			ends[move["t_warehouse"]] = flt(
+				ends.get(move["t_warehouse"], 0) + move["qty"], 3
+			)
+		transferred = {}
+		for _batch, qty, _pure, warehouse in snc._split_pure_qty(
+			source["sources"], row["custom_pure_qty"]
+		):
+			transferred[warehouse] = flt(transferred.get(warehouse, 0) + qty, 3)
+		self.assertEqual(ends, transferred)
+		self.assertEqual(ends, {MODEL_RM: 5.0, RM: 9.9})
+
+	def test_three_warehouses_make_two_moves(self):
+		source = self._split_source()
+		source["sources"] = [
+			{"batch_no": "REG-B1", "warehouse": RM, "qty": 8.0},
+			{"batch_no": "REG-B2", "warehouse": MODEL_RM, "qty": 4.9},
+			{"batch_no": "REG-B3", "warehouse": POLISH_RM, "qty": 2.0},
+		]
+		moves = snc._rebalance_moves([(self._row(), source, False)])
+		self.assertEqual(
+			[(m["s_warehouse"], m["t_warehouse"], m["qty"]) for m in moves],
+			[(RM, MODEL_RM, 4.9), (RM, POLISH_RM, 2.0)],
+		)
+
+	def test_unsplit_rows_make_no_moves(self):
+		single = {"batch_no": "REG-B1", "warehouse": RM, "qty": 14.9}
+		self.assertEqual(snc._rebalance_moves([(self._row(), single, False)]), [])
+
+	def test_no_moves_create_no_entry(self):
+		with patch.object(snc.frappe, "new_doc") as new_doc:
+			self.assertIsNone(snc._create_rebalance_transfer(frappe._dict(), None, []))
+		new_doc.assert_not_called()
+
+	def test_rebalance_entry_is_a_direct_store_transfer(self):
+		# A real, unsaved Stock Entry: only insert/submit are kept off the database.
+		se = frappe.new_doc("Stock Entry")
+		se.insert = lambda **kwargs: None
+		se.name = "STE-REBALANCE"
+		moves = snc._rebalance_moves([(self._row(), self._split_source(), False)])
+		with (
+			patch.object(snc.frappe, "new_doc", return_value=se),
+			patch.object(snc, "_submit_consuming_stock_entry") as submit,
+		):
+			name = snc._create_rebalance_transfer(
+				frappe._dict(name="MWO-1", company="Test Co"),
+				frappe._dict(branch="BR-1"),
+				moves,
+			)
+		self.assertEqual(name, "STE-REBALANCE")
+		submit.assert_called_once_with(se)
+		self.assertEqual(se.stock_entry_type, "Material Transfer")
+		self.assertEqual((se.add_to_transit, se.auto_created), (0, 1))
+		self.assertEqual((se.from_warehouse, se.to_warehouse), (RM, MODEL_RM))
+		self.assertEqual(len(se.items), 1)
+		line = se.items[0]
+		self.assertEqual(
+			(
+				line.batch_no,
+				line.qty,
+				line.s_warehouse,
+				line.t_warehouse,
+				line.customer,
+			),
+			("CUST-B1", 5.0, RM, MODEL_RM, "CUST-1"),
+		)
+		# Store-to-store only: no operation is stamped, so no MOP Log / reservation bridge.
+		self.assertFalse(line.get("manufacturing_operation"))
+
+	def test_request_id_is_unchanged_for_a_whole_receive(self):
+		mwo = frappe._dict(name="MWO-1")
+		item = snc._receive_item(self._row(), self._split_source(), False)
+		self.assertEqual(
+			snc._snc_request_id(mwo, RM, [item]),
+			snc._snc_request_id(mwo, RM, [dict(self._row(), t_warehouse=RM)]),
+		)
