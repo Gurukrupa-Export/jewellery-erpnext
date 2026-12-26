@@ -8,7 +8,8 @@ Department ticks ``custom_enable_loss_booking_for_diamond_gemstone``) opens a di
 operation's diamond and gemstone balance. ``book_loss`` books the filled rows in that one
 request, so either everything below happens or nothing does:
 
-1. **Stock.** One "Process Loss" (Repack) Stock Entry per employee: the stone leaves the
+1. **Stock.** One "Process Loss" (Repack) Stock Entry per employee and Loss Type, both on its
+   header (``employee``, ``custom_loss_type``): the stone leaves the
    reservation's warehouse and comes back as its loss variant -- the Manufacturer's Variant
    Loss Table maps (variant, Loss Type) to the template, e.g. D + Burn -> DB, D + CVD
    Rejection -> DCVR -- in the department warehouse whose Warehouse Type the Loss Type names
@@ -42,6 +43,10 @@ LOSS_VARIANTS = ("D", "G")
 # An operation in one of these no longer holds its material: Finished / Revert handed the
 # balance on, Hold is the Parent Manufacturing Order's hold.
 CLOSED_STATUSES = ("Finished", "Revert", "Hold")
+# Loss is booked only on an operation in one of these. Cancel is judged by CLOSED_STATUSES
+# instead: a loss booked while WIP stays cancellable after the operation goes to QC, since
+# its balance is still on it.
+BOOKABLE_STATUSES = ("Not Started", "WIP")
 # How the dialog's table reads in messages from the shared reservation helpers.
 TABLE_LABEL = "Loss Details"
 QTY_PRECISION = 3
@@ -90,11 +95,11 @@ def get_operation_block_reason(mop):
 		return _(
 			"Loss booking for diamond / gemstone is not enabled for department {0}."
 		).format(mop.department or _("(none)"))
-	if mop.status in CLOSED_STATUSES:
+	if mop.status not in BOOKABLE_STATUSES:
 		return _(
-			"Manufacturing Operation {0} is {1}. Loss can only be booked on an operation that "
-			"still holds the material."
-		).format(mop.name, mop.status)
+			"Manufacturing Operation {0} is {1}. Loss can be booked only on a Not Started or "
+			"WIP operation."
+		).format(mop.name, mop.status or _("(no status)"))
 	if not mop.manufacturing_work_order:
 		return _("Manufacturing Operation {0} has no Manufacturing Work Order.").format(
 			mop.name
@@ -381,6 +386,9 @@ def validate_loss_rows(rows, balance, allowed_employees, blocked_variants, loss_
 					"{0}: {1} batch {2} has no PCS left on this operation, so Loss PCS must be 0."
 				).format(label, row.item_code, row.batch_no)
 			)
+		problem = get_pcs_qty_mismatch(label, row, bal, qty, pcs)
+		if problem:
+			problems.append(problem)
 
 		if not row.employee:
 			problems.append(_("{0}: Employee is required.").format(label))
@@ -394,6 +402,49 @@ def validate_loss_rows(rows, balance, allowed_employees, blocked_variants, loss_
 
 	if problems:
 		frappe.throw("<br>".join(problems), title=_("Loss Booking"))
+
+
+def get_pcs_qty_mismatch(label, row, bal, qty, pcs):
+	"""Pcs and qty go together: all of the batch's qty with all its pcs, or part of each.
+
+	All the qty with fewer pcs would leave stones on the count with no weight; all the pcs
+	with part of the qty, weight with no stones. Only judged when both are within the
+	balance and the batch has pcs; those cases are reported above.
+	"""
+	if (
+		bal.available_pcs <= 0
+		or bal.available_qty <= TOLERANCE
+		or qty <= 0
+		or qty > bal.available_qty + TOLERANCE
+		or pcs < 1
+		or pcs > bal.available_pcs
+	):
+		return None
+	full_qty = qty >= bal.available_qty - TOLERANCE
+	full_pcs = pcs == bal.available_pcs
+	if full_qty and not full_pcs:
+		return _(
+			"{0}: booking all {1} of {2} batch {3} must book all {4} PCS (entered {5})."
+		).format(
+			label,
+			bal.available_qty,
+			row.item_code,
+			row.batch_no,
+			bal.available_pcs,
+			pcs,
+		)
+	if full_pcs and not full_qty:
+		return _(
+			"{0}: booking all {1} PCS of {2} batch {3} must book all {4} qty (entered {5})."
+		).format(
+			label,
+			bal.available_pcs,
+			row.item_code,
+			row.batch_no,
+			bal.available_qty,
+			qty,
+		)
+	return None
 
 
 def validate_no_wastage(rows):
@@ -621,15 +672,18 @@ def recheck_balance(manufacturing_operation, pending):
 # ---------------------------------------------------------------------------
 
 
-def group_by_employee(pending):
-	"""``[(employee, [entries])]`` in first-seen order, entries kept in lock order."""
+def group_by_employee_and_loss_type(pending):
+	"""``[((employee, loss_type), [entries])]`` in first-seen order, entries kept in lock order.
+
+	One Stock Entry per group, so its header carries a single employee and Loss Type.
+	"""
 	groups = {}
 	for entry in pending:
-		groups.setdefault(entry.row.employee, []).append(entry)
+		groups.setdefault((entry.row.employee, entry.row.loss_type), []).append(entry)
 	return list(groups.items())
 
 
-def build_loss_stock_entry(mop, employee, entries):
+def build_loss_stock_entry(mop, employee, loss_type, entries):
 	"""One Process Loss Repack: each stone out of its reservation's warehouse, followed by its
 	loss variant into the target warehouse (consume, produce pairs for ``loss_valuation``)."""
 	from jewellery_erpnext.jewellery_erpnext.customization.utils.row_ownership import (
@@ -650,12 +704,10 @@ def build_loss_stock_entry(mop, employee, entries):
 	se.department = mop.department
 	se.to_department = mop.department
 	se.employee = employee
+	se.custom_loss_type = loss_type
 	se.remarks = _(
 		"Diamond / gemstone loss booked on Manufacturing Operation {0} ({1})."
-	).format(
-		mop.name,
-		", ".join(dict.fromkeys(entry.row.loss_type for entry in entries)),
-	)
+	).format(mop.name, loss_type)
 
 	for entry in entries:
 		row = entry.row
@@ -734,12 +786,12 @@ def book(mop, rows):
 	# Insert every entry first: the reservations are stamped with the entry's name, and are
 	# then reduced across all entries in one canonical lock order.
 	entries = []
-	for employee, group in group_by_employee(pending):
+	for (employee, loss_type), group in group_by_employee_and_loss_type(pending):
 		for entry in group:
 			entry.loss_item = resolve_loss_item(
 				mop.company, mop.manufacturer, entry.row
 			)
-		se = build_loss_stock_entry(mop, employee, group)
+		se = build_loss_stock_entry(mop, employee, loss_type, group)
 		se.flags.ignore_permissions = True
 		# The MOP Log rows are written below. Should a site add "Process Loss" to the MOP
 		# Settings reservation list, the generic bridge would also reserve the rows and log

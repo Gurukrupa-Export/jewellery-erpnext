@@ -155,6 +155,51 @@ class TestValidateLossRows(_NoDB):
 	def test_fractional_pcs_refused(self):
 		self.assertThrows(lambda: self._validate([_row(pcs=1.5)]), "whole number")
 
+	# Pcs and qty go together (B-D1 holds 0.300 / 10 pcs).
+
+	def test_all_qty_with_fewer_pcs_refused(self):
+		self.assertThrows(
+			lambda: self._validate([_row(qty=0.300, pcs=9)]),
+			"booking all 0.3 of",
+			"must book all 10 PCS (entered 9)",
+		)
+
+	def test_all_pcs_with_part_of_the_qty_refused(self):
+		self.assertThrows(
+			lambda: self._validate([_row(qty=0.2, pcs=10)]),
+			"booking all 10 PCS of",
+			"must book all 0.3 qty (entered 0.2)",
+		)
+
+	def test_part_qty_with_part_pcs_passes(self):
+		self._validate([_row(qty=0.2, pcs=7)])
+
+	def test_all_qty_with_all_pcs_passes(self):
+		self._validate([_row(qty=0.300, pcs=10)])
+
+	def test_all_qty_within_tolerance_counts_as_all(self):
+		self.assertThrows(
+			lambda: self._validate([_row(qty=0.29995, pcs=9)]), "must book all 10 PCS"
+		)
+
+	def test_gemstone_follows_the_same_rule(self):
+		self.assertThrows(
+			lambda: self._validate([_row(1, GEMSTONE, "B-G1", qty=1.25, pcs=3)]),
+			"must book all 4 PCS (entered 3)",
+		)
+		self.assertThrows(
+			lambda: self._validate([_row(1, GEMSTONE, "B-G1", qty=1.0, pcs=4)]),
+			"must book all 1.25 qty (entered 1.0)",
+		)
+
+	def test_batch_without_pcs_is_judged_on_qty_alone(self):
+		self._validate([_row(batch_no="B-D0", qty=0.05, pcs=0)])
+
+	def test_pcs_over_available_reports_once(self):
+		message = self.assertThrows(lambda: self._validate([_row(qty=0.300, pcs=11)]))
+		self.assertIn("exceeds the available PCS", message)
+		self.assertNotIn("must book all", message)
+
 	def test_loss_type_required(self):
 		self.assertThrows(
 			lambda: self._validate([_row(loss_type=None)]), "Loss Type is required"
@@ -276,23 +321,53 @@ class TestOperationBlockReason(_NoDB):
 	def test_department_not_enabled(self):
 		self.assertIn("not enabled", self._reason(enabled=False))
 
-	def test_finished_operation(self):
-		for status in ("Finished", "Revert", "Hold"):
-			self.assertIn(status, self._reason(status=status))
+	def test_not_started_and_wip_can_book(self):
+		for status in ("Not Started", "WIP"):
+			self.assertIsNone(self._reason(status=status), status)
+
+	def test_every_other_status_refused(self):
+		for status in (
+			"On Hold",
+			"QC Pending",
+			"QC Completed",
+			"Finished",
+			"Revert",
+			"Hold",
+		):
+			reason = self._reason(status=status)
+			self.assertIsNotNone(reason, status)
+			self.assertIn(status, reason)
+			self.assertIn("Not Started or WIP", reason)
+
+	def test_blank_status_refused(self):
+		self.assertIsNotNone(self._reason(status=None))
 
 	def test_not_the_current_operation(self):
 		self.assertIn("not the current operation", self._reason(current="MOP-2"))
 
 
-class TestGroupByEmployee(_NoDB):
+class TestGroupByEmployeeAndLossType(_NoDB):
 	def test_one_group_per_employee_in_first_seen_order(self):
 		entries = [
 			frappe._dict(row=_row(1, employee=EMP_B)),
 			frappe._dict(row=_row(2, employee=EMP_A)),
 			frappe._dict(row=_row(3, employee=EMP_B)),
 		]
-		groups = mlb.group_by_employee(entries)
-		self.assertEqual([g[0] for g in groups], [EMP_B, EMP_A])
+		groups = mlb.group_by_employee_and_loss_type(entries)
+		self.assertEqual([g[0] for g in groups], [(EMP_B, "Burn"), (EMP_A, "Burn")])
+		self.assertEqual([e.row.idx for e in groups[0][1]], [1, 3])
+
+	def test_one_employee_two_loss_types_makes_two_groups(self):
+		# The entry header holds one Loss Type, so Burn and CVD Rejection split.
+		entries = [
+			frappe._dict(row=_row(1, loss_type="Burn")),
+			frappe._dict(row=_row(2, GEMSTONE, "B-G1", loss_type="CVD Rejection")),
+			frappe._dict(row=_row(3, batch_no="B-D0", loss_type="Burn")),
+		]
+		groups = mlb.group_by_employee_and_loss_type(entries)
+		self.assertEqual(
+			[g[0] for g in groups], [(EMP_A, "Burn"), (EMP_A, "CVD Rejection")]
+		)
 		self.assertEqual([e.row.idx for e in groups[0][1]], [1, 3])
 
 
@@ -342,7 +417,7 @@ class TestBuildLossStockEntry(_NoDB):
 				return_value=("Regular Stock", customer),
 			),
 		):
-			return mlb.build_loss_stock_entry(mop, EMP_A, entries)
+			return mlb.build_loss_stock_entry(mop, EMP_A, rows[0].loss_type, entries)
 
 	def test_header(self):
 		se = self._build([_row()])
@@ -350,6 +425,7 @@ class TestBuildLossStockEntry(_NoDB):
 		self.assertEqual(se.purpose, "Repack")
 		self.assertEqual(se.auto_created, 1)
 		self.assertEqual(se.employee, EMP_A)
+		self.assertEqual(se.custom_loss_type, "Burn")
 		self.assertEqual(se.manufacturing_operation, "MOP-1")
 		self.assertEqual(se.manufacturing_work_order, "MWO-1")
 		self.assertEqual(se.department, "Diamond Setting - KGJPL")
@@ -571,7 +647,7 @@ class TestBookOrder(_NoDB):
 			frappe._dict(row=rows[1], qty=0.01, spent=False),
 		]
 
-		def build(_mop, employee, group):
+		def build(_mop, employee, loss_type, group):
 			se = MagicMock()
 			se.name = f"STE-{employee[-3:]}"
 			se.insert.side_effect = lambda: events.append(("insert", se.name))
@@ -770,6 +846,11 @@ class TestGuardLossEntryCancel(_NoDB):
 
 	def test_current_operation_cancels_and_flags_the_entry(self):
 		doc = self._guard()
+		self.assertTrue(doc.flags[mlb.LOSS_ENTRY_FLAG])
+
+	def test_qc_pending_current_operation_still_cancels(self):
+		# Booked while WIP, then sent to QC: the balance is still on the operation.
+		doc = self._guard(status="QC Pending")
 		self.assertTrue(doc.flags[mlb.LOSS_ENTRY_FLAG])
 
 	def test_finished_operation_refused(self):
