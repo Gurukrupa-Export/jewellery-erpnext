@@ -20,6 +20,8 @@
   "transfer_type",
   "section_break_h51le",
   "receive_against",
+  "column_break_remarks",
+  "remarks",
   "section_break_swvwl",
   "previous_department",
   "next_department",
@@ -110,6 +112,15 @@
    "fieldtype": "Link",
    "label": "Receive Against",
    "options": "Department IR"
+  },
+  {
+   "fieldname": "column_break_remarks",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "remarks",
+   "fieldtype": "Small Text",
+   "label": "Remarks"
   },
   {
    "fieldname": "company",
@@ -233,7 +244,7 @@
    "link_fieldname": "department_ir"
   }
  ],
- "modified": "2026-11-05 12:00:00.000000",
+ "modified": "2026-12-26 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Department IR",
