@@ -49,6 +49,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events im
 from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events import (
 	se_utils,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events import (
+	draft_stock_entry_guard as draft_guard,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events import mwo_mop_link
 from jewellery_erpnext.jewellery_erpnext.doc_events import stock_entry as se_events
 from jewellery_erpnext.jewellery_erpnext.doc_events.mwo_mop_link import MWOMOPLinkError
@@ -170,80 +173,82 @@ class _StockEntryTestCase(IntegrationTestCase):
 
 # -------------------------------------------------------------------------- validate_ir
 class TestValidateIr(_StockEntryTestCase):
-	def _run(self, se, dept_rows=(), emp_rows=()):
-		def _get_all(doctype, **kwargs):
-			if doctype == "Department IR Operation":
-				return list(dept_rows)
-			if doctype == "Employee IR Operation":
-				return list(emp_rows)
-			return []
-
-		with patch.object(se_events.frappe, "get_all", side_effect=_get_all) as get_all:
-			raised, throw = _capture_throw(se_events.validate_ir, se)
-		return get_all, throw, raised
+	"""The rule against real rows: test_current_operation_guard.TestDraftStockEntryBlocks."""
 
 	def _se(self, **extra):
 		defaults = {
 			"auto_created": 0,
 			"stock_entry_type": "Material Transfer (WORK ORDER)",
 			"manufacturing_work_order": "MWO-1",
+			"items": [],
 		}
 		defaults.update(extra)
 		return _Doc(**defaults)
 
-	def test_draft_department_ir_throws(self):
-		get_all, throw, raised = self._run(self._se(), dept_rows=[{"parent": "IR-1"}])
+	def _run(self, se, dept_rows=(), emp_rows=(), mops=None):
+		def _sql(query, values, as_dict=False):
+			self.queries.append((query, values))
+			rows = dept_rows if "tabDepartment IR" in query else emp_rows
+			return [
+				frappe._dict(
+					name=n,
+					owner="u@example.com",
+					creation=None,
+					manufacturing_work_order="MWO-1",
+				)
+				for n in rows
+			]
+
+		self.queries = []
+		with (
+			patch.object(draft_guard.frappe.db, "sql", side_effect=_sql),
+			patch.object(
+				draft_guard,
+				"bulk_map",
+				return_value={
+					k: frappe._dict(manufacturing_work_order=v)
+					for k, v in (mops or {}).items()
+				},
+			),
+		):
+			return _capture_throw(se_events.validate_ir, se)
+
+	def test_draft_irs_of_both_kinds_are_named(self):
+		raised, throw = self._run(self._se(), dept_rows=["DIR-1"], emp_rows=["EIR-1"])
 		self.assertTrue(raised)
-		msg = throw.call_args[0][0]
-		self.assertIn("MWO-1", msg)
-		self.assertIn("IR-1", msg)
+		for text in ("MWO-1", "DIR-1", "EIR-1"):
+			self.assertIn(text, throw.call_args[0][0])
 
-	def test_draft_employee_ir_throws(self):
-		get_all, throw, raised = self._run(self._se(), emp_rows=[{"parent": "IR-2"}])
+	def test_no_draft_passes_after_reading_both_kinds(self):
+		raised, _throw = self._run(self._se())
+		self.assertFalse(raised)
+		self.assertEqual(len(self.queries), 2)
+		for query, _values in self.queries:
+			self.assertIn("ir.docstatus = 0", query)
+
+	def test_app_made_entry_is_checked_too(self):
+		raised, _throw = self._run(self._se(auto_created=1), emp_rows=["EIR-1"])
 		self.assertTrue(raised)
-		msg = throw.call_args[0][0]
-		self.assertIn("MWO-1", msg)
-		self.assertIn("IR-2", msg)
 
-	def test_no_draft_rows_passes(self):
-		get_all, throw, raised = self._run(self._se())
-		self.assertFalse(raised)
-		# both Department and Employee lookups were issued
-		self.assertEqual(get_all.call_count, 2)
-
-	def test_queries_only_draft_ir(self):
-		# Non-draft IRs are excluded by the query filter, not inspected post-hoc:
-		# both lookups must carry docstatus=0.
-		get_all, _throw, raised = self._run(self._se())
-		self.assertFalse(raised)
-		self.assertEqual(get_all.call_count, 2)
-		for call in get_all.call_args_list:
-			self.assertEqual(call.kwargs["filters"]["docstatus"], 0)
-
-	def test_throws_on_any_returned_row_trusts_filter(self):
-		# The hook never re-inspects docstatus: draft-exclusion is entirely the
-		# query filter's job (asserted in test_queries_only_draft_ir). A row that
-		# slips past the filter blocks regardless of its docstatus.
-		_get_all, throw, raised = self._run(
-			self._se(), dept_rows=[{"parent": "IR-1", "docstatus": 1}]
+	def test_the_operation_alone_finds_the_work_order(self):
+		se = self._se(
+			manufacturing_work_order=None,
+			items=[_Row(manufacturing_operation="MOP-1")],
 		)
+		raised, _throw = self._run(se, emp_rows=["EIR-1"], mops={"MOP-1": "MWO-1"})
 		self.assertTrue(raised)
-		self.assertIn("IR-1", throw.call_args[0][0])
+		self.assertEqual(self.queries[0][1]["mwos"], ["MWO-1"])
 
-	def test_auto_created_skips_queries(self):
-		get_all, _throw, raised = self._run(self._se(auto_created=1))
-		self.assertFalse(raised)
-		get_all.assert_not_called()
-
-	def test_non_work_order_type_skips_queries(self):
-		get_all, _throw, raised = self._run(self._se(stock_entry_type="Material Issue"))
-		self.assertFalse(raised)
-		get_all.assert_not_called()
-
-	def test_missing_work_order_skips_queries(self):
-		get_all, _throw, raised = self._run(self._se(manufacturing_work_order=None))
-		self.assertFalse(raised)
-		get_all.assert_not_called()
+	def test_exempt_and_unrelated_entries_read_nothing(self):
+		for se in (
+			self._se(custom_eod_sync_source="MOP EOD Sync"),
+			self._se(auto_created=1, employee_ir="EIR-9"),
+			self._se(auto_created=1, department_ir="DIR-9"),
+			self._se(manufacturing_work_order=None),
+		):
+			raised, _throw = self._run(se, dept_rows=["DIR-1"], emp_rows=["EIR-1"])
+			self.assertFalse(raised)
+			self.assertEqual(self.queries, [])
 
 
 # -------------------------------------------------------------- validate_mop_is_current
@@ -4431,6 +4436,8 @@ class TestMwoMopLinkAgainstRealRows(IntegrationTestCase):
 		self.assertEqual(refs(self.mwo_a), (self.pmo, self.mop_a))
 		self.assertEqual(refs(stale), (self.pmo, None))
 		self.assertEqual(refs(child), (self.pmo, None))
+
+
 class TestPureQtyExcludedTypes(IntegrationTestCase):
 	"""``_pure_qty_excluded_types`` — the Customer Gold flag's only effect here.
 

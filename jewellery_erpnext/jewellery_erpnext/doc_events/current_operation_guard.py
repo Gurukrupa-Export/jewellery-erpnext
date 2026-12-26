@@ -40,6 +40,11 @@ cancel:
   Employee Issue draft blocks every new EIR and DIR on its work order until it is submitted,
   Discarded or Deleted; the document itself is excluded by name, drafts of other work orders
   never block, and the draft's age is irrelevant);
+* no draft Stock Entry is booked to one of the rows' operations (decision of 2026-12-22; Issue and
+  Receive alike, EOD sync drafts excepted -- see ``draft_stock_entry_guard``). The IR would finish
+  the operation under the draft, whose material then reaches no later operation. A plain read,
+  confirmed under the block; not part of the terminal re-check: a draft entry committed in those
+  moments is refused at its own submit instead;
 * cancels may only undo a transition whose effect is still the current state; an Employee Issue
   cancel is also refused while another submitted Employee Issue lists the same operation (legacy
   double issue: only the reviewed repair cancels those), and deletes only the open time log its
@@ -167,6 +172,10 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, escape_html, get_datetime
 
+from jewellery_erpnext.jewellery_erpnext.doc_events.draft_stock_entry_guard import (
+	outstanding_stock_entry_drafts,
+	stock_entry_draft_message,
+)
 from jewellery_erpnext.jewellery_erpnext.lock_order import (
 	lock_manufacturing_operations,
 	lock_work_orders,
@@ -286,7 +295,7 @@ class StaleOperationError(CurrentOperationError):
 
 
 class OutstandingDraftError(CurrentOperationError):
-	"""Another Employee Issue draft already holds the work order."""
+	"""Another Employee Issue draft holds the work order, or a draft Stock Entry its operation."""
 
 
 class AmbiguousOperationError(CurrentOperationError):
@@ -1183,6 +1192,46 @@ def _confirmed_drafts(drafts, mwos, rows):
 	return confirmed
 
 
+def _confirm_stock_entry_drafts(drafts):
+	"""The draft Stock Entry hits a current read does not disprove (locking paths only).
+
+	Same reasoning as :func:`_confirm_drafts`: the hits come from the snapshot, which can predate
+	the wait for the block, and an entry submitted or moved meanwhile must not refuse a valid
+	transaction. Re-read by primary key, ``SKIP LOCKED``; one being written right now is still a
+	draft until that commits, so it stays.
+	"""
+	try:
+		fresh = {
+			r.name: r
+			for r in frappe.db.sql(
+				"""
+				SELECT name, docstatus, manufacturing_operation
+				FROM `tabStock Entry`
+				WHERE name IN %(names)s
+				LOCK IN SHARE MODE SKIP LOCKED
+				""",
+				{"names": sorted(d.name for d in drafts)},
+				as_dict=True,
+			)
+		}
+	except (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
+		# SKIP LOCKED never waits; this is 1020 under snapshot isolation (mapped to a deadlock)
+		_busy(
+			_("Work order"),
+			sorted({d.manufacturing_work_order for d in drafts}),
+			plural=_("this document's work orders"),
+		)
+	return [
+		d
+		for d in drafts
+		if d.name not in fresh
+		or (
+			cint(fresh[d.name].docstatus) == 0
+			and fresh[d.name].manufacturing_operation == d.manufacturing_operation
+		)
+	]
+
+
 # ----------------------------------------------------------------------------------------------
 # rule evaluation
 # ----------------------------------------------------------------------------------------------
@@ -1694,6 +1743,13 @@ def _check(doc, phase, locking):
 	if locking and drafts:
 		drafts = _confirm_drafts(drafts, row_mwos)
 	problems += _draft_problems(drafts)
+
+	se_drafts = outstanding_stock_entry_drafts(mops)
+	if locking and se_drafts:
+		se_drafts = _confirm_stock_entry_drafts(se_drafts)
+	problems += [
+		(OutstandingDraftError, stock_entry_draft_message(d)) for d in se_drafts
+	]
 
 	if locking:
 		doc.flags[GUARDED_FLAG] = {
