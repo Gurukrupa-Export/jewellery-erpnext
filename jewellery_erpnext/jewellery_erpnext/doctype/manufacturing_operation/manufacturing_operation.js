@@ -131,8 +131,8 @@ frappe.ui.form.on("Manufacturing Operation", {
 		if (frm.is_new() || !frm.doc.department || !frm.doc.manufacturing_work_order) {
 			return;
 		}
-		// The closed statuses are decided by can_book_loss alone (CLOSED_STATUSES), so the
-		// list lives in one place.
+		// The statuses (Not Started / WIP) are decided by can_book_loss alone
+		// (BOOKABLE_STATUSES), so the list lives in one place.
 		frappe
 			.call({
 				method: MOP_LOSS_BOOKING_METHOD + ".can_book_loss",
@@ -385,8 +385,9 @@ const MOP_LOSS_BOOKING_METHOD =
 
 // "Book Loss of Diamond/Gemstone": lists the operation's diamond / gemstone balance, takes a
 // Loss Type, Loss Qty, Loss PCS and Employee per row, and books the filled rows as Process Loss
-// Stock Entries (one per employee), reducing the reservation and the operation's balance. The
-// server re-checks everything.
+// Stock Entries (one per employee and Loss Type, both shown on the entry), reducing the
+// reservation and the operation's balance. Pcs and qty go together: all of both, or part of
+// each. The server re-checks everything.
 function open_dg_loss_booking_dialog(frm) {
 	frappe
 		.call({
@@ -582,6 +583,32 @@ function open_dg_loss_booking_dialog(frm) {
 							problems.push(
 								__("{0}: no PCS are left on this batch, so Loss PCS must be 0.", [label])
 							);
+						}
+						// Pcs and qty go together: all of both, or part of each.
+						const avail_qty = flt(e.available_qty, 3);
+						const avail_pcs = cint(e.available_pcs);
+						if (avail_pcs > 0 && pcs >= 1 && pcs <= avail_pcs && qty <= avail_qty) {
+							const full_qty = qty >= avail_qty - 0.0001;
+							const full_pcs = pcs === avail_pcs;
+							if (full_qty && !full_pcs) {
+								problems.push(
+									__("{0}: booking all {1} must book all {2} PCS (entered {3}).", [
+										label,
+										avail_qty,
+										avail_pcs,
+										pcs,
+									])
+								);
+							} else if (full_pcs && !full_qty) {
+								problems.push(
+									__("{0}: booking all {1} PCS must book all {2} qty (entered {3}).", [
+										label,
+										avail_pcs,
+										avail_qty,
+										qty,
+									])
+								);
+							}
 						}
 						if (!e.employee) {
 							problems.push(__("{0}: select the Employee.", [label]));
