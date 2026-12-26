@@ -65,7 +65,10 @@ from frappe.utils import add_to_date, get_datetime
 from jewellery_erpnext.jewellery_erpnext.customization.submission_queue.submission_queue import (
 	CustomSubmissionQueue,
 )
-from jewellery_erpnext.jewellery_erpnext.doc_events import current_operation_guard
+from jewellery_erpnext.jewellery_erpnext.doc_events import (
+	current_operation_guard,
+	draft_stock_entry_guard,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
 	receive_naming,
 )
@@ -102,7 +105,6 @@ EOD_MESSAGE = "EOD sync is in progress"
 LOCKING_SQL = ("FOR UPDATE", "LOCK IN SHARE MODE", "NOWAIT", "SKIP LOCKED")
 
 
-
 def _planned_like_before_c01():
 	"""Force the Receive's C-01 plan to the three types every Receive pre-locked before C-01
 	(Material Transfer (WORK ORDER), Repack, Process Loss), for the lock-order tests."""
@@ -119,6 +121,7 @@ def _planned_like_before_c01():
 			)
 		),
 	)
+
 
 class _RecordingQueue:
 	"""Stands in for an RQ queue: the bench workers run the unpatched code."""
@@ -529,6 +532,188 @@ class TestOutstandingDraftBlocks(_GuardHarness):
 		)
 		fx.submit_ir(receive)
 		self.assertEqual(self.docstatus("Department IR", receive.name), 1)
+
+
+# ==============================================================================================
+# a draft Stock Entry on the operation blocks it too, and a draft IR blocks a Stock Entry
+# ==============================================================================================
+
+
+class TestDraftStockEntryBlocks(_GuardHarness):
+	"""Decision of 2026-12-22. Reproduced on the dummy site the same day: with a draft WORK ORDER
+	transfer open, a Department Issue, an Employee Issue and an Employee Receive all saved and
+	submitted, and the draft could then never be submitted (see draft_stock_entry_guard)."""
+
+	def draft_entry(self, mwo, mop, **values):
+		"""A draft Stock Entry row booked to ``mop``: the guard reads the header only."""
+		entry = frappe.new_doc("Stock Entry")
+		entry.update(
+			{
+				"stock_entry_type": "Material Transfer (WORK ORDER)",
+				"company": self.world.company,
+				"manufacturing_work_order": mwo,
+				"manufacturing_operation": mop,
+				"docstatus": 0,
+			}
+		)
+		entry.update(values)
+		entry.name = fx.next_name(self.world, "SE")
+		entry.db_insert()
+		return entry.name
+
+	def set_entry(self, name, **values):
+		frappe.db.set_value("Stock Entry", name, values, update_modified=False)
+
+	def unsaved_entry(self, mwo=None, mop=None, row_mop=None, **values):
+		entry = frappe.new_doc("Stock Entry")
+		entry.update(
+			{
+				"stock_entry_type": "Material Transfer (WORK ORDER)",
+				"manufacturing_work_order": mwo,
+				"manufacturing_operation": mop,
+			}
+		)
+		entry.update(values)
+		if row_mop:
+			entry.append("items", {"manufacturing_operation": row_mop})
+		return entry
+
+	def assertRefused(self, fn, *args, names=()):
+		message = self.assertGuard(OutstandingDraftError, fn, *args)
+		for name in names:
+			self.assertIn(name, message)
+
+	def test_an_employee_issue_is_refused_on_save(self):
+		mwo, mop = fx.make_work_order(self.world, "MM")
+		entry = self.draft_entry(mwo, mop)
+		before = fx.snapshot(mwo)
+		issue = fx.employee_ir(self.world, "Issue", [mwo])
+		self.assertRefused(fx.insert_ir, issue, names=(entry, mop, mwo))
+		self.assertFalse(frappe.db.exists("Employee IR", issue.flags.fixture_name))
+		self.assertEqual(fx.snapshot(mwo), before)
+
+	def test_an_employee_issue_saved_first_is_refused_on_submit(self):
+		mwo, mop = fx.make_work_order(self.world, "MM")
+		issue = fx.insert_ir(fx.employee_ir(self.world, "Issue", [mwo]))
+		entry = self.draft_entry(mwo, mop)
+		self.assertRefused(fx.submit_ir, issue, names=(entry,))
+		self.assertEqual(fx.operation(mop).status, "Not Started")
+
+	def test_an_employee_receive_is_refused_on_save_and_on_submit(self):
+		mwo, mop = fx.make_work_order(self.world, "MM")
+		fx.issue(self.world, mwo)
+		entry = self.draft_entry(mwo, mop)
+		receive = fx.employee_ir(self.world, "Receive", [mwo])
+		self.assertRefused(fx.insert_ir, receive, names=(entry,))
+
+		self.set_entry(entry, docstatus=1)
+		receive = fx.insert_ir(fx.employee_ir(self.world, "Receive", [mwo]))
+		self.set_entry(entry, docstatus=0)
+		self.assertRefused(fx.submit_ir, receive, names=(entry,))
+		self.assertEqual(fx.pointer(mwo), mop)
+
+	def test_a_department_issue_is_refused_on_save_and_on_submit(self):
+		mwo, mop = fx.make_work_order(self.world, "MM")
+		entry = self.draft_entry(mwo, mop)
+		args = dict(current="MM", to="PP")
+		self.assertRefused(
+			fx.insert_ir,
+			fx.department_ir(self.world, "Issue", [mwo], **args),
+			names=(entry,),
+		)
+
+		self.set_entry(entry, docstatus=2)
+		transfer = fx.insert_ir(fx.department_ir(self.world, "Issue", [mwo], **args))
+		self.set_entry(entry, docstatus=0)
+		self.assertRefused(fx.submit_ir, transfer, names=(entry,))
+		self.assertEqual(fx.pointer(mwo), mop)
+
+	def test_an_app_made_draft_counts_too(self):
+		mwo, mop = fx.make_work_order(self.world, "MM")
+		entry = self.draft_entry(mwo, mop, auto_created=1)
+		self.assertRefused(
+			fx.insert_ir, fx.employee_ir(self.world, "Issue", [mwo]), names=(entry,)
+		)
+
+	def test_submitted_cancelled_and_other_operations_entries_do_not_block(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		other, other_mop = fx.make_work_order(w, "MM")
+		self.draft_entry(mwo, mop, docstatus=1)
+		self.draft_entry(mwo, mop, docstatus=2)
+		self.draft_entry(other, other_mop)
+		fx.issue(w, mwo)
+		fx.receive(w, mwo)
+		# the draft left on the operation the job has finished does not hold the next one
+		self.draft_entry(mwo, mop)
+		self.assertNotEqual(fx.pointer(mwo), mop)
+		fx.transfer(w, mwo, current="MM", to="PP")
+
+	def test_an_eod_sync_draft_does_not_block(self):
+		field = draft_stock_entry_guard.EOD_SOURCE_FIELD
+		if not frappe.db.has_column("Stock Entry", field):
+			self.skipTest(f"{field} is not installed on this site")
+		mwo, mop = fx.make_work_order(self.world, "MM")
+		self.draft_entry(mwo, mop, **{field: "MOP EOD Sync (Unresolved)"})
+		fx.issue(self.world, mwo)
+		self.assertEqual(fx.operation(mop).status, "WIP")
+
+	def test_the_locking_re_read_drops_an_entry_submitted_since_the_snapshot(self):
+		mwo, mop = fx.make_work_order(self.world, "MM")
+		entry = self.draft_entry(mwo, mop)
+		seen = draft_stock_entry_guard.outstanding_stock_entry_drafts([mop])
+		self.assertEqual([d.name for d in seen], [entry])
+		confirm = current_operation_guard._confirm_stock_entry_drafts
+		self.assertEqual(confirm(seen), seen)
+		self.set_entry(entry, docstatus=1)
+		self.assertEqual(confirm(seen), [])
+
+	def test_a_draft_ir_refuses_a_stock_entry_however_it_is_made(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		draft = fx.insert_ir(fx.employee_ir(w, "Issue", [mwo]))
+		for entry in (
+			self.unsaved_entry(mwo=mwo, mop=mop),
+			self.unsaved_entry(mwo=mwo, mop=mop, auto_created=1),
+			self.unsaved_entry(row_mop=mop, stock_entry_type="Repack"),
+		):
+			with self.assertRaises(frappe.ValidationError) as ctx:
+				draft_stock_entry_guard.refuse_while_ir_draft(entry)
+			self.assertIn(draft.name, str(ctx.exception))
+			self.assertIn(mwo, str(ctx.exception))
+
+	def test_a_draft_department_ir_refuses_a_stock_entry(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		draft = fx.insert_ir(fx.department_ir(w, "Issue", [mwo], current="MM", to="PP"))
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			draft_stock_entry_guard.refuse_while_ir_draft(
+				self.unsaved_entry(mwo=mwo, mop=mop)
+			)
+		self.assertIn(draft.name, str(ctx.exception))
+
+	def test_eod_entries_and_an_irs_own_entries_pass_a_draft_ir(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		fx.insert_ir(fx.employee_ir(w, "Issue", [mwo]))
+		refuse = draft_stock_entry_guard.refuse_while_ir_draft
+		refuse(self.unsaved_entry(mwo=mwo, mop=mop, custom_eod_sync_source="EOD"))
+		refuse(
+			self.unsaved_entry(mwo=mwo, mop=mop, auto_created=1, employee_ir="EIR-X")
+		)
+		with patch.dict(frappe.flags, {"in_eod_mop_sync": True}):
+			refuse(self.unsaved_entry(mwo=mwo, mop=mop))
+		# the link alone, on a hand-made entry, buys nothing
+		with self.assertRaises(frappe.ValidationError):
+			refuse(self.unsaved_entry(mwo=mwo, mop=mop, employee_ir="EIR-X"))
+
+	def test_a_submitted_ir_does_not_refuse_a_stock_entry(self):
+		w = self.world
+		mwo, mop = fx.make_work_order(w, "MM")
+		fx.issue(w, mwo)
+		draft_stock_entry_guard.refuse_while_ir_draft(
+			self.unsaved_entry(mwo=mwo, mop=mop)
+		)
 
 
 # ==============================================================================================
