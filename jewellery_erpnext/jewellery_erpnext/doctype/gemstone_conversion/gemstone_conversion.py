@@ -118,6 +118,7 @@ class GemstoneConversion(Document):
 
 	@frappe.whitelist()
 	def get_detail_tab_value(self):
+		_check_gemstone_conversion_permission()
 		errors = []
 		dpt, branch = frappe.get_value(
 			"Employee", self.employee, ["department", "branch"]
@@ -151,6 +152,7 @@ class GemstoneConversion(Document):
 
 	@frappe.whitelist()
 	def get_batch_detail(self):
+		_check_gemstone_conversion_permission()
 		bal_qty = None
 		supplier = None
 		customer = None
@@ -473,8 +475,16 @@ def make_gemstone_stock_entry(self):
 		}
 
 
+def _check_gemstone_conversion_permission():
+	"""Whitelisted Gemstone Conversion endpoints are form helpers: only users who can
+	edit a Gemstone Conversion may call them. Doctype-level, because the form calls
+	them on documents that are not saved yet."""
+	frappe.has_permission("Gemstone Conversion", "write", throw=True)
+
+
 @frappe.whitelist()
 def get_loss_item(company, souce_item, loss_type=None):
+	_check_gemstone_conversion_permission()
 	return get_item_loss_item(company, souce_item, "G", loss_type)
 
 
@@ -707,6 +717,24 @@ def _get_gemstone_pr_neighbours(source_pr):
 	return neighbours
 
 
+def _gemstone_size_value(size, item_code):
+	"""Comparable value of a "Gemstone Size" attribute: "3.30 MM" -> 3.3,
+	"4.00*3.00 MM" -> 12.0. Parsed as numbers, never evaluated as code."""
+	parts = (size or "").replace(" MM", "").split("*")
+	try:
+		dims = [float(part) for part in parts]
+	except ValueError:
+		frappe.throw(
+			_("Invalid Gemstone Size {0} on item {1}").format(
+				frappe.bold(size), item_code
+			)
+		)
+	value = 1.0
+	for dim in dims:
+		value *= dim
+	return value
+
+
 def _variant_attributes(item_code):
 	"""{attribute: attribute_value} for ``item_code``'s variant attributes.
 
@@ -734,8 +762,9 @@ def _variant_attributes(item_code):
 
 def validate_gemstone_item(self):
 	src_item = _variant_attributes(self.g_source_item)
-	s_gemstone_size = src_item.get("Gemstone Size")
-	s_gemstone_size = eval("*".join(s_gemstone_size.replace(" MM", "").split("*")))
+	s_gemstone_size = _gemstone_size_value(
+		src_item.get("Gemstone Size"), self.g_source_item
+	)
 	src_pr = flt(src_item.get("Gemstone PR"))
 	allowed_prs = _get_gemstone_pr_neighbours(src_pr)
 
@@ -765,9 +794,8 @@ def validate_gemstone_item(self):
 					)
 
 			elif attribute == "Gemstone Size":
-				t_gemstone_size = item.get(attribute)
-				t_gemstone_size = eval(
-					"*".join(t_gemstone_size.replace(" MM", "").split("*"))
+				t_gemstone_size = _gemstone_size_value(
+					item.get(attribute), target_row.item_code
 				)
 				if s_gemstone_size < t_gemstone_size:
 					frappe.throw(
