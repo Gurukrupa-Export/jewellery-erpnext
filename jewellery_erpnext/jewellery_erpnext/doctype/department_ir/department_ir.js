@@ -66,6 +66,11 @@ frappe.ui.form.on("Department IR", {
 	type(frm) {
 		frm.clear_table("department_ir_operation");
 		frm.refresh_field("department_ir_operation");
+		// Receive Against only means something on a Receive. Left behind on an Issue it is hidden, yet
+		// Remarks still fetches from it on save and would overwrite the Issue's own remark.
+		if (frm.doc.type !== "Receive" && frm.doc.receive_against) {
+			frm.set_value("receive_against", "");
+		}
 	},
 	receive_against(frm) {
 		if (frm.doc.receive_against) {
