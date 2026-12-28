@@ -58,6 +58,7 @@ doctype_js = {
 }
 
 doctype_list_js = {
+	"Sales Order": "public/js/doctype_list/sales_order_list.js",
 	"Payment Entry": "public/js/doctype_list/payment_entry_list.js",
 }
 
@@ -316,8 +317,8 @@ doc_events = {
 			# batch of the order's Ref Customer. At `validate` so it sees the batches
 			# before_validate's update_batches filled; no-op while that table is empty.
 			"jewellery_erpnext.customer_subcontracting.hybrid_findings.validate_hybrid_finding_batches",
-            # Consumables (Material Issue): row Cost Center from the warehouse's Cost Center, by Item Group.
-            "jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.consumable_cost_center.set_consumable_cost_center",
+			# Consumables (Material Issue): row Cost Center from the warehouse's Cost Center, by Item Group.
+			"jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events.consumable_cost_center.set_consumable_cost_center",
 			# Process control: material moves against a job only in the job's process, by a user
 			# with access to it. Last, so it judges the rows the hooks above settled.
 			"jewellery_erpnext.jewellery_erpnext.doc_events.process_enforcement.check_stock_entry",
@@ -645,6 +646,7 @@ override_whitelisted_methods = {
 # links -- receipt, settlement JE, Delivery Note and Sales Invoice. Same effect as
 # Customize Form > Links, but on every site.
 override_doctype_dashboards = {
+	"BOM": "jewellery_erpnext.jewellery_erpnext.doc_events.bom_dashboard.get_data",
 	"Stock Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.stock_entry",
 	"Journal Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.journal_entry",
 	"Delivery Note": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.delivery_note",
