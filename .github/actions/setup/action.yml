@@ -1,5 +1,15 @@
 name: "Setup Frappe Environment"
-description: "Checks out code, sets up Python/Node/DBs, and runs install.sh"
+description: >-
+  Builds the CI bench and test site. In test mode it starts from the base branch's cached
+  snapshot when one matches, and falls back to the full install when none does or it fails.
+
+inputs:
+  mode:
+    description: >-
+      test: set up a site for the tests (the default). snapshot: always do the full install,
+      then save it to the cache for later runs (used by .github/workflows/ci-snapshot.yml).
+    required: false
+    default: "test"
 
 runs:
   using: "composite"
@@ -12,21 +22,15 @@ runs:
         path: fixture_source
 
     - name: Setup Python
+      id: python
       uses: actions/setup-python@v5
       with:
         python-version: "3.14"
-        cache: "pip"
 
     - name: Setup Node
       uses: actions/setup-node@v4
       with:
         node-version: "24"
-
-    - name: Cache uv
-      uses: actions/cache@v4
-      with:
-        path: ~/.cache/uv
-        key: ${{ runner.os }}-uv-v2-${{ hashFiles('install.sh') }}
 
     - name: Install System Dependencies
       shell: bash
@@ -37,21 +41,91 @@ runs:
         wget -q -O /tmp/wkhtmltox.deb https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-2/wkhtmltox_0.12.6.1-2.jammy_amd64.deb
         sudo apt-get install -y /tmp/wkhtmltox.deb
 
-    - name: Make Install Script Executable
+    - name: Install Bench CLI
       shell: bash
-      run: chmod +x install.sh
+      run: |
+        pip install --upgrade pip
+        pip install uv frappe-bench
+
+    # The snapshot is only valid for a run that would build the same site: same base branch,
+    # runner OS and Python (the bench's virtualenv links to the runner's Python), same setup
+    # scripts, and the same fixtures. A run that differs in any of these finds no match and
+    # does the full install. Bump v1 to throw every existing snapshot away.
+    - name: Prepare Fixtures and Snapshot Key
+      id: key
+      shell: bash
+      env:
+        BASE_BRANCH: ${{ github.base_ref || github.ref_name }}
+        PYTHON_VERSION: ${{ steps.python.outputs.python-version }}
+      run: |
+        bash "$GITHUB_WORKSPACE/.github/helper/prepare_fixtures.sh" \
+          "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/fixture_source" "$RUNNER_TEMP/ci_fixtures"
+
+        fixtures_hash=$(cd "$RUNNER_TEMP/ci_fixtures" \
+          && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+        setup_hash=$(cd "$GITHUB_WORKSPACE" \
+          && cat install.sh .github/actions/setup/action.yml .github/helper/*.sh | sha256sum | cut -c1-16)
+
+        prefix="ci-snapshot-v1-${BASE_BRANCH}-${ImageOS}-py${PYTHON_VERSION}-${setup_hash}-${fixtures_hash}"
+        echo "Snapshot key: $prefix"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "fixtures=$RUNNER_TEMP/ci_fixtures" >> "$GITHUB_OUTPUT"
+
+    # Snapshots are saved only by pushes to the base branches, never by a pull request, and a
+    # pull request can read the snapshots of the branch it targets. The newest match wins.
+    - name: Restore Snapshot
+      id: restore
+      if: inputs.mode == 'test'
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/frappe-bench
+        key: ${{ steps.key.outputs.prefix }}
+        restore-keys: ${{ steps.key.outputs.prefix }}-
+
+    - name: Set Up Site From Snapshot
+      id: fast
+      if: steps.restore.outputs.cache-matched-key != ''
+      continue-on-error: true
+      shell: bash
+      run: bash "$GITHUB_WORKSPACE/.github/helper/restore_snapshot.sh" "${{ steps.key.outputs.fixtures }}"
 
     - name: Install Bench and Apps
+      id: full
+      if: steps.restore.outputs.cache-matched-key == '' || steps.fast.outcome == 'failure'
       shell: bash
-      run: ./install.sh
+      env:
+        CI_FIXTURES: ${{ steps.key.outputs.fixtures }}
+      run: |
+        if [ -d ~/frappe-bench ]; then
+          echo "::warning::The snapshot could not be used; building the site from scratch."
+          rm -rf ~/frappe-bench
+        fi
+        bash ./install.sh
 
     - name: Migrate
+      if: steps.full.outcome == 'success'
       shell: bash
+      # Unbuffered output so each migrate phase gets its real timestamp in the log.
+      env:
+        PYTHONUNBUFFERED: "1"
       run: |
         cd ~/frappe-bench
         bench --site test_site migrate
 
+    - name: Dump Snapshot Database
+      if: inputs.mode == 'snapshot'
+      shell: bash
+      run: bash "$GITHUB_WORKSPACE/.github/helper/save_snapshot.sh"
+
+    - name: Save Snapshot
+      if: inputs.mode == 'snapshot'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/frappe-bench
+        key: ${{ steps.key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
+
     - name: Create Test Data
+      if: inputs.mode == 'test'
       shell: bash
       run: |
         cd ~/frappe-bench

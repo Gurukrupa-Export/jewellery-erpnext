@@ -1,0 +1,56 @@
+name: CI Snapshot
+
+# Builds the test site once per merge and saves it to the Actions cache. Pull requests into the
+# same branch start from it (.github/actions/setup) instead of installing every app from scratch,
+# which cuts about 10 minutes from each test job.
+#
+# Only the newest merge matters: a push that lands while an older build is still running
+# cancels that build.
+
+on:
+  push:
+    branches:
+      - kggk_uat
+      - kggk_prod
+      - gurukrupa-prod
+      - gurukrupa-uat
+  workflow_dispatch:
+
+concurrency:
+  group: ci-snapshot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+
+    services:
+      mariadb:
+        image: mariadb:10.6
+        env:
+          MYSQL_ROOT_PASSWORD: travis
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -ptravis"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+      redis:
+        image: redis:6
+        ports:
+          - 6379:6379
+
+    env:
+      DB: mariadb
+      TYPE: server
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Build and Save Snapshot
+        uses: ./.github/actions/setup
+        with:
+          mode: snapshot
