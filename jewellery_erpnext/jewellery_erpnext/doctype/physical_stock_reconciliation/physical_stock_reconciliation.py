@@ -52,8 +52,8 @@ class PhysicalStockReconciliation(Document):
 		self.set_pure_weight()
 
 	def before_cancel(self):
-		"""The count of a daily check that is sent or submitted stays with it; cancelling the check
-		cancels its submitted counts."""
+		"""The count of a daily check that is sent or submitted stays with it. Cancelling the check frees
+		the count, with its status unchanged."""
 		self.check_daily_in_draft()
 
 	def on_trash(self):

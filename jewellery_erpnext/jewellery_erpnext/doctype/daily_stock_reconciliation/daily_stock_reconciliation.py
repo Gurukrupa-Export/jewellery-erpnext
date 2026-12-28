@@ -12,14 +12,14 @@ Entry, a Bin or a valuation.
     Get Physical Recon         brings the counts here and compares them, item-wise
     mismatch_trail             why an item differs: work orders, entries, reservations, MOP Logs
 
-The counts are never created or submitted from here: the user chooses an existing Physical Stock
-Reconciliation, and submits it by hand, before or after its daily check.
+The counts are never created, submitted or cancelled from here: the user chooses an existing Physical
+Stock Reconciliation, and submits it by hand, before or after its daily check.
 
 Everything the user reviews is worked out on the server: the system stock is read again when the
 rows sent differ from the saved ones, and the physical figures are taken only from the linked
-Physical Stock Reconciliations. A difference above the Company's tolerance, or an item nobody
-counted, needs the Department Head and then the Chief of Production (``validate_approval``). That is
-checked here and not only by the Workflow, so a missing or edited Workflow cannot skip it.
+Physical Stock Reconciliations. A counted item above the Company's tolerance needs the Chief of
+Production (``validate_approval``); items nobody counted are only shown. That is checked here and not
+only by the Workflow, so a missing or edited Workflow cannot skip it.
 """
 
 from decimal import Decimal
@@ -63,11 +63,9 @@ PHYSICAL = "Physical Stock Reconciliation"
 
 # Workflow states (patches.create_daily_stock_reconciliation_workflow).
 DRAFT = "Draft"
-PENDING_HEAD = "Pending Department Head"
 PENDING_CHIEF = "Pending Chief of Production"
 SUBMITTED = "Submitted"
 
-HEAD_ROLE = "Department Head"
 CHIEF_ROLE = "Chief of Production"
 
 NOT_COUNTED, MATCHED, WITHIN, EXCESS, SHORTAGE = (
@@ -91,8 +89,6 @@ HEADER_FIELDS = ("company", "posting_date", "warehouse")
 APPROVAL_FIELDS = (
 	"sent_for_approval_by",
 	"sent_for_approval_on",
-	"department_head_approved_by",
-	"department_head_approved_on",
 	"chief_approved_by",
 	"chief_approved_on",
 )
@@ -388,11 +384,16 @@ class DailyStockReconciliation(Document):
 		self.check_count_is_current()
 
 	def on_cancel(self):
-		"""Before Frappe's back-link check, so the submitted counts do not block the cancel."""
-		for name in self.physical_documents(docstatus=1):
-			count = frappe.get_doc(PHYSICAL, name)
-			count.flags.ignore_permissions = True
-			count.cancel()
+		"""The counts keep their status. They are only freed (before Frappe's back-link check), so that
+		a new daily check can use them; the comment keeps which ones belonged here."""
+		counts = self.physical_documents()
+		for name in counts:
+			frappe.db.set_value(PHYSICAL, name, "daily_stock_reconciliation", None)
+		if counts:
+			self.add_comment(
+				"Info",
+				_("Counts of this cancelled check: {0}").format(", ".join(counts)),
+			)
 
 	def on_update(self):
 		self.link_chosen_count()
@@ -643,8 +644,7 @@ class DailyStockReconciliation(Document):
 		counting_started = any(r.counted for r in rows)
 		self.items_not_counted = sum(1 for r in rows if not r.counted)
 		self.approval_required = int(
-			counting_started
-			and any(r.status in (NOT_COUNTED, EXCESS, SHORTAGE) for r in rows)
+			counting_started and any(r.status in (EXCESS, SHORTAGE) for r in rows)
 		)
 		self.mismatch_message = self.build_message() if counting_started else None
 
@@ -732,16 +732,16 @@ class DailyStockReconciliation(Document):
 			)
 
 	def validate_approval(self):
-		"""Record who sent and who approved, and refuse a submit that skipped a step."""
+		"""Record who sent and who approved, and refuse a submit that skipped the approval."""
 		old = self.get_doc_before_save()
 		before = (old.workflow_state if old else None) or DRAFT
 		after = self.workflow_state or DRAFT
-		if before == DRAFT and after == PENDING_HEAD:
+		if before == DRAFT and after == PENDING_CHIEF:
 			self.check_ready()
 			if not self.approval_required:
 				frappe.throw(
 					_(
-						"Everything is within tolerance. Submit it, no approval is needed."
+						"No counted item is above tolerance. Submit it, no approval is needed."
 					)
 				)
 			if not cstr(self.explanation).strip():
@@ -755,14 +755,8 @@ class DailyStockReconciliation(Document):
 				frappe.session.user,
 				now_datetime(),
 			)
-		elif before == PENDING_HEAD and after == PENDING_CHIEF:
-			self.check_approver(HEAD_ROLE)
-			self.department_head_approved_by, self.department_head_approved_on = (
-				frappe.session.user,
-				now_datetime(),
-			)
 		elif before == PENDING_CHIEF and self.docstatus == 1:
-			self.check_approver(CHIEF_ROLE)
+			self.check_approver()
 			self.chief_approved_by, self.chief_approved_on = (
 				frappe.session.user,
 				now_datetime(),
@@ -774,24 +768,23 @@ class DailyStockReconciliation(Document):
 		if (
 			self.docstatus == 1
 			and self.approval_required
-			and not (self.department_head_approved_by and self.chief_approved_by)
+			and not self.chief_approved_by
 		):
 			frappe.throw(
 				_(
-					"The difference is above tolerance, or items were not counted. It needs the {0} and then the {1}. Use Send For Approval."
-				).format(_(HEAD_ROLE), _(CHIEF_ROLE)),
+					"The difference is above tolerance, so it needs the {0}. Use Send For Approval."
+				).format(_(CHIEF_ROLE)),
 				title=_("Approval Required"),
 			)
 
-	def check_approver(self, role):
-		"""The approver has the role, did not raise or count this check, and a Department Head
-		approves only their own department(s)."""
+	def check_approver(self):
+		"""The approver is a Chief of Production who did not raise or count this check."""
 		user = frappe.session.user
 		if user == "Administrator":
 			return
-		if role not in frappe.get_roles(user):
+		if CHIEF_ROLE not in frappe.get_roles(user):
 			frappe.throw(
-				_("Only a {0} can approve this.").format(_(role)),
+				_("Only a {0} can approve this.").format(_(CHIEF_ROLE)),
 				frappe.PermissionError,
 			)
 		counted_by = frappe.get_all(
@@ -808,37 +801,23 @@ class DailyStockReconciliation(Document):
 				_("You counted or raised this check, so someone else must approve it."),
 				title=_("Own Check"),
 			)
-		if (
-			role == HEAD_ROLE
-			and self.department
-			and self.department not in departments_of(user)
-		):
-			frappe.throw(
-				_(
-					"This check belongs to {0}. Its own Department Head must approve it."
-				).format(frappe.bold(self.department)),
-				title=_("Different Department"),
-			)
 
 	def notify_approvers(self):
-		"""Tell the next approver (bell notification) when the check reaches their step."""
+		"""Tell the Chief of Production (bell notification) that a check waits for approval."""
 		old = self.get_doc_before_save()
 		state = self.workflow_state
 		if (
 			self.docstatus != 0
-			or state not in (PENDING_HEAD, PENDING_CHIEF)
+			or state != PENDING_CHIEF
 			or (old and old.workflow_state == state)
 		):
 			return
-		role = HEAD_ROLE if state == PENDING_HEAD else CHIEF_ROLE
-		users = [u for u in get_users_with_role(role) if u != frappe.session.user]
-		if role == HEAD_ROLE and self.department:
-			users = [u for u in users if self.department in departments_of(u)]
+		users = [u for u in get_users_with_role(CHIEF_ROLE) if u != frappe.session.user]
 		if not users:
 			frappe.msgprint(
 				_(
-					"No {0} is set up for {1}, so nobody was notified. Ask the System Manager to give the role."
-				).format(_(role), self.department or self.company),
+					"No user has the role {0}, so nobody was notified. Ask the System Manager to give it."
+				).format(_(CHIEF_ROLE)),
 				indicator="orange",
 			)
 			return
@@ -865,19 +844,6 @@ class DailyStockReconciliation(Document):
 		)
 
 
-def departments_of(user):
-	"""The departments a user heads: their Employee's, and those given by User Permission."""
-	own = frappe.get_all(
-		"Employee", filters={"user_id": user, "status": "Active"}, pluck="department"
-	)
-	given = frappe.get_all(
-		"User Permission",
-		filters={"user": user, "allow": "Department"},
-		pluck="for_value",
-	)
-	return {d for d in [*own, *given] if d}
-
-
 @frappe.whitelist()
 def get_physical_recon(name):
 	"""Bring the counts of the linked Physical Stock Reconciliations into Stock Comparison, find the
@@ -898,4 +864,5 @@ def get_physical_recon(name):
 		"counted": any(row.counted for row in doc.stock_comparison),
 		"message": doc.mismatch_message,
 		"approval_required": doc.approval_required,
+		"not_counted": doc.items_not_counted,
 	}

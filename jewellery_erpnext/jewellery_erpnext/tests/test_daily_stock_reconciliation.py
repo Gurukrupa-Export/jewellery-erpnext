@@ -344,7 +344,7 @@ class TestShopFloorJourneys(_Base):
 
 
 class TestApproval(_Base):
-	STORE, HEAD, CHIEF = "store@example.com", "head@example.com", "chief@example.com"
+	STORE, CHIEF = "store@example.com", "chief@example.com"
 
 	def move(
 		self,
@@ -353,7 +353,6 @@ class TestApproval(_Base):
 		user,
 		docstatus=0,
 		roles=(),
-		departments=("Polish - T",),
 		**values,
 	):
 		old = frappe._dict(workflow_state=before)
@@ -362,7 +361,6 @@ class TestApproval(_Base):
 			{
 				"name": "DSR-1",
 				"owner": self.STORE,
-				"department": "Polish - T",
 				"workflow_state": after,
 				"docstatus": docstatus,
 				"approval_required": 1,
@@ -376,7 +374,6 @@ class TestApproval(_Base):
 			patch.object(frappe, "session", frappe._dict(user=user)),
 			patch.object(frappe, "get_roles", return_value=list(roles)),
 			patch.object(frappe, "get_all", return_value=[]),
-			patch.object(dsr, "departments_of", return_value=set(departments)),
 		):
 			doc.validate_approval()
 		return doc
@@ -390,7 +387,7 @@ class TestApproval(_Base):
 
 	def test_above_tolerance_cannot_be_submitted_directly(self):
 		self.refused(
-			"needs the Department Head",
+			"needs the Chief of Production",
 			dsr.DRAFT,
 			dsr.SUBMITTED,
 			self.STORE,
@@ -404,73 +401,75 @@ class TestApproval(_Base):
 
 	def test_sending_needs_an_explanation(self):
 		self.refused(
-			"Fill Explanation", dsr.DRAFT, dsr.PENDING_HEAD, self.STORE, explanation=" "
+			"Fill Explanation",
+			dsr.DRAFT,
+			dsr.PENDING_CHIEF,
+			self.STORE,
+			explanation=" ",
 		)
-		doc = self.move(dsr.DRAFT, dsr.PENDING_HEAD, self.STORE)
+		doc = self.move(dsr.DRAFT, dsr.PENDING_CHIEF, self.STORE)
 		self.assertEqual(doc.sent_for_approval_by, self.STORE)
 
-	def test_both_steps_are_recorded(self):
-		doc = self.move(
-			dsr.PENDING_HEAD, dsr.PENDING_CHIEF, self.HEAD, roles=[dsr.HEAD_ROLE]
-		)
-		self.assertEqual(doc.department_head_approved_by, self.HEAD)
+	def test_the_approval_is_recorded(self):
 		doc = self.move(
 			dsr.PENDING_CHIEF,
 			dsr.SUBMITTED,
 			self.CHIEF,
 			docstatus=1,
 			roles=[dsr.CHIEF_ROLE],
-			department_head_approved_by=self.HEAD,
 		)
 		self.assertEqual(doc.chief_approved_by, self.CHIEF)
-
-	def test_the_first_step_cannot_be_skipped(self):
-		self.refused(
-			"needs the Department Head",
-			dsr.PENDING_CHIEF,
-			dsr.SUBMITTED,
-			self.CHIEF,
-			docstatus=1,
-			roles=[dsr.CHIEF_ROLE],
-		)
 
 	def test_nobody_approves_their_own_check(self):
 		self.refused(
 			"someone else must approve",
-			dsr.PENDING_HEAD,
 			dsr.PENDING_CHIEF,
+			dsr.SUBMITTED,
 			self.STORE,
-			roles=[dsr.HEAD_ROLE],
-		)
-
-	def test_a_head_approves_only_their_department(self):
-		self.refused(
-			"Its own Department Head",
-			dsr.PENDING_HEAD,
-			dsr.PENDING_CHIEF,
-			self.HEAD,
-			roles=[dsr.HEAD_ROLE],
-			departments=["Waxing - T"],
+			docstatus=1,
+			roles=[dsr.CHIEF_ROLE],
 		)
 
 	def test_the_role_is_needed(self):
 		self.refused(
-			"Only a Department Head",
-			dsr.PENDING_HEAD,
+			"Only a Chief of Production",
 			dsr.PENDING_CHIEF,
-			self.HEAD,
+			dsr.SUBMITTED,
+			self.CHIEF,
+			docstatus=1,
 			role=frappe.PermissionError,
 		)
 
-	def test_send_back_clears_the_approvals(self):
+	def test_send_back_clears_who_sent_it(self):
 		doc = self.move(
-			dsr.PENDING_CHIEF,
-			dsr.DRAFT,
-			self.CHIEF,
-			roles=[dsr.CHIEF_ROLE],
-			department_head_approved_by=self.HEAD,
+			dsr.PENDING_CHIEF, dsr.DRAFT, self.CHIEF, sent_for_approval_by=self.STORE
 		)
-		self.assertIsNone(doc.department_head_approved_by)
+		self.assertIsNone(doc.sent_for_approval_by)
+
+	def test_only_a_counted_item_above_tolerance_needs_it(self):
+		for statuses, required in (
+			((dsr.MATCHED, dsr.NOT_COUNTED), 0),
+			((dsr.WITHIN, dsr.NOT_COUNTED), 0),
+			((dsr.SHORTAGE, dsr.NOT_COUNTED), 1),
+			((dsr.EXCESS, dsr.MATCHED), 1),
+			((dsr.NOT_COUNTED,), 0),
+		):
+			doc = frappe.new_doc(dsr.DAILY)
+			for i, status in enumerate(statuses):
+				doc.append(
+					"stock_comparison",
+					{
+						"item_code": f"I-{i}",
+						"status": status,
+						"counted": status != dsr.NOT_COUNTED,
+					},
+				)
+			with (
+				patch.object(dsr, "purity_items", return_value={}),
+				patch.object(dsr, "_metal_touch", return_value={}),
+			):
+				doc.set_summaries()
+			self.assertEqual(doc.approval_required, required, statuses)
 
 
 class TestCountIsSubmittedByHand(_Base):
@@ -499,6 +498,24 @@ class TestCountIsSubmittedByHand(_Base):
 		):
 			count.validate_daily_link()
 			count.before_submit()
+
+	def test_cancelling_the_daily_check_only_frees_it(self):
+		doc = frappe.new_doc(dsr.DAILY)
+		with (
+			patch.object(doc, "physical_documents", return_value=["P-1", "P-2"]),
+			patch.object(doc, "add_comment"),
+			patch.object(frappe.db, "set_value") as set_value,
+			patch.object(frappe, "get_doc") as get_doc,
+		):
+			doc.on_cancel()
+		get_doc.assert_not_called()  # so it can be neither submitted nor cancelled
+		self.assertEqual(
+			[call.args for call in set_value.call_args_list],
+			[
+				(dsr.PHYSICAL, name, "daily_stock_reconciliation", None)
+				for name in ("P-1", "P-2")
+			],
+		)
 
 	def test_the_daily_check_never_submits_it(self):
 		self.assertFalse(hasattr(dsr.DailyStockReconciliation, "on_submit"))
@@ -550,7 +567,7 @@ class TestCountIsSubmittedByHand(_Base):
 	def test_by_hand_before_and_after_the_daily_check(self):
 		for docstatus, state in (
 			(0, dsr.DRAFT),
-			(0, dsr.PENDING_HEAD),
+			(0, dsr.PENDING_CHIEF),
 			(1, dsr.SUBMITTED),
 		):
 			self.link(self.count(1), docstatus, state)
@@ -562,9 +579,11 @@ class TestCountIsSubmittedByHand(_Base):
 	def test_a_draft_count_of_a_submitted_check_is_kept(self):
 		count = self.count(0)
 		value = frappe._dict(docstatus=1, workflow_state=dsr.SUBMITTED)
-		with patch.object(frappe.db, "get_value", return_value=value):
-			with self.assertRaises(frappe.ValidationError):
-				count.on_trash()
+		with (
+			patch.object(frappe.db, "get_value", return_value=value),
+			self.assertRaises(frappe.ValidationError),
+		):
+			count.on_trash()
 
 
 class TestRecordOnly(unittest.TestCase):
