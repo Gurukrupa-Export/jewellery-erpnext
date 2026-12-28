@@ -1,8 +1,8 @@
 # Copyright (c) 2026, Nirali and contributors
 # See license.txt
 
-"""Stock Entry header totals in their own section: the six material totals on the left, the
-eight source and target ones on the right, and each hidden while it is 0.
+"""Stock Entry header totals in their own section: the seven material totals on the left, the
+ten source and target ones on the right, and each hidden while it is 0.
 
 The order is resolved by frappe's own ``Meta.sort_fields`` over the shipped Stock Entry
 fields, on a site with a saved form order (Customize Form) and on one without. No DB.
@@ -23,6 +23,7 @@ from jewellery_erpnext.patches import field_order_utils
 
 LEFT = [
 	"custom_total_metal_weight",
+	"custom_total_alloy_weight",
 	"custom_total_diamond_weight",
 	"custom_total_finding_weight",
 	"custom_total_gemstone_weight",
@@ -30,8 +31,11 @@ LEFT = [
 	"custom_total_gemstone_pcs",
 ]
 LABELS = {
+	"custom_total_alloy_weight": "Total Alloy Weight",
 	"custom_total_source_metal_qty": "Total Source Metal Qty",
 	"custom_total_target_metal_qty": "Total Target Metal Qty",
+	"custom_total_source_alloy_qty": "Total Source Alloy Qty",
+	"custom_total_target_alloy_qty": "Total Target Alloy Qty",
 	"custom_total_source_diamond_qty": "Total Source Diamond Qty",
 	"custom_total_target_diamond_qty": "Total Target Diamond Qty",
 	"custom_total_source_finding_qty": "Total Source Finding Qty",
@@ -39,7 +43,7 @@ LABELS = {
 	"custom_total_source_gemstone_qty": "Total Source Gemstone Qty",
 	"custom_total_target_gemstone_qty": "Total Target Gemstone Qty",
 }
-RIGHT = list(LABELS)
+RIGHT = [name for name in LABELS if name not in LEFT]
 LAYOUT = dict(mod.LAYOUT_FIELDS)
 
 
@@ -139,7 +143,19 @@ class TestStockEntryTotalsLayout(TestCase):
 			expected[name] = f'eval:doc.purpose=="Repack" && doc.{name}>0'
 		self.assertEqual(shown_when, expected)
 
+	def test_positions_the_weight_fixture_would_reset_are_pinned(self):
+		"""gke_customization's fixture puts metal after the MOP items and diamond after metal on
+		every migrate; only a Property Setter keeps the section start and alloy between."""
+		setters = [c.args[0] for c in self._arrange().make_property_setter.call_args_list]
+		self.assertEqual(
+			{d["fieldname"]: d["value"] for d in setters if d["property"] == "insert_after"},
+			{
+				"custom_total_metal_weight": mod.SECTION,
+				"custom_total_diamond_weight": "custom_total_alloy_weight",
+			},
+		)
+
 	def test_second_run_updates_the_same_setters(self):
 		fake = self._arrange(existing="ps")
 		fake.make_property_setter.assert_not_called()
-		self.assertEqual(fake.db.set_value.call_count, len(LEFT + RIGHT) + 1)
+		self.assertEqual(fake.db.set_value.call_count, len(LEFT + RIGHT) + 2)

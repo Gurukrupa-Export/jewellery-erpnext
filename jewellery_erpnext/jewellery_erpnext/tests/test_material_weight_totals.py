@@ -3,8 +3,8 @@
 
 """Raw-material totals on the Stock Entry header (the W-series).
 
-Six header fields summed from the item rows, bucketed by MATERIAL FAMILY rather than by
-item: metal / finding / diamond / gemstone weight, plus diamond and gemstone pcs. Nothing
+Seven header fields summed from the item rows, bucketed by MATERIAL FAMILY rather than by
+item: metal / alloy / finding / diamond / gemstone weight, plus diamond and gemstone pcs. Nothing
 had ever written them -- all four pre-existing fields read 0.000 on every one of the 27,709
 submitted Stock Entries on the live site, which is how MAT-STE-28123 came to move 1.46 g of
 gold and 1.46 g of findings and report nothing.
@@ -63,6 +63,11 @@ def produce(variant, qty, **extra):
 
 def transfer(variant, qty, **extra):
 	return row(variant, qty, s_warehouse=MSL, t_warehouse=DEPT, **extra)
+
+
+def alloy(qty, **extra):
+	"""An alloy row: a variant of M like the gold, told apart by its item group."""
+	return row("M", qty, item_code="M-Genia-221", item_group="Alloy", **extra)
 
 
 def pinned_rounding():
@@ -146,6 +151,7 @@ class TestRealEntries(_Base):
 				t,
 				{
 					"metal": 0.0,
+					"alloy": 0.0,
 					"finding": 0.0,
 					"diamond": 0.0,
 					"gemstone": 0.0,
@@ -156,19 +162,25 @@ class TestRealEntries(_Base):
 
 	def test_w06_metal_conversion_reports_source_alloy_and_target(self):
 		"""MAT-STE-19749 (MCON00333): 1.327 + 18.673 g of 24KT and 1.798 g of alloy M-Genia-221
-		went in, 21.798 g of 22KT came out -- all three items are variants of M. The header's
-		43.596 is every row on both sides, as W01 counts a repack: a display total, not the
-		metal held, and nothing values from it."""
+		went in, 21.798 g of 22KT came out -- all three items are variants of M, and the alloy is
+		kept out of metal by its item group. Metal is every gold row on both sides, as W01
+		counts a repack: a display total, not the metal held, and nothing values from it."""
 		t = self.totals(
 			[
 				row("M", 1.327),
 				row("M", 18.673),
-				row("M", 1.798),
+				alloy(1.798),
 				produce("M", 21.798),
 			]
 		)
-		self.assertAlmostEqual(t["metal"], 43.596, places=3)
+		self.assertAlmostEqual(t["metal"], 41.798, places=3)
+		self.assertAlmostEqual(t["alloy"], 1.798, places=3)
 		self.assertAlmostEqual(t["finding"], 0.0, places=3)
+
+	def test_w07_alloy_transfer_is_not_metal(self):
+		t = self.totals([transfer("M", 2.0), alloy(0.5, t_warehouse=DEPT)])
+		self.assertAlmostEqual(t["metal"], 2.0, places=3)
+		self.assertAlmostEqual(t["alloy"], 0.5, places=3)
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +372,7 @@ class TestSetMaterialTotals(_Base):
 			setattr(doc, f, 0)
 		return doc
 
-	def test_w40_stamps_all_six_fields(self):
+	def test_w40_stamps_every_field(self):
 		doc = self._doc(
 			[row("M", 1.23), produce("F", 1.23), row("D", 2.0, uom="Carat", pcs="8")]
 		)
@@ -397,7 +409,7 @@ class TestSetMaterialTotals(_Base):
 
 
 # ---------------------------------------------------------------------------
-# W50-W56: Total Source / Target Qty per material, Repack only
+# W50-W58: Total Source / Target Qty per material, Repack only
 # ---------------------------------------------------------------------------
 class TestSourceTargetQty(_Base):
 	def _stamp(self, rows, purpose="Repack", fields=None):
@@ -473,3 +485,16 @@ class TestSourceTargetQty(_Base):
 	def test_w56_rounded_once_on_the_total(self):
 		doc = self._stamp([row("D", 0.1234, uom="Carat")] * 3)
 		self.assertSides(doc, source_diamond=0.370)
+
+	def test_w57_alloy_is_apart_from_metal(self):
+		"""MAT-STE-104748: 2.000 g of 24KT and 0.180 g of alloy melted into 2.180 g of 22KT."""
+		rows = [row("M", 2.0, item_group="Metal - V"), alloy(0.18), produce("M", 2.18)]
+		doc = self._stamp(rows)
+		self.assertSides(doc, source_metal=2.0, source_alloy=0.18, target_metal=2.18)
+		totals = self.totals(rows)
+		self.assertAlmostEqual(totals["metal"], 4.18, places=3)
+		self.assertAlmostEqual(totals["alloy"], 0.18, places=3)
+
+	def test_w58_alloy_on_both_sides(self):
+		rows = [alloy(0.5), alloy(0.4, s_warehouse=None, t_warehouse=MSL)]
+		self.assertSides(self._stamp(rows), source_alloy=0.5, target_alloy=0.4)
