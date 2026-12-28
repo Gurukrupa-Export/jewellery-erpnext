@@ -21,7 +21,7 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 		frm.set_query("warehouse", () => ({
 			filters: { company: frm.doc.company, is_group: 0, disabled: 0 },
 		}));
-		// Submitted counts are cancelled with their check, by the server.
+		// The counts are never cancelled with their check; the server only frees them.
 		frm.ignore_doctypes_on_cancel_all = ["Physical Stock Reconciliation"];
 		// An existing count is chosen here, never created: no "+" in Connections or in the field.
 		frm.set_query("physical_stock_reconciliation", () => ({
@@ -46,9 +46,13 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 			frm.doc.docstatus === 0 && ["", "Draft"].includes(frm.doc.workflow_state || "");
 		frm.toggle_display("get_warehouse_wise_stock", editable);
 		frm.toggle_display("get_physical_recon", editable && !frm.is_new());
-		["company", "posting_date", "warehouse", "physical_stock_reconciliation", "explanation"].forEach((field) =>
-			frm.set_df_property(field, "read_only", editable ? 0 : 1)
-		);
+		[
+			"company",
+			"posting_date",
+			"warehouse",
+			"physical_stock_reconciliation",
+			"explanation",
+		].forEach((field) => frm.set_df_property(field, "read_only", editable ? 0 : 1));
 		if (frm.doc.warehouse && !frm.is_new()) {
 			frm.add_custom_button(
 				__("Stock Ledger"),
@@ -112,7 +116,7 @@ function dsr_clear_stock(frm) {
 	frm.refresh_fields();
 }
 
-function dsr_show_result({ counted, message, approval_required }) {
+function dsr_show_result({ counted, message, approval_required, not_counted }) {
 	if (!counted) {
 		frappe.msgprint({
 			title: __("Nothing Counted Yet"),
@@ -125,14 +129,18 @@ function dsr_show_result({ counted, message, approval_required }) {
 	if (approval_required) {
 		lines.push(
 			`<p><b>${__(
-				"This is above tolerance or not fully counted. Fill Explanation for Approval, then use Send For Approval: it goes to the Department Head and then the Chief of Production."
+				"This is above tolerance. Fill Explanation for Approval, then use Send For Approval: it goes to the Chief of Production."
 			)}</b></p>`
 		);
 	}
 	frappe.msgprint({
-		title: approval_required ? __("Stock Does Not Match") : __("Within Tolerance"),
+		title: approval_required
+			? __("Stock Does Not Match")
+			: not_counted
+			? __("Some Items Were Not Counted")
+			: __("Within Tolerance"),
 		message: lines.join(""),
-		indicator: approval_required ? "red" : "green",
+		indicator: approval_required ? "red" : not_counted ? "orange" : "green",
 		wide: true,
 	});
 }
