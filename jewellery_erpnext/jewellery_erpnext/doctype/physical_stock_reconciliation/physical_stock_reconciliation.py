@@ -23,6 +23,13 @@ from jewellery_erpnext.utils import bulk_map
 DAILY = "Daily Stock Reconciliation"
 
 
+def _counted_rows(doc):
+	return doc.get("daily_stock_reconciliation"), [
+		(row.item_code, flt(row.qty), flt(row.gross_weight), cint(row.counted))
+		for row in doc.get("items") or []
+	]
+
+
 class PhysicalStockReconciliation(Document):
 	def before_validate(self):
 		"""Its rows can't change while its Stock Reconciliation is in Send For Approval (the state
@@ -45,29 +52,40 @@ class PhysicalStockReconciliation(Document):
 		self.set_pure_weight()
 
 	def before_cancel(self):
-		"""The count of a submitted daily check stays with it; cancelling the check cancels both."""
+		"""The count of a daily check that is sent or submitted stays with it; cancelling the check
+		cancels its submitted counts."""
+		self.check_daily_in_draft()
+
+	def on_trash(self):
+		self.check_daily_in_draft()
+
+	def check_daily_in_draft(self):
 		daily = self.get("daily_stock_reconciliation")
-		if daily and frappe.db.get_value(DAILY, daily, "docstatus") == 1:
+		state = daily and frappe.db.get_value(
+			DAILY, daily, ["docstatus", "workflow_state"], as_dict=True
+		)
+		if state and (
+			state.docstatus == 1
+			or (
+				state.docstatus == 0
+				and state.workflow_state not in (None, "", DRAFT_STATE)
+			)
+		):
 			frappe.throw(
-				_("This count belongs to {0}. Cancel {0} instead.").format(
-					frappe.bold(daily)
+				_(
+					"This count belongs to {0}, which is {1}. It can be cancelled or deleted only "
+					"while {0} is in Draft."
+				).format(
+					frappe.bold(daily),
+					reconciliation_status(state.workflow_state, state.docstatus),
 				),
-				title=_("Cancelled With Its Daily Stock Reconciliation"),
+				title=_("Daily Stock Reconciliation Not in Draft"),
 			)
 
 	def before_submit(self):
 		"""A child is submitted together with its Stock Reconciliation (submit_child_reconciliations,
 		when the parent is already docstatus 1 in the same transaction), never ahead of it: its state
 		follows the parent's (Draft, Send For Approval, Submitted)."""
-		daily = self.get("daily_stock_reconciliation")
-		if daily and frappe.db.get_value(DAILY, daily, "docstatus") != 1:
-			frappe.throw(
-				_(
-					"This count is submitted together with {0}. Click Get Physical Recon there, then "
-					"submit it."
-				).format(frappe.bold(daily)),
-				title=_("Submitted With Its Daily Stock Reconciliation"),
-			)
 		if not self.get("stock_reconcillation"):
 			return
 		reco = self._stock_reconciliation()
@@ -191,14 +209,15 @@ class PhysicalStockReconciliation(Document):
 					"Link either a Stock Reconciliation or a Daily Stock Reconciliation, not both."
 				)
 			)
-		if self.docstatus != 0:
-			return
+		if self.docstatus == 1 and old and _counted_rows(self) == _counted_rows(old):
+			return  # submitted by the user as it was saved: allowed whatever the daily check's state
 		for name in sorted(linked):
 			daily = frappe.db.get_value(
 				DAILY, name, ["docstatus", "workflow_state"], as_dict=True
 			)
 			if daily and (
-				daily.docstatus != 0 or daily.workflow_state not in (None, "", DRAFT_STATE)
+				daily.docstatus != 0
+				or daily.workflow_state not in (None, "", DRAFT_STATE)
 			):
 				frappe.throw(
 					_(
@@ -243,7 +262,10 @@ class PhysicalStockReconciliation(Document):
 		)
 		for row in self.items:
 			item = details.get(row.item_code) or {}
-			row.item_name, row.item_group = item.get("item_name"), item.get("item_group")
+			row.item_name, row.item_group = (
+				item.get("item_name"),
+				item.get("item_group"),
+			)
 
 	@frappe.whitelist()
 	def fetch_previous_child_stock_reconcilation(self):

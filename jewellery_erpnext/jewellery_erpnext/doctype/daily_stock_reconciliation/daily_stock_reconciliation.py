@@ -12,6 +12,9 @@ Entry, a Bin or a valuation.
     Get Physical Recon         brings the counts here and compares them, item-wise
     mismatch_trail             why an item differs: work orders, entries, reservations, MOP Logs
 
+The counts are never submitted from here: the user submits a Physical Stock Reconciliation by hand,
+before or after its daily check.
+
 Everything the user reviews is worked out on the server: the system stock is read again when the
 rows sent differ from the saved ones, and the physical figures are taken only from the linked
 Physical Stock Reconciliations. A difference above the Company's tolerance, or an item nobody
@@ -379,13 +382,6 @@ class DailyStockReconciliation(Document):
 				title=_("Nothing Counted"),
 			)
 		self.check_count_is_current()
-
-	def on_submit(self):
-		"""The counts are submitted together with the check they belong to."""
-		for name in self.physical_documents(docstatus=0):
-			count = frappe.get_doc(PHYSICAL, name)
-			count.flags.ignore_permissions = True
-			count.submit()
 
 	def on_cancel(self):
 		"""Before Frappe's back-link check, so the submitted counts do not block the cancel."""

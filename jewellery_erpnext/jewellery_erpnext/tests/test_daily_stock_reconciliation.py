@@ -469,6 +469,56 @@ class TestApproval(_Base):
 		self.assertIsNone(doc.department_head_approved_by)
 
 
+class TestCountIsSubmittedByHand(_Base):
+	def count(self, docstatus, qty=95):
+		return frappe.get_doc(
+			{
+				"doctype": dsr.PHYSICAL,
+				"daily_stock_reconciliation": "DSR-1",
+				"docstatus": docstatus,
+				"items": [{"item_code": "M-22", "qty": qty, "counted": 1}],
+			}
+		)
+
+	def link(self, count, daily_docstatus, state, old=None):
+		with (
+			patch.object(
+				count, "get_doc_before_save", return_value=old or self.count(0)
+			),
+			patch.object(
+				frappe.db,
+				"get_value",
+				return_value=frappe._dict(
+					docstatus=daily_docstatus, workflow_state=state
+				),
+			),
+		):
+			count.validate_daily_link()
+			count.before_submit()
+
+	def test_the_daily_check_never_submits_it(self):
+		self.assertFalse(hasattr(dsr.DailyStockReconciliation, "on_submit"))
+
+	def test_by_hand_before_and_after_the_daily_check(self):
+		for docstatus, state in (
+			(0, dsr.DRAFT),
+			(0, dsr.PENDING_HEAD),
+			(1, dsr.SUBMITTED),
+		):
+			self.link(self.count(1), docstatus, state)
+
+	def test_submitting_cannot_change_a_count_already_checked(self):
+		with self.assertRaises(frappe.ValidationError):
+			self.link(self.count(1, qty=100), 1, dsr.SUBMITTED)
+
+	def test_a_draft_count_of_a_submitted_check_is_kept(self):
+		count = self.count(0)
+		value = frappe._dict(docstatus=1, workflow_state=dsr.SUBMITTED)
+		with patch.object(frappe.db, "get_value", return_value=value):
+			with self.assertRaises(frappe.ValidationError):
+				count.on_trash()
+
+
 class TestRecordOnly(unittest.TestCase):
 	def test_the_trail_never_holds_back_the_entry_it_names(self):
 		"""A Link to a Stock Entry or a work order would refuse its cancellation (LinkExistsError)."""
