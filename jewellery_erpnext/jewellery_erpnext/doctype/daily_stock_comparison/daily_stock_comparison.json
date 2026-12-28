@@ -31,7 +31,8 @@
    "in_list_view": 1,
    "label": "Item Code",
    "options": "Item",
-   "read_only": 1
+   "read_only": 1,
+   "sticky": 1
   },
   {
    "fieldname": "item_name",
@@ -75,7 +76,8 @@
    "in_list_view": 1,
    "label": "System Qty",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "90"
   },
   {
    "columns": 2,
@@ -84,7 +86,8 @@
    "in_list_view": 1,
    "label": "Physical Qty",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "95"
   },
   {
    "columns": 2,
@@ -94,7 +97,8 @@
    "in_list_view": 1,
    "label": "Diff. Qty",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "75"
   },
   {
    "fieldname": "column_break_weight",
@@ -134,7 +138,8 @@
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Status",
-   "read_only": 1
+   "read_only": 1,
+   "width": "135"
   },
   {
    "description": "From the Company's Tolerance section, by item group. A bigger difference needs approval.",
@@ -150,13 +155,13 @@
    "read_only": 1
   },
   {
+   "columns": 8,
    "description": "What the ERPNext records say about this difference. A lead to check, not a proof.",
    "fieldname": "likely_reason",
    "fieldtype": "Small Text",
-   "label": "Likely Reason",
-   "read_only": 1,
    "in_list_view": 1,
-   "columns": 5
+   "label": "Likely Reason",
+   "read_only": 1
   }
  ],
  "istable": 1,

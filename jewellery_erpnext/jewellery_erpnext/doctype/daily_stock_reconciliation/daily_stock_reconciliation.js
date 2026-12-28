@@ -16,8 +16,16 @@ const DSR_STATUS_COLOURS = {
 	Shortage: "red",
 };
 
+// The grid gives every row one fixed height; here a row grows to show its whole Likely Reason.
+const DSR_ROW = `.frappe-control[data-fieldname="stock_comparison"] .grid-body .grid-row:not(.grid-row-open) .data-row`;
+const DSR_STYLE = `
+	${DSR_ROW}, ${DSR_ROW} > .col { height: auto !important; min-height: 43px; max-height: none; }
+	${DSR_ROW} [data-fieldname="likely_reason"] .static-area { white-space: normal; }
+`;
+
 frappe.ui.form.on("Daily Stock Reconciliation", {
 	setup(frm) {
+		frappe.dom.set_style(DSR_STYLE, "daily-stock-reconciliation-style");
 		frm.set_query("warehouse", () => ({
 			filters: { company: frm.doc.company, is_group: 0, disabled: 0 },
 		}));
@@ -42,17 +50,12 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 	refresh(frm) {
 		dsr_set_formatters();
 		frm.set_df_property("physical_stock_reconciliation", "only_select", 1);
-		const editable =
-			frm.doc.docstatus === 0 && ["", "Draft"].includes(frm.doc.workflow_state || "");
+		const editable = frm.doc.docstatus === 0 && ["", "Draft"].includes(frm.doc.workflow_state || "");
 		frm.toggle_display("get_warehouse_wise_stock", editable);
 		frm.toggle_display("get_physical_recon", editable && !frm.is_new());
-		[
-			"company",
-			"posting_date",
-			"warehouse",
-			"physical_stock_reconciliation",
-			"explanation",
-		].forEach((field) => frm.set_df_property(field, "read_only", editable ? 0 : 1));
+		["company", "posting_date", "warehouse", "physical_stock_reconciliation", "explanation"].forEach(
+			(field) => frm.set_df_property(field, "read_only", editable ? 0 : 1)
+		);
 		if (frm.doc.warehouse && !frm.is_new()) {
 			frm.add_custom_button(
 				__("Stock Ledger"),
@@ -152,7 +155,9 @@ function dsr_set_formatters() {
 	};
 	set("Daily Stock Comparison", "status", (value) =>
 		value
-			? `<span class="indicator-pill no-indicator-dot ${DSR_STATUS_COLOURS[value] || "gray"}">${__(value)}</span>`
+			? `<span class="indicator-pill no-indicator-dot ${DSR_STATUS_COLOURS[value] || "gray"}">${__(
+					value
+			  )}</span>`
 			: ""
 	);
 	["difference_qty", "difference_weight"].forEach((field) =>
@@ -165,7 +170,11 @@ function dsr_set_formatters() {
 			? frappe.utils.get_form_link(target, value, true)
 			: frappe.utils.escape_html(value || "");
 	};
-	set("Daily Stock Mismatch Trail", "voucher_no", open_as((doc) => doc?.voucher_type));
+	set(
+		"Daily Stock Mismatch Trail",
+		"voucher_no",
+		open_as((doc) => doc?.voucher_type)
+	);
 	set("Daily Stock Mismatch Trail", "work_order", open_as("Manufacturing Work Order"));
 	set("Daily Stock Mismatch Trail", "batch_no", open_as("Batch"));
 	// Not counted is not zero: leave the physical side blank.
