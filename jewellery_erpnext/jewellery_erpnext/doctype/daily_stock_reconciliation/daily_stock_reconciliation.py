@@ -12,8 +12,8 @@ Entry, a Bin or a valuation.
     Get Physical Recon         brings the counts here and compares them, item-wise
     mismatch_trail             why an item differs: work orders, entries, reservations, MOP Logs
 
-The counts are never submitted from here: the user submits a Physical Stock Reconciliation by hand,
-before or after its daily check.
+The counts are never created or submitted from here: the user chooses an existing Physical Stock
+Reconciliation, and submits it by hand, before or after its daily check.
 
 Everything the user reviews is worked out on the server: the system stock is read again when the
 rows sent differ from the saved ones, and the physical figures are taken only from the linked
@@ -196,7 +196,10 @@ def physical_totals(rows, items):
 		entry = totals.setdefault(
 			row.item_code, {"counted": 1, "physical_qty": 0.0, "physical_weight": 0.0}
 		)
-		entry["physical_qty"] += flt(row.get("qty"))
+		weight = flt(row.get("gross_weight"))
+		entry["physical_qty"] += flt(row.get("qty")) or (
+			weight / factor if factor else 0
+		)
 		entry["physical_weight"] += (
 			flt(row.get("gross_weight")) or flt(row.get("qty")) * factor
 		)
@@ -355,6 +358,7 @@ class DailyStockReconciliation(Document):
 			return
 		self.validate_header()
 		self.set_department()
+		self.validate_chosen_count()
 		for field in APPROVAL_FIELDS:
 			self.set(field, None)
 		self.set_system_stock(old)
@@ -377,7 +381,7 @@ class DailyStockReconciliation(Document):
 		if not any(row.counted for row in self.stock_comparison):
 			frappe.throw(
 				_(
-					"Enter the counted stock in a Physical Stock Reconciliation, then click Get Physical Recon."
+					"Choose an existing Physical Stock Reconciliation, then click Get Physical Recon."
 				),
 				title=_("Nothing Counted"),
 			)
@@ -391,6 +395,7 @@ class DailyStockReconciliation(Document):
 			count.cancel()
 
 	def on_update(self):
+		self.link_chosen_count()
 		self.notify_approvers()
 
 	# --- header and system stock ----------------------------------------------------------------
@@ -462,6 +467,56 @@ class DailyStockReconciliation(Document):
 			)
 
 	# --- physical side --------------------------------------------------------------------------
+
+	def validate_chosen_count(self):
+		"""The count chosen here exists already; it must be of this warehouse and date, and free."""
+		name = self.physical_stock_reconciliation
+		if not name:
+			return
+		count = frappe.get_doc(PHYSICAL, name)
+		count.check_permission("read")
+		warehouses = {count.set_warehouse, *(row.warehouse for row in count.items)} - {
+			None,
+			"",
+		}
+		problem = None
+		if count.docstatus == 2:
+			problem = _("it is cancelled")
+		elif count.get("stock_reconcillation"):
+			problem = _("it belongs to {0}").format(count.stock_reconcillation)
+		elif count.get("daily_stock_reconciliation") not in (None, "", self.name):
+			problem = _("it belongs to {0}").format(count.daily_stock_reconciliation)
+		elif count.company != self.company or warehouses != {self.warehouse}:
+			problem = _("it is not a count of {0}").format(self.warehouse)
+		elif getdate(count.posting_date) != getdate(self.posting_date):
+			problem = _("its date is {0}").format(
+				frappe.format(count.posting_date, "Date")
+			)
+		if problem:
+			frappe.throw(
+				_("{0} can't be used: {1}.").format(frappe.bold(name), problem),
+				title=_("Choose Another Count"),
+			)
+
+	def link_chosen_count(self):
+		"""Write this check's ID on the chosen count (and take it off the one chosen before). The count
+		itself is never created, saved or submitted from here."""
+		old = self.get_doc_before_save()
+		before = old.physical_stock_reconciliation if old else None
+		if before == self.physical_stock_reconciliation:
+			return
+		if before:
+			frappe.db.set_value(PHYSICAL, before, "daily_stock_reconciliation", None)
+		if not self.physical_stock_reconciliation:
+			return
+		count = frappe.get_doc(PHYSICAL, self.physical_stock_reconciliation)
+		if count.daily_stock_reconciliation != self.name:
+			count.db_set("daily_stock_reconciliation", self.name)
+		for (
+			row
+		) in count.items:  # a count made without a daily check has no Counted ticks
+			if not cint(row.counted) and (flt(row.qty) or flt(row.gross_weight)):
+				row.db_set("counted", 1, update_modified=False)
 
 	def physical_documents(self, docstatus=None):
 		filters = {"daily_stock_reconciliation": self.name}
@@ -638,6 +693,7 @@ class DailyStockReconciliation(Document):
 					for f in (
 						*HEADER_FIELDS,
 						*APPROVAL_FIELDS,
+						"physical_stock_reconciliation",
 						"explanation",
 						"mismatch_message",
 					)
@@ -832,7 +888,7 @@ def get_physical_recon(name):
 	counts = doc.physical_documents()
 	if not counts:
 		frappe.throw(
-			_("No Physical Stock Reconciliation is linked to {0} yet.").format(name),
+			_("Choose an existing Physical Stock Reconciliation first."),
 			title=_("Nothing Counted"),
 		)
 	doc.flags.get_physical_recon = True
