@@ -3,7 +3,8 @@
 
 """Daily Stock Reconciliation: comparison, tolerance, purity summary, reasons and approval.
 
-Pure-logic: the reads the code makes are answered by stubs; nothing is written.
+Pure-logic: the reads the code makes are answered by stubs. Only TestSystemStock writes: a few ledger
+rows of its own, taken back at the end of each test.
 """
 
 import unittest
@@ -19,6 +20,12 @@ from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation impo
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
 	mismatch_trail as mt,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation import (
+	physical_stock_reconciliation as psr,
+)
+from jewellery_erpnext.patches.add_daily_stock_tolerance_fields import (
+	FIELDS as TOLERANCE_CUSTOM_FIELDS,
+)
 
 METAL, FINDING, DIAMOND = "Metal - V", "Finding - V", "Diamond - V"
 ITEMS = {
@@ -27,7 +34,10 @@ ITEMS = {
 	"F-22": {"item_name": "Finding 22", "item_group": FINDING, "stock_uom": "Gram"},
 	"D-1": {"item_name": "Diamond", "item_group": DIAMOND, "stock_uom": "Carat"},
 }
-TOLERANCES = {"custom_metal_tolerance": 0.5, "custom_diamond_tolerance": 0.02}
+TOLERANCES = {
+	"custom_daily_stock_metal_tolerance": 0.5,
+	"custom_daily_stock_diamond_tolerance": 0.02,
+}
 WAREHOUSE, KARIGAR, OTHER = "Final Polish WO - T", "Karigar 1 - T", "Waxing - T"
 
 
@@ -120,6 +130,28 @@ class TestComparison(_Base):
 			0,
 			"not set: nothing is tolerated",
 		)
+
+	def test_the_rate_tolerance_of_sales_documents_is_never_used(self):
+		"""quotation.validate_rate reads these as a percentage of the rate: 5 (%) is not 5 gram."""
+		used = {*dsr.TOLERANCE_FIELDS.values(), dsr.OTHER_TOLERANCE}
+		rate_fields = {
+			f"custom_{kind}_tolerance" for kind in ("metal", "diamond", "gemstone")
+		}
+		self.assertFalse(used & rate_fields)
+		self.assertEqual(
+			dsr.tolerance_of(METAL, dict.fromkeys(rate_fields, 5)),
+			0,
+			"a rate tolerance excuses no shortage",
+		)
+		self.assertLessEqual(
+			used, {field["fieldname"] for field in TOLERANCE_CUSTOM_FIELDS}
+		)
+
+	def test_weight_never_disagrees_with_the_quantity(self):
+		row = self.compare([("M-22", 95)], [_count("M-22", 95, gross_weight=90)])[
+			"M-22"
+		]
+		self.assertEqual((row.status, row.difference_weight), (dsr.MATCHED, 0))
 
 	def test_the_tolerance_itself_is_still_within(self):
 		for difference, status in (
@@ -584,6 +616,359 @@ class TestCountIsSubmittedByHand(_Base):
 			self.assertRaises(frappe.ValidationError),
 		):
 			count.on_trash()
+
+
+class TestCounting(_Base):
+	"""PhysicalStockReconciliation.set_daily_counts: what was typed becomes the counted quantity."""
+
+	def save(self, saved=None, item="M-22", **typed):
+		def document(values):
+			return frappe.get_doc(
+				{
+					"doctype": dsr.PHYSICAL,
+					"daily_stock_reconciliation": "DSR-1",
+					"items": [{"name": "row-1", "item_code": item, **values}],
+				}
+			)
+
+		doc = document({**(saved or {}), **typed})
+		with (
+			patch.object(
+				doc,
+				"get_doc_before_save",
+				return_value=document(saved) if saved else None,
+			),
+			patch.object(psr, "bulk_map", return_value=ITEMS),
+		):
+			doc.set_daily_counts()
+		row = doc.items[0]
+		return flt(row.qty), flt(row.gross_weight), row.counted
+
+	def test_a_weight_alone_gives_the_quantity(self):
+		self.assertEqual(self.save(gross_weight=95), (95, 95, 1))
+		self.assertEqual(self.save(item="D-1", gross_weight=1.68), (8.4, 1.68, 1))
+
+	def test_a_corrected_weight_reaches_the_quantity(self):
+		saved = {"qty": 95, "gross_weight": 95, "counted": 1}
+		self.assertEqual(self.save(saved, gross_weight=90), (90, 90, 1))
+		self.assertEqual(self.save(saved, gross_weight=100), (100, 100, 1))
+		saved = {"qty": 10, "gross_weight": 2, "counted": 1}
+		self.assertEqual(self.save(saved, "D-1", gross_weight=1.8), (9, 1.8, 1))
+
+	def test_a_corrected_quantity_reaches_the_weight(self):
+		saved = {"qty": 95, "gross_weight": 95, "counted": 1}
+		self.assertEqual(self.save(saved, qty=94), (94, 94, 1))
+		self.assertEqual(self.save(saved, qty=0), (0, 0, 1), "never 95 again")
+
+	def test_both_typed_and_different_is_refused(self):
+		saved = {"qty": 95, "gross_weight": 95, "counted": 1}
+		for before in (None, saved):
+			with self.assertRaises(frappe.ValidationError) as caught:
+				self.save(before, qty=80, gross_weight=70)
+			self.assertIn("Row #1", str(caught.exception))
+		self.assertEqual(self.save(saved, qty=80, gross_weight=80), (80, 80, 1))
+
+	def test_an_item_in_pieces_keeps_its_weight(self):
+		with patch.dict(ITEMS, {"P-1": {"stock_uom": "Nos"}}):
+			self.assertEqual(self.save(item="P-1", qty=3, gross_weight=7), (3, 7, 1))
+
+	def test_counted_is_ticked_by_a_figure_or_by_hand(self):
+		self.assertEqual(self.save(), (0, 0, 0))
+		self.assertEqual(self.save(qty=5), (5, 0, 1))
+		self.assertEqual(self.save(counted=1), (0, 0, 1), "really zero")
+
+	def test_a_negative_count_is_refused(self):
+		self.assertRaises(frappe.ValidationError, self.save, qty=-1)
+
+
+class TestChosenCount(_Base):
+	"""DailyStockReconciliation.link_chosen_count and what the count's own form does."""
+
+	def daily(self, **values):
+		doc = frappe.new_doc(dsr.DAILY)
+		doc.update(
+			{
+				"name": "DSR-1",
+				"company": "C",
+				"warehouse": WAREHOUSE,
+				"posting_date": "2026-12-28",
+				**values,
+			}
+		)
+		return doc
+
+	def choose(self, rows, docstatus=0, old=None, linked=(), chosen="P-1", **values):
+		"""``({item_code: counted}, freed counts, messages)`` after the save that chooses P-1."""
+		check = self.daily(physical_stock_reconciliation=chosen, **values)
+		count = frappe.get_doc(
+			{"doctype": dsr.PHYSICAL, "name": "P-1", "docstatus": docstatus}
+		)
+		for item_code, qty, counted in rows:
+			count.append(
+				"items", {"item_code": item_code, "qty": qty, "counted": counted}
+			)
+		for doc in (count, *count.items):
+			doc.db_set = lambda field, value, doc=doc, **kwargs: doc.set(field, value)
+		with (
+			patch.object(check, "get_doc_before_save", return_value=old),
+			patch.object(check, "physical_documents", return_value=list(linked)),
+			patch.object(frappe, "get_doc", return_value=count),
+			patch.object(frappe.db, "set_value") as set_value,
+			patch.object(frappe, "msgprint") as msgprint,
+		):
+			check.link_chosen_count()
+		self.linked_to = count.daily_stock_reconciliation
+		return (
+			{row.item_code: row.counted for row in count.items},
+			[call.args[1] for call in set_value.call_args_list],
+			" ".join(call.args[0] for call in msgprint.call_args_list),
+		)
+
+	def test_zero_in_an_earlier_count_is_counted(self):
+		"""100 g in the system and 0 in the count is a shortage, not an item nobody counted."""
+		for docstatus, advice in ((0, "untick Counted"), (1, "choose another count")):
+			ticks, _freed, message = self.choose(
+				[("M-22", 0, 0), ("M-18", 50, 0)], docstatus
+			)
+			self.assertEqual(ticks, {"M-22": 1, "M-18": 1})
+			self.assertEqual(self.linked_to, "DSR-1")
+			self.assertIn("M-22", message)
+			self.assertNotIn("M-18", message)
+			self.assertIn(advice, message)
+
+	def test_a_count_with_ticks_keeps_what_was_not_counted(self):
+		ticks, _freed, message = self.choose([("M-22", 0, 0), ("M-18", 50, 1)])
+		self.assertEqual((ticks, message), ({"M-22": 0, "M-18": 1}, ""))
+
+	def test_an_item_found_on_another_row_is_not_named_as_zero(self):
+		_ticks, _freed, message = self.choose([("M-22", 0, 0), ("M-22", 5, 0)])
+		self.assertEqual(message, "")
+
+	def test_the_count_chosen_before_is_freed(self):
+		old = self.daily(physical_stock_reconciliation="P-0")
+		self.assertEqual(self.choose([("M-22", 5, 0)], old=old)[1], ["P-0"])
+		old = self.daily(physical_stock_reconciliation="P-1")
+		self.assertEqual(self.choose([("M-22", 5, 0)], old=old)[1], [])
+
+	def test_another_warehouse_frees_every_count(self):
+		"""Also the one linked from its own form, which this check does not name."""
+		old = self.daily(warehouse=OTHER)
+		_ticks, freed, message = self.choose(
+			[], old=old, linked=["P-7", "P-8"], chosen=None
+		)
+		self.assertEqual(freed, ["P-7", "P-8"])
+		self.assertIn("P-7, P-8", message)
+
+	def test_a_count_released_on_its_own_form_is_forgotten(self):
+		def count(daily):
+			return frappe.get_doc(
+				{
+					"doctype": dsr.PHYSICAL,
+					"name": "P-1",
+					"daily_stock_reconciliation": daily,
+				}
+			)
+
+		for now, named, forgotten in (
+			(None, "P-1", True),
+			("DSR-2", "P-1", True),
+			(None, "P-9", False),
+			("DSR-1", "P-1", False),
+		):
+			doc = count(now)
+			with (
+				patch.object(doc, "get_doc_before_save", return_value=count("DSR-1")),
+				patch.object(frappe.db, "get_value", return_value=named),
+				patch.object(frappe.db, "set_value") as set_value,
+			):
+				doc.on_update()
+			self.assertEqual(
+				[call.args for call in set_value.call_args_list],
+				[(dsr.DAILY, "DSR-1", "physical_stock_reconciliation", None)]
+				if forgotten
+				else [],
+				(now, named),
+			)
+
+
+class TestFiguresStayTrue(_Base):
+	"""The figures of a daily check are those of its own count and stock, until it is submitted."""
+
+	def daily(self, warehouse=WAREHOUSE, system=100, physical=95, **values):
+		doc = frappe.new_doc(dsr.DAILY)
+		doc.update(
+			{
+				"name": "DSR-1",
+				"company": "C",
+				"warehouse": warehouse,
+				"posting_date": "2026-12-28",
+				**values,
+			}
+		)
+		doc.append("items", {"item_code": "M-22", "qty": system})
+		if physical is not None:
+			doc.append(
+				"stock_comparison",
+				{
+					"item_code": "M-22",
+					"system_qty": system,
+					"counted": 1,
+					"physical_qty": physical,
+					"physical_weight": physical,
+					"difference_qty": physical - system,
+					"status": dsr.SHORTAGE,
+					"likely_reason": "Likely: moved",
+				},
+			)
+		return doc
+
+	def compare(self, new, old):
+		with (
+			patch.object(dsr, "bulk_map", return_value=ITEMS),
+			patch.object(dsr, "find_reasons", return_value=({}, [])),
+			patch.object(new, "tolerances", return_value={}),
+			patch.object(frappe, "msgprint") as msgprint,
+		):
+			new.set_physical_side(old)
+		return new.stock_comparison[0], [
+			call.args[0] for call in msgprint.call_args_list
+		]
+
+	def test_a_save_keeps_the_counted_figures(self):
+		row, messages = self.compare(self.daily(), self.daily())
+		self.assertEqual(
+			(row.physical_qty, row.status, row.likely_reason),
+			(95, dsr.SHORTAGE, "Likely: moved"),
+		)
+		self.assertEqual(messages, [])
+
+	def test_another_warehouse_drops_the_counted_figures(self):
+		row, messages = self.compare(
+			self.daily(warehouse=OTHER, system=40), self.daily()
+		)
+		self.assertEqual(
+			(row.system_qty, row.counted, row.status), (40, 0, dsr.NOT_COUNTED)
+		)
+		self.assertEqual(messages, [])
+
+	def test_stock_fetched_after_the_count_is_said(self):
+		row, messages = self.compare(self.daily(system=40), self.daily())
+		self.assertEqual(row.difference_qty, 55)
+		self.assertIn("M-22: 100.000 &rarr; 40.000 Gram", messages[0])
+
+	def test_a_count_changed_after_get_physical_recon_is_refused(self):
+		doc = self.daily()
+		for now, allowed in ((95, True), (90, False), (None, False)):
+			counts = (
+				{}
+				if now is None
+				else {
+					"M-22": {"counted": 1, "physical_qty": now, "physical_weight": now}
+				}
+			)
+			with patch.object(doc, "counted_now", return_value=counts):
+				if allowed:
+					doc.check_ready()
+				else:
+					self.assertRaises(frappe.ValidationError, doc.check_ready)
+
+	def test_nothing_changes_while_it_waits_or_on_submit(self):
+		for state, docstatus in ((dsr.PENDING_CHIEF, 0), (dsr.SUBMITTED, 1)):
+			for change in (
+				{},
+				{"physical": 100},
+				{"system": 95},
+				{"warehouse": OTHER},
+				{"explanation": "Other"},
+				{"physical_stock_reconciliation": "P-2"},
+			):
+				old = self.daily(workflow_state=dsr.PENDING_CHIEF)
+				new = self.daily(
+					**{"workflow_state": state, "docstatus": docstatus, **change}
+				)
+				with patch.object(new, "get_doc_before_save", return_value=old):
+					if change:
+						self.assertRaises(frappe.ValidationError, new.validate)
+					else:
+						new.validate()
+
+
+class TestSystemStock(unittest.TestCase):
+	"""get_system_stock on ledger rows of its own, taken back after the test."""
+
+	BATCHED, PLAIN, DISABLED = "_DSR Batched", "_DSR Plain", "_DSR Disabled"
+	STORE, ELSEWHERE = "_DSR Store - T", "_DSR Elsewhere - T"
+
+	def setUp(self):
+		frappe.db.savepoint("dsr_system_stock")
+		self.addCleanup(frappe.db.rollback, save_point="dsr_system_stock")
+		self.entries = 0
+
+	def insert(self, doctype, **values):
+		self.entries += 1
+		values = {"name": f"_DSR-{self.entries}", **values}
+		frappe.db.bulk_insert(doctype, list(values), [list(values.values())])
+		return values["name"]
+
+	def ledger(self, item, at, warehouse=STORE, bundle=(), **values):
+		parent = f"_DSR-SBB-{self.entries}" if bundle else None
+		for batch, qty in bundle:
+			self.insert(
+				"Serial and Batch Entry", parent=parent, batch_no=batch, qty=qty
+			)
+		self.insert(
+			"Stock Ledger Entry",
+			item_code=item,
+			warehouse=warehouse,
+			posting_datetime=at,
+			serial_and_batch_bundle=parent,
+			**{"is_cancelled": 0, **values},
+		)
+
+	def test_the_balance_of_the_warehouse_at_the_end_of_the_day(self):
+		for item, batched, disabled in (
+			(self.BATCHED, 1, 0),
+			(self.PLAIN, 0, 0),
+			(self.DISABLED, 0, 1),
+		):
+			self.insert(
+				"Item",
+				name=item,
+				item_name=item,
+				item_group=METAL,
+				stock_uom="Gram",
+				is_stock_item=1,
+				has_batch_no=batched,
+				disabled=disabled,
+			)
+			self.insert("Bin", item_code=item, warehouse=self.STORE)
+		first, day, later = (
+			"2026-12-27 10:00:00",
+			"2026-12-28 23:00:00",
+			"2026-12-29 09:00:00",
+		)
+		self.ledger(self.BATCHED, first, bundle=[("B-1", 60), ("B-2", 5)])
+		self.ledger(self.BATCHED, day, bundle=[("B-1", -20.5), ("B-2", -5)])
+		self.ledger(self.BATCHED, day, batch_no="B-3", actual_qty=7)
+		self.ledger(self.BATCHED, day, bundle=[("B-1", 900)], is_cancelled=1)
+		self.ledger(self.BATCHED, later, bundle=[("B-1", 900)])
+		self.ledger(self.BATCHED, day, warehouse=self.ELSEWHERE, bundle=[("B-1", 900)])
+		self.ledger(self.PLAIN, first, actual_qty=12, qty_after_transaction=12)
+		self.ledger(self.PLAIN, day, actual_qty=0, qty_after_transaction=9)
+		self.ledger(self.PLAIN, later, actual_qty=1, qty_after_transaction=10)
+		self.ledger(self.DISABLED, day, actual_qty=3, qty_after_transaction=3)
+
+		self.assertEqual(
+			[
+				(row.item_code, row.batch_no, row.qty)
+				for row in dsr.get_system_stock(self.STORE, "2026-12-28")
+			],
+			[
+				(self.BATCHED, "B-1", 39.5),
+				(self.BATCHED, "B-3", 7),
+				(self.PLAIN, None, 9),
+			],
+		)
 
 
 class TestRecordOnly(unittest.TestCase):

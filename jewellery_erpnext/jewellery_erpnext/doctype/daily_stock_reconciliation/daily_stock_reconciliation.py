@@ -76,14 +76,16 @@ NOT_COUNTED, MATCHED, WITHIN, EXCESS, SHORTAGE = (
 	"Shortage",
 )
 
-# Company tolerance field per item group; every other group uses OTHER_TOLERANCE.
+# Company tolerance field per item group, in the item's own unit; every other group uses OTHER_TOLERANCE.
+# Not Company's Metal / Diamond / Gemstone Tolerance: those are a percentage of the rate
+# (quotation.validate_rate). See patches.add_daily_stock_tolerance_fields.
 TOLERANCE_FIELDS = {
-	"Metal - V": "custom_metal_tolerance",
-	"Finding - V": "custom_metal_tolerance",
-	"Diamond - V": "custom_diamond_tolerance",
-	"Gemstone - V": "custom_gemstone_tolerance",
+	"Metal - V": "custom_daily_stock_metal_tolerance",
+	"Finding - V": "custom_daily_stock_metal_tolerance",
+	"Diamond - V": "custom_daily_stock_diamond_tolerance",
+	"Gemstone - V": "custom_daily_stock_gemstone_tolerance",
 }
-OTHER_TOLERANCE = "custom_other_tolerance"
+OTHER_TOLERANCE = "custom_daily_stock_other_tolerance"
 
 HEADER_FIELDS = ("company", "posting_date", "warehouse")
 APPROVAL_FIELDS = (
@@ -183,7 +185,10 @@ def _stock_key(rows):
 def physical_totals(rows, items):
 	"""``{item_code: {counted, physical_qty, physical_weight}}`` over the rows of every Physical Stock
 	Reconciliation. Rows nobody counted add nothing, so several documents (boxes) that each list
-	every item add up right. ``items``: ``{item_code: {stock_uom}}``."""
+	every item add up right. ``items``: ``{item_code: {stock_uom}}``.
+
+	The status, the tolerance and the approval use the quantity, so the weight of a gram or carat item
+	is always the quantity's own; a typed weight counts only while the row has no quantity."""
 	totals = {}
 	for row in rows:
 		if not row.get("item_code") or not cint(row.get("counted")):
@@ -193,12 +198,9 @@ def physical_totals(rows, items):
 			row.item_code, {"counted": 1, "physical_qty": 0.0, "physical_weight": 0.0}
 		)
 		weight = flt(row.get("gross_weight"))
-		entry["physical_qty"] += flt(row.get("qty")) or (
-			weight / factor if factor else 0
-		)
-		entry["physical_weight"] += (
-			flt(row.get("gross_weight")) or flt(row.get("qty")) * factor
-		)
+		qty = flt(row.get("qty")) or (weight / factor if factor else 0)
+		entry["physical_qty"] += qty
+		entry["physical_weight"] += qty * factor if factor else weight
 	return totals
 
 
@@ -440,6 +442,11 @@ class DailyStockReconciliation(Document):
 				"Warehouse", self.warehouse, "department"
 			)
 
+	def header_changed(self, old):
+		return bool(old) and any(
+			cstr(old.get(f)) != cstr(self.get(f)) for f in HEADER_FIELDS
+		)
+
 	def load_system_stock(self):
 		self.stock_fetched_on = now_datetime()
 		self.set("items", get_system_stock(self.warehouse, self.posting_date))
@@ -449,7 +456,7 @@ class DailyStockReconciliation(Document):
 		re-fetched document, or a changed header. What the browser sent is never stored."""
 		if (
 			old
-			and not any(cstr(old.get(f)) != cstr(self.get(f)) for f in HEADER_FIELDS)
+			and not self.header_changed(old)
 			and _stock_key(old.items) == _stock_key(self.items)
 			and get_datetime(old.stock_fetched_on)
 			== get_datetime(self.stock_fetched_on)
@@ -503,21 +510,74 @@ class DailyStockReconciliation(Document):
 		"""Write this check's ID on the chosen count (and take it off the one chosen before). The count
 		itself is never created, saved or submitted from here."""
 		old = self.get_doc_before_save()
+		chosen = self.physical_stock_reconciliation
 		before = old.physical_stock_reconciliation if old else None
-		if before == self.physical_stock_reconciliation:
-			return
-		if before:
+		if self.header_changed(old):
+			self.free_counts_of_old_header()
+		elif before and before != chosen:
 			frappe.db.set_value(PHYSICAL, before, "daily_stock_reconciliation", None)
-		if not self.physical_stock_reconciliation:
+		if not chosen or before == chosen:
 			return
-		count = frappe.get_doc(PHYSICAL, self.physical_stock_reconciliation)
+		count = frappe.get_doc(PHYSICAL, chosen)
 		if count.daily_stock_reconciliation != self.name:
 			count.db_set("daily_stock_reconciliation", self.name)
-		for (
-			row
-		) in count.items:  # a count made without a daily check has no Counted ticks
-			if not cint(row.counted) and (flt(row.qty) or flt(row.gross_weight)):
-				row.db_set("counted", 1, update_modified=False)
+		self.tick_counted_rows(count)
+
+	def free_counts_of_old_header(self):
+		"""The counts linked so far are of another warehouse, date or company. One linked from its own
+		form is not named on this check, so all of them are looked up."""
+		freed = [
+			name
+			for name in self.physical_documents()
+			if name != self.physical_stock_reconciliation
+		]
+		for name in freed:
+			frappe.db.set_value(PHYSICAL, name, "daily_stock_reconciliation", None)
+		if freed:
+			frappe.msgprint(
+				_(
+					"{0} was counted for the earlier company, warehouse or date, so it no longer belongs to this check. Its status is unchanged. Choose a count of {1}."
+				).format(frappe.bold(", ".join(freed)), frappe.bold(self.warehouse)),
+				title=_("Choose Another Count"),
+				indicator="orange",
+			)
+
+	def tick_counted_rows(self, count):
+		"""A count made without a daily check has no Counted ticks (the box is hidden there): what it
+		lists was counted, and 0 means none was found. A count that has ticks was made for a daily
+		check, where a row without one is an item nobody counted."""
+		rows = [row for row in count.items if row.item_code]
+		has_ticks = any(cint(row.counted) for row in rows)
+		found = {row.item_code for row in rows if flt(row.qty) or flt(row.gross_weight)}
+		zero = []
+		for row in rows:
+			filled = flt(row.qty) or flt(row.gross_weight)
+			if cint(row.counted) or (has_ticks and not filled):
+				continue
+			row.db_set("counted", 1, update_modified=False)
+			if row.item_code not in found and row.item_code not in zero:
+				zero.append(row.item_code)
+		if not zero:
+			return
+		more = len(zero) - MAX_MESSAGE_ITEMS
+		names = ", ".join(zero[:MAX_MESSAGE_ITEMS]) + (
+			" " + _("and {0} more").format(more) if more > 0 else ""
+		)
+		frappe.msgprint(
+			_(
+				"{0} has quantity 0 for these items, so they are counted as zero: {1}"
+			).format(frappe.bold(count.name), escape_html(names))
+			+ "<br><br>"
+			+ (
+				_(
+					"If one was not counted, untick Counted on its row there, then click Get Physical Recon."
+				)
+				if count.docstatus == 0
+				else _("If one was not counted, choose another count.")
+			),
+			title=_("Counted as Zero"),
+			indicator="orange",
+		)
 
 	def physical_documents(self, docstatus=None):
 		filters = {"daily_stock_reconciliation": self.name}
@@ -542,7 +602,10 @@ class DailyStockReconciliation(Document):
 
 	def set_physical_side(self, old):
 		"""Compare the system stock with the counts. The counts are read by Get Physical Recon only
-		(``flags.get_physical_recon``); any other save keeps the figures already saved."""
+		(``flags.get_physical_recon``); any other save keeps the figures already saved, unless they are
+		those of another warehouse, date or company."""
+		if self.header_changed(old):
+			old = None
 		if self.flags.get_physical_recon:
 			physical = self.counted_now()
 		else:
@@ -566,6 +629,7 @@ class DailyStockReconciliation(Document):
 			if r.difference_qty
 		]
 		rows = build_comparison(self.items, physical, items, self.tolerances())
+		self.warn_stock_changed_after_count(old, rows)
 		if self.flags.get_physical_recon or before != [
 			(r.item_code, r.difference_qty) for r in rows if r.difference_qty
 		]:
@@ -582,6 +646,37 @@ class DailyStockReconciliation(Document):
 				reasons.get(row.item_code) if row.difference_qty else None
 			)
 		self.set("stock_comparison", rows)
+
+	def warn_stock_changed_after_count(self, old, rows):
+		"""The stock was fetched again: the count is older than the stock it is now compared with."""
+		counted = {
+			r.item_code: flt(r.system_qty, PRECISION)
+			for r in (old.stock_comparison if old else [])
+			if r.counted
+		}
+		moved = [
+			f"{escape_html(r.item_code)}: {counted[r.item_code]:.{PRECISION}f} &rarr; "
+			f"{r.system_qty:.{PRECISION}f} {escape_html(r.stock_uom or '')}"
+			for r in rows
+			if r.item_code in counted and counted[r.item_code] != r.system_qty
+		]
+		if not moved:
+			return
+		if len(moved) > MAX_MESSAGE_ITEMS:
+			moved[MAX_MESSAGE_ITEMS:] = [
+				_("... and {0} more items in Stock Comparison.").format(
+					len(moved) - MAX_MESSAGE_ITEMS
+				)
+			]
+		frappe.msgprint(
+			_(
+				"The system stock of these items changed after they were counted. Count them again, or check what moved."
+			)
+			+ "<br><br>"
+			+ "<br>".join(moved),
+			title=_("Stock Changed After the Count"),
+			indicator="orange",
+		)
 
 	def tolerances(self):
 		fields = [

@@ -110,7 +110,8 @@ async function set_child_pure_weight(frm, cdt, cdn) {
 // },
 
 // Counting for a Daily Stock Reconciliation: one row per item, quantity left empty until counted.
-// "Counted" ticks itself when a quantity or weight is entered; tick it by hand for a real zero.
+// "Counted" ticks itself when a quantity or weight is entered and unticks itself when both are cleared;
+// tick it by hand for a real zero.
 frappe.ui.form.on("Physical Stock Reconciliation", {
 	setup(frm) {
 		frm.set_query("daily_stock_reconciliation", () => ({
@@ -168,8 +169,16 @@ async function daily_fetch_items(frm) {
 
 function daily_mark_counted(frm, cdt, cdn) {
 	const row = locals[cdt][cdn];
-	if (!frm.doc.daily_stock_reconciliation || cint(row.counted)) return;
-	if (flt(row.qty) || flt(row.gross_weight)) frappe.model.set_value(cdt, cdn, "counted", 1);
+	if (!frm.doc.daily_stock_reconciliation) return;
+	const counted = flt(row.qty) || flt(row.gross_weight) ? 1 : 0;
+	if (cint(row.counted) === counted) return;
+	frappe.model.set_value(cdt, cdn, "counted", counted);
+	if (!counted) {
+		frappe.show_alert({
+			message: __("Row {0} is not counted now. Tick Counted if it is really zero.", [row.idx]),
+			indicator: "orange",
+		});
+	}
 }
 
 // Item, Quantity, Weight, Counted for a daily count; the usual columns otherwise.
