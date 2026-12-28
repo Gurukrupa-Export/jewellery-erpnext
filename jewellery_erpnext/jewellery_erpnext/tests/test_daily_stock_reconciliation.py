@@ -105,6 +105,10 @@ class TestComparison(_Base):
 		row = self.compare([("D-1", 10)], [_count("D-1", 9)])["D-1"]
 		self.assertEqual((row.difference_qty, row.difference_weight), (-1, -0.2))
 
+	def test_a_weight_alone_gives_the_quantity(self):
+		row = self.compare([("D-1", 8.4)], [_count("D-1", 0, gross_weight=1.68)])["D-1"]
+		self.assertEqual((row.physical_qty, row.status), (8.4, dsr.MATCHED))
+
 	def test_tolerance_is_per_item_group(self):
 		self.assertEqual(dsr.tolerance_of(METAL, TOLERANCES), 0.5)
 		self.assertEqual(
@@ -498,6 +502,50 @@ class TestCountIsSubmittedByHand(_Base):
 
 	def test_the_daily_check_never_submits_it(self):
 		self.assertFalse(hasattr(dsr.DailyStockReconciliation, "on_submit"))
+
+	def test_only_a_free_count_of_the_same_warehouse_and_date_is_chosen(self):
+		good = {
+			"doctype": dsr.PHYSICAL,
+			"company": "C",
+			"set_warehouse": WAREHOUSE,
+			"posting_date": "2026-12-28",
+			"docstatus": 0,
+		}
+		check = frappe.new_doc(dsr.DAILY)
+		check.update(
+			{
+				"name": "DSR-1",
+				"company": "C",
+				"warehouse": WAREHOUSE,
+				"posting_date": "2026-12-28",
+				"physical_stock_reconciliation": "P-1",
+			}
+		)
+		for change, allowed in (
+			({}, True),
+			({"docstatus": 1}, True),
+			({"daily_stock_reconciliation": "DSR-1"}, True),
+			({"docstatus": 2}, False),
+			({"daily_stock_reconciliation": "DSR-2"}, False),
+			({"stock_reconcillation": "SR-1"}, False),
+			({"set_warehouse": OTHER}, False),
+			({"posting_date": "2026-12-27"}, False),
+		):
+			count, real = frappe.get_doc({**good, **change}), frappe.get_doc
+
+			def get_doc(*args, count=count, real=real, **kwargs):
+				return count if args == (dsr.PHYSICAL, "P-1") else real(*args, **kwargs)
+
+			with (
+				patch.object(count, "check_permission"),
+				patch.object(frappe, "get_doc", side_effect=get_doc),
+			):
+				if allowed:
+					check.validate_chosen_count()
+				else:
+					self.assertRaises(
+						frappe.ValidationError, check.validate_chosen_count
+					)
 
 	def test_by_hand_before_and_after_the_daily_check(self):
 		for docstatus, state in (

@@ -23,25 +23,32 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 		}));
 		// Submitted counts are cancelled with their check, by the server.
 		frm.ignore_doctypes_on_cancel_all = ["Physical Stock Reconciliation"];
+		// An existing count is chosen here, never created: no "+" in Connections or in the field.
+		frm.set_query("physical_stock_reconciliation", () => ({
+			filters: {
+				company: frm.doc.company,
+				set_warehouse: frm.doc.warehouse,
+				posting_date: frm.doc.posting_date,
+				docstatus: ["!=", 2],
+				stock_reconcillation: ["is", "not set"],
+				daily_stock_reconciliation: ["in", ["", frm.doc.name]],
+			},
+		}));
+		const can_create = frm.can_create.bind(frm);
+		frm.can_create = (doctype) => doctype !== "Physical Stock Reconciliation" && can_create(doctype);
 		dsr_set_formatters();
 	},
 
 	refresh(frm) {
 		dsr_set_formatters();
+		frm.set_df_property("physical_stock_reconciliation", "only_select", 1);
 		const editable =
 			frm.doc.docstatus === 0 && ["", "Draft"].includes(frm.doc.workflow_state || "");
 		frm.toggle_display("get_warehouse_wise_stock", editable);
 		frm.toggle_display("get_physical_recon", editable && !frm.is_new());
-		["company", "posting_date", "warehouse", "explanation"].forEach((field) =>
+		["company", "posting_date", "warehouse", "physical_stock_reconciliation", "explanation"].forEach((field) =>
 			frm.set_df_property(field, "read_only", editable ? 0 : 1)
 		);
-		if (editable && !frm.is_new() && (frm.doc.items || []).length) {
-			frm.add_custom_button(__("Enter Physical Stock"), () =>
-				frappe.new_doc("Physical Stock Reconciliation", {
-					daily_stock_reconciliation: frm.doc.name,
-				})
-			);
-		}
 		if (frm.doc.warehouse && !frm.is_new()) {
 			frm.add_custom_button(
 				__("Stock Ledger"),
@@ -99,6 +106,7 @@ function dsr_clear_stock(frm) {
 	["items", "item_group_summary", "stock_comparison", "purity_difference", "mismatch_trail"].forEach(
 		(table) => frm.clear_table(table)
 	);
+	frm.doc.physical_stock_reconciliation = null;
 	frm.doc.stock_fetched_on = null;
 	frm.doc.grand_total_gram = 0;
 	frm.refresh_fields();
