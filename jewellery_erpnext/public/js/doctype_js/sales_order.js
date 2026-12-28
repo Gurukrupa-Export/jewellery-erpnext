@@ -2449,3 +2449,76 @@ let get_sales_type = (frm) => {
 		});
 	}
 };
+
+// One serial, one open Sales Order (doc_events/sales_order_serial_hold.py).
+frappe.ui.form.on("Sales Order", {
+	refresh: function (frm) {
+		if (!frm.doc.custom_closed) return;
+		frm.disable_save();
+		frm.page.set_indicator(__("Closed"), "gray");
+		frm.dashboard.clear_headline(); // drops "Submit this document to confirm"
+		frm.set_intro(
+			__("Closed: {0}", [frappe.utils.escape_html(frm.doc.custom_closed_reason || "")]),
+			"orange"
+		);
+	},
+	before_save: async function (frm) {
+		delete frm.doc.__so_close_reason;
+		const { message: holds } = await frappe.call({
+			method: "jewellery_erpnext.jewellery_erpnext.doc_events.sales_order_serial_hold.get_serial_holds",
+			args: { doc: frm.doc },
+		});
+		// A submitted order, or a draft this user may not close: the server explains why.
+		if (!holds || !holds.length || holds.some((hold) => !hold.can_close)) return;
+
+		const reason = await ask_to_close_sales_orders(holds);
+		if (!reason) {
+			frappe.validated = false;
+			return;
+		}
+		frm.doc.__so_close_reason = reason;
+	},
+});
+
+// Resolves to the reason on "Yes", or to null if the user says no or closes the dialog.
+function ask_to_close_sales_orders(holds) {
+	const escape = frappe.utils.escape_html;
+	const orders = [...new Set(holds.map((hold) => hold.sales_order))];
+	const lines = orders.map((order) => {
+		const shared = holds.filter((hold) => hold.sales_order === order);
+		const left_out = shared[0].left_out;
+		let line = __("Sales Order {0} already exists for Serial No {1}. It will be closed.", [
+			escape(order).bold(),
+			escape(shared.map((hold) => hold.serial_no).join(", ")).bold(),
+		]);
+		if (left_out.length) {
+			line += `<br>${__("Not in this new order, so they will be dropped ({0}):", [
+				left_out.length,
+			])}<div style="max-height: 150px; overflow-y: auto">${escape(left_out.join(", "))}</div>`;
+		}
+		return `<p>${line}</p>`;
+	});
+
+	return new Promise((resolve) => {
+		let reason = null;
+		const dialog = new frappe.ui.Dialog({
+			title: __("Sales Order already created"),
+			fields: [
+				{
+					fieldtype: "HTML",
+					options: `${lines.join("")}<p>${__("Close and create a new one?")}</p>`,
+				},
+				{ fieldtype: "Small Text", fieldname: "reason", label: __("Reason"), reqd: 1 },
+			],
+			primary_action_label: __("Yes"),
+			primary_action(values) {
+				reason = (values.reason || "").trim();
+				if (reason) dialog.hide();
+			},
+			secondary_action_label: __("No"),
+			secondary_action: () => dialog.hide(),
+		});
+		dialog.onhide = () => resolve(reason);
+		dialog.show();
+	});
+}
