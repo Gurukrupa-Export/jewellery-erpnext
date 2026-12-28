@@ -1,0 +1,179 @@
+{
+ "actions": [],
+ "creation": "2026-12-28 14:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "item_code",
+  "item_name",
+  "item_group",
+  "stock_uom",
+  "counted",
+  "column_break_qty",
+  "system_qty",
+  "physical_qty",
+  "difference_qty",
+  "column_break_weight",
+  "system_weight",
+  "physical_weight",
+  "difference_weight",
+  "status",
+  "tolerance",
+  "reason_section",
+  "likely_reason"
+ ],
+ "fields": [
+  {
+   "columns": 3,
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Item Code",
+   "options": "Item",
+   "read_only": 1,
+   "sticky": 1
+  },
+  {
+   "fieldname": "item_name",
+   "fieldtype": "Data",
+   "label": "Item Name",
+   "read_only": 1
+  },
+  {
+   "fieldname": "item_group",
+   "fieldtype": "Link",
+   "label": "Item Group",
+   "options": "Item Group",
+   "read_only": 1
+  },
+  {
+   "columns": 1,
+   "fieldname": "stock_uom",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "UOM",
+   "options": "UOM",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "counted",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Counted",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_qty",
+   "fieldtype": "Column Break",
+   "read_only": 1
+  },
+  {
+   "columns": 2,
+   "fieldname": "system_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "System Qty",
+   "precision": "3",
+   "read_only": 1,
+   "width": "90"
+  },
+  {
+   "columns": 2,
+   "fieldname": "physical_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Physical Qty",
+   "precision": "3",
+   "read_only": 1,
+   "width": "95"
+  },
+  {
+   "columns": 2,
+   "description": "Physical Stock - System Stock. Positive = excess, negative = shortage.",
+   "fieldname": "difference_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Diff. Qty",
+   "precision": "3",
+   "read_only": 1,
+   "width": "75"
+  },
+  {
+   "fieldname": "column_break_weight",
+   "fieldtype": "Column Break",
+   "read_only": 1
+  },
+  {
+   "description": "System Stock in grams (carat x 0.2). 0 for units without a weight, such as Nos.",
+   "fieldname": "system_weight",
+   "fieldtype": "Float",
+   "label": "System Weight (g)",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "description": "The weight typed in the Physical Stock Reconciliation, else Physical Stock in grams.",
+   "fieldname": "physical_weight",
+   "fieldtype": "Float",
+   "label": "Physical Weight (g)",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "columns": 2,
+   "description": "Physical Weight - System Weight. 0 for units without a weight, such as Nos.",
+   "fieldname": "difference_weight",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Diff. Weight (g)",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "columns": 3,
+   "description": "Not Counted, Matched, Within Tolerance, Excess or Shortage.",
+   "fieldname": "status",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Status",
+   "read_only": 1,
+   "width": "135"
+  },
+  {
+   "description": "From Company, section Daily Stock Reconciliation Tolerance, by item group. A bigger difference needs approval.",
+   "fieldname": "tolerance",
+   "fieldtype": "Float",
+   "label": "Tolerance",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reason_section",
+   "fieldtype": "Section Break",
+   "read_only": 1
+  },
+  {
+   "columns": 8,
+   "description": "What the ERPNext records say about this difference. A lead to check, not a proof.",
+   "fieldname": "likely_reason",
+   "fieldtype": "Small Text",
+   "in_list_view": 1,
+   "label": "Likely Reason",
+   "read_only": 1
+  }
+ ],
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-28 17:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Jewellery Erpnext",
+ "name": "Daily Stock Comparison",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
