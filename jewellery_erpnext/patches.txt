@@ -192,4 +192,5 @@ jewellery_erpnext.patches.backfill_eir_received_gross_wt_with_finding #2026-12-2
 jewellery_erpnext.patches.add_stock_entry_loss_type_field #2026-12-22 Process Loss Stock Entry: Loss Type field, Employee shown
 jewellery_erpnext.patches.add_sales_order_close_fields #2026-12-23 Closed / Reason on draft Sales Orders replaced by a newer one
 jewellery_erpnext.patches.copy_issue_remarks_to_department_ir_receive #2026-12-28 Department IR: Receives show their Issue's Remarks (existing Receives filled)
+jewellery_erpnext.patches.add_stock_entry_source_target_qty_fields #2026-12-28 Repack Stock Entry: Total Source Qty and Total Target Qty (existing Repacks filled), totals in two columns
 jewellery_erpnext.patches.ensure_read_path_indexes

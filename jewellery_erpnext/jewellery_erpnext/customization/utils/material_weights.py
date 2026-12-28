@@ -103,6 +103,13 @@ TARGET_FIELDS = {
 	"gemstone_pcs": "custom_total_gemstone_pcs",
 }
 
+# Each side of a Repack on its own. Unlike TARGET_FIELDS these count every row, finished
+# goods included, and stay 0 on any other purpose.
+SOURCE_TARGET_FIELDS = {
+	"source": "custom_total_source_qty",
+	"target": "custom_total_target_qty",
+}
+
 
 def _get(row, fieldname):
 	"""Read ``fieldname`` off a row that may be a dict or a Document/namespace."""
@@ -153,8 +160,23 @@ def material_totals(rows):
 	return totals
 
 
+def source_target_qty(rows):
+	"""``{source, target}``: row qty summed per side, as keyed, rounded once on the total."""
+	source = target = 0.0
+	for row in rows or []:
+		qty = flt(_get(row, "qty"))
+		if _get(row, "s_warehouse"):
+			source += qty
+		if _get(row, "t_warehouse"):
+			target += qty
+	return {
+		"source": flt(source, WEIGHT_PRECISION),
+		"target": flt(target, WEIGHT_PRECISION),
+	}
+
+
 def set_material_totals(doc, method=None):
-	"""Stamp the six header totals. Wired to Stock Entry ``validate``.
+	"""Stamp the six material totals, then the two Repack side totals. Wired to ``validate``.
 
 	``validate`` and not ``before_validate`` for three independent reasons: the earlier hook
 	runs ``CustomStockEntry.update_batches``, which REPLACES ``self.items`` wholesale when it
@@ -166,5 +188,16 @@ def set_material_totals(doc, method=None):
 	"""
 	totals = material_totals(doc.get("items"))
 	for key, fieldname in TARGET_FIELDS.items():
+		if hasattr(doc, fieldname) or doc.meta.has_field(fieldname):
+			doc.set(fieldname, totals[key])
+
+	set_source_target_qty(doc)
+
+
+def set_source_target_qty(doc):
+	"""Stamp Total Source Qty / Total Target Qty: Repack only, 0 on every other purpose."""
+	rows = doc.get("items") if doc.get("purpose") == "Repack" else []
+	totals = source_target_qty(rows)
+	for key, fieldname in SOURCE_TARGET_FIELDS.items():
 		if hasattr(doc, fieldname) or doc.meta.has_field(fieldname):
 			doc.set(fieldname, totals[key])

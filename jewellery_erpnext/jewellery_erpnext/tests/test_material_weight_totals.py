@@ -394,3 +394,61 @@ class TestSetMaterialTotals(_Base):
 			mw.set_material_totals(doc)
 		self.assertAlmostEqual(doc.custom_total_metal_weight, 2.0, places=3)
 		self.assertFalse(hasattr(doc, "custom_total_diamond_pcs"))
+
+
+# ---------------------------------------------------------------------------
+# W50-W56: Total Source Qty / Total Target Qty, Repack only
+# ---------------------------------------------------------------------------
+class TestSourceTargetQty(_Base):
+	def _doc(self, rows, purpose="Repack", fields=None):
+		if fields is None:
+			fields = list(mw.SOURCE_TARGET_FIELDS.values())
+		doc = _FakeDoc(items=rows, purpose=purpose, meta=_FakeMeta(fields))
+		for f in fields:
+			setattr(doc, f, 0)
+		return doc
+
+	def _stamp(self, doc):
+		with pinned_rounding():
+			mw.set_material_totals(doc)
+		return doc
+
+	def assertSides(self, doc, source, target):
+		self.assertAlmostEqual(doc.custom_total_source_qty, source, places=3)
+		self.assertAlmostEqual(doc.custom_total_target_qty, target, places=3)
+
+	def test_w50_each_side_is_summed_on_its_own(self):
+		doc = self._stamp(
+			self._doc([row("M", 0.09), row("F", 0.01), produce("ML", 0.09), produce("FL", 0.01)])
+		)
+		self.assertSides(doc, 0.1, 0.1)
+
+	def test_w51_unequal_sides(self):
+		doc = self._stamp(self._doc([row("M", 1.0), produce("M", 0.98)]))
+		self.assertSides(doc, 1.0, 0.98)
+
+	def test_w52_finished_goods_rows_count(self):
+		"""The material totals leave a design-code row out; these count every row."""
+		doc = self._stamp(self._doc([row("MU00122", 1, uom="Nos"), produce("M", 2.614)]))
+		self.assertSides(doc, 1.0, 2.614)
+
+	def test_w53_other_purposes_store_zero(self):
+		"""Including an entry whose purpose was changed after the totals were stamped."""
+		doc = self._stamp(self._doc([transfer("M", 2.0)], purpose="Material Transfer"))
+		self.assertSides(doc, 0.0, 0.0)
+
+		doc = self._stamp(self._doc([row("M", 1.0), produce("M", 1.0)]))
+		doc.purpose = "Material Issue"
+		self.assertSides(self._stamp(doc), 0.0, 0.0)
+
+	def test_w54_recomputes_rather_than_accumulating(self):
+		doc = self._doc([row("M", 4.0), produce("M", 4.0)])
+		self.assertSides(self._stamp(self._stamp(doc)), 4.0, 4.0)
+
+	def test_w55_missing_fields_do_not_break_the_save(self):
+		doc = self._stamp(self._doc([row("M", 1.0)], fields=[]))
+		self.assertFalse(hasattr(doc, "custom_total_source_qty"))
+
+	def test_w56_rounded_once_on_the_total(self):
+		doc = self._stamp(self._doc([row("D", 0.1234, uom="Carat")] * 3))
+		self.assertSides(doc, 0.370, 0.0)
