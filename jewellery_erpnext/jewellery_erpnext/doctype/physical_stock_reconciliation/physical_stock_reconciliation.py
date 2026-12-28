@@ -4,17 +4,30 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
+from frappe.utils import cint, flt
 
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
 	CHILD_STATUS_FIELD,
 	DRAFT_STATE,
+	GRAM_FACTORS,
 	LOCKED_CHILD_TABLES,
+	PRECISION,
 	_has_field,
 	check_items_locked_in_approval,
 	pure_weight,
 	purity_items,
 	reconciliation_status,
 )
+from jewellery_erpnext.utils import bulk_map
+
+DAILY = "Daily Stock Reconciliation"
+
+
+def _counted_rows(doc):
+	return doc.get("daily_stock_reconciliation"), [
+		(row.item_code, flt(row.qty), flt(row.gross_weight), cint(row.counted))
+		for row in doc.get("items") or []
+	]
 
 
 class PhysicalStockReconciliation(Document):
@@ -27,12 +40,50 @@ class PhysicalStockReconciliation(Document):
 			LOCKED_CHILD_TABLES,
 			self.get("stock_reconcillation"),
 		)
+		if self.get("daily_stock_reconciliation"):
+			self.set_daily_header()
 
 	def validate(self):
+		self.validate_daily_link()
 		self.validate_stock_reconciliation_link()
 		self.set_stock_reconciliation_status()
 		self.validate_item_codes()
+		self.set_daily_counts()
 		self.set_pure_weight()
+
+	def on_update(self):
+		self.release_from_daily_check()
+
+	def before_cancel(self):
+		"""The count of a daily check that is sent or submitted stays with it. Cancelling the check frees
+		the count, with its status unchanged."""
+		self.check_daily_in_draft()
+
+	def on_trash(self):
+		self.check_daily_in_draft()
+
+	def check_daily_in_draft(self):
+		daily = self.get("daily_stock_reconciliation")
+		state = daily and frappe.db.get_value(
+			DAILY, daily, ["docstatus", "workflow_state"], as_dict=True
+		)
+		if state and (
+			state.docstatus == 1
+			or (
+				state.docstatus == 0
+				and state.workflow_state not in (None, "", DRAFT_STATE)
+			)
+		):
+			frappe.throw(
+				_(
+					"This count belongs to {0}, which is {1}. It can be cancelled or deleted only "
+					"while {0} is in Draft."
+				).format(
+					frappe.bold(daily),
+					reconciliation_status(state.workflow_state, state.docstatus),
+				),
+				title=_("Daily Stock Reconciliation Not in Draft"),
+			)
 
 	def before_submit(self):
 		"""A child is submitted together with its Stock Reconciliation (submit_child_reconciliations,
@@ -126,6 +177,139 @@ class PhysicalStockReconciliation(Document):
 				pure_weight(row.qty, purities[row.item_code])
 				if row.item_code in purities
 				else 0.0
+			)
+
+	# --- counts for a Daily Stock Reconciliation --------------------------------------------------
+
+	def set_daily_header(self):
+		"""Company and warehouse are the daily check's own, whatever the form sent."""
+		daily = frappe.db.get_value(
+			DAILY,
+			self.daily_stock_reconciliation,
+			["company", "warehouse", "department", "posting_date"],
+			as_dict=True,
+		)
+		if not daily:
+			return
+		self.company, self.set_warehouse = daily.company, daily.warehouse
+		self.department, self.posting_date = daily.department, daily.posting_date
+		self.purpose = self.purpose or "Stock Reconciliation"
+		for row in self.get("items") or []:
+			row.warehouse = daily.warehouse
+
+	def validate_daily_link(self):
+		"""A count belongs to one document, and changes only while its daily check is in Draft."""
+		old = self.get_doc_before_save()
+		linked = {
+			self.get("daily_stock_reconciliation"),
+			old.get("daily_stock_reconciliation") if old else None,
+		} - {None, ""}
+		if not linked:
+			return
+		if self.get("stock_reconcillation") and self.get("daily_stock_reconciliation"):
+			frappe.throw(
+				_(
+					"Link either a Stock Reconciliation or a Daily Stock Reconciliation, not both."
+				)
+			)
+		if self.docstatus == 1 and old and _counted_rows(self) == _counted_rows(old):
+			return  # submitted by the user as it was saved: allowed whatever the daily check's state
+		for name in sorted(linked):
+			daily = frappe.db.get_value(
+				DAILY, name, ["docstatus", "workflow_state"], as_dict=True
+			)
+			if daily and (
+				daily.docstatus != 0
+				or daily.workflow_state not in (None, "", DRAFT_STATE)
+			):
+				frappe.throw(
+					_(
+						"{0} is {1}. Its count can be entered or changed only while it is in Draft."
+					).format(
+						frappe.bold(name),
+						reconciliation_status(daily.workflow_state, daily.docstatus),
+					),
+					title=_("Daily Stock Reconciliation Not in Draft"),
+				)
+
+	def release_from_daily_check(self):
+		"""The link was taken off here: the daily check that names this count as its chosen one forgets
+		it too, so that a count (this one again, or another) can be chosen."""
+		old = self.get_doc_before_save()
+		daily = old.get("daily_stock_reconciliation") if old else None
+		if not daily or daily == self.get("daily_stock_reconciliation"):
+			return
+		if (
+			frappe.db.get_value(DAILY, daily, "physical_stock_reconciliation")
+			== self.name
+		):
+			frappe.db.set_value(DAILY, daily, "physical_stock_reconciliation", None)
+
+	def set_daily_counts(self):
+		"""A row is counted when it has a quantity or a weight, or is ticked Counted (really zero)."""
+		if not self.get("daily_stock_reconciliation"):
+			return
+		units = bulk_map("Item", [row.item_code for row in self.items], ["stock_uom"])
+		old = self.get_doc_before_save()
+		saved = {row.name: row for row in (old.items if old else [])}
+		for row in self.items:
+			if flt(row.qty) < 0 or flt(row.gross_weight) < 0:
+				frappe.throw(
+					_("Row #{0}: a counted quantity can't be negative.").format(row.idx)
+				)
+			factor = GRAM_FACTORS.get((units.get(row.item_code) or {}).get("stock_uom"))
+			if factor:
+				self.match_qty_and_weight(row, saved.get(row.name), factor)
+			row.counted = int(
+				bool(flt(row.qty) or flt(row.gross_weight) or cint(row.counted))
+			)
+
+	def match_qty_and_weight(self, row, saved, factor):
+		"""The quantity and the weight of a gram or carat item say the same. The one changed since the
+		last save sets the other, so a corrected weight reaches the quantity, which is what the daily
+		check compares."""
+		qty, weight = flt(row.qty, PRECISION), flt(row.gross_weight, PRECISION)
+		from_weight = flt(weight / factor, PRECISION)
+		if not weight or qty == from_weight or flt(qty * factor, PRECISION) == weight:
+			return
+		qty_changed = not saved or flt(saved.qty, PRECISION) != qty
+		weight_changed = not saved or flt(saved.gross_weight, PRECISION) != weight
+		if weight_changed and (not qty or not qty_changed):
+			row.qty = from_weight
+		elif weight_changed:
+			frappe.throw(
+				_(
+					"Row #{0}: {1} has quantity {2} but weight {3} g, which is quantity {4}. Correct one of them, or clear one and it is worked out."
+				).format(
+					row.idx,
+					frappe.bold(row.item_code),
+					f"{qty:.{PRECISION}f}",
+					f"{weight:.{PRECISION}f}",
+					f"{from_weight:.{PRECISION}f}",
+				),
+				title=_("Quantity and Weight Differ"),
+			)
+		elif qty_changed:
+			row.gross_weight = flt(qty * factor, PRECISION)
+
+	@frappe.whitelist()
+	def fetch_daily_stock_items(self):
+		"""One row per item of the linked Daily Stock Reconciliation, to be counted. The system
+		quantity is not shown, so the count is what the scale says."""
+		daily = frappe.get_doc(DAILY, self.daily_stock_reconciliation)
+		daily.check_permission("read")
+		self.set_daily_header()
+		self.set("items", [])
+		for item_code in dict.fromkeys(row.item_code for row in daily.items):
+			self.append("items", {"item_code": item_code, "warehouse": daily.warehouse})
+		details = bulk_map(
+			"Item", [row.item_code for row in self.items], ["item_name", "item_group"]
+		)
+		for row in self.items:
+			item = details.get(row.item_code) or {}
+			row.item_name, row.item_group = (
+				item.get("item_name"),
+				item.get("item_group"),
 			)
 
 	@frappe.whitelist()

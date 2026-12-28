@@ -16,6 +16,7 @@
   "column_break_6",
   "warehouse",
   "qty",
+  "counted",
   "pure_weight",
   "valuation_rate",
   "amount",
@@ -101,6 +102,15 @@
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "Quantity"
+  },
+  {
+   "columns": 1,
+   "default": "0",
+   "description": "Daily Stock Reconciliation only. Ticked when a quantity or weight is entered. Tick it yourself when the count is really zero.",
+   "fieldname": "counted",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "Counted"
   },
   {
    "columns": 1,
@@ -272,7 +282,7 @@
  "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-12-16 18:00:00.000000",
+ "modified": "2026-12-28 14:00:00.000000",
  "modified_by": "shubham_k@gkexport.com",
  "module": "Jewellery Erpnext",
  "name": "Child Stock Reconcilation Item",

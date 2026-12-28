@@ -108,3 +108,95 @@ async function set_child_pure_weight(frm, cdt, cdn) {
 // function:get_items(frm) {
 
 // },
+
+// Counting for a Daily Stock Reconciliation: one row per item, quantity left empty until counted.
+// "Counted" ticks itself when a quantity or weight is entered and unticks itself when both are cleared;
+// tick it by hand for a real zero.
+frappe.ui.form.on("Physical Stock Reconciliation", {
+	setup(frm) {
+		frm.set_query("daily_stock_reconciliation", () => ({
+			filters: { docstatus: 0, workflow_state: ["in", ["", "Draft"]] },
+		}));
+	},
+
+	refresh(frm) {
+		daily_set_formatter();
+		daily_count_grid(frm);
+		// Opened from the Daily Stock Reconciliation: the link is already set, no change event fires.
+		if (frm.is_new() && frm.doc.daily_stock_reconciliation && !daily_items(frm).length) {
+			daily_fetch_items(frm);
+		}
+	},
+
+	daily_stock_reconciliation(frm) {
+		daily_count_grid(frm);
+		if (frm.doc.daily_stock_reconciliation) daily_fetch_items(frm);
+	},
+});
+
+frappe.ui.form.on("Child Stock Reconcilation Item", {
+	qty: daily_mark_counted,
+	gross_weight: daily_mark_counted,
+});
+
+// Not counted yet is not zero: show it empty.
+function daily_set_formatter() {
+	const fields = frappe.meta.docfield_map?.["Child Stock Reconcilation Item"] || {};
+	const blank_until_counted = (value, docfield, options, doc) =>
+		doc && cur_frm?.doc.daily_stock_reconciliation && !cint(doc.counted) && !flt(value)
+			? "&nbsp;" // the grid draws an empty string as 0
+			: frappe.form.formatters.Float(value, docfield, options, doc);
+	["qty", "gross_weight"].forEach((field) => {
+		if (fields[field]) fields[field].formatter = blank_until_counted;
+	});
+}
+
+function daily_items(frm) {
+	return (frm.doc.items || []).filter((row) => row.item_code);
+}
+
+async function daily_fetch_items(frm) {
+	if (frm._daily_fetching) return;
+	frm._daily_fetching = true;
+	try {
+		await frm.call({ doc: frm.doc, method: "fetch_daily_stock_items", freeze: true });
+		frm.refresh_fields();
+		daily_count_grid(frm);
+	} finally {
+		frm._daily_fetching = false;
+	}
+}
+
+function daily_mark_counted(frm, cdt, cdn) {
+	const row = locals[cdt][cdn];
+	if (!frm.doc.daily_stock_reconciliation) return;
+	const counted = flt(row.qty) || flt(row.gross_weight) ? 1 : 0;
+	if (cint(row.counted) === counted) return;
+	frappe.model.set_value(cdt, cdn, "counted", counted);
+	if (!counted) {
+		frappe.show_alert({
+			message: __("Row {0} is not counted now. Tick Counted if it is really zero.", [row.idx]),
+			indicator: "orange",
+		});
+	}
+}
+
+// Item, Quantity, Weight, Counted for a daily count; the usual columns otherwise.
+function daily_count_grid(frm) {
+	const grid = frm.fields_dict.items?.grid;
+	const daily = Boolean(frm.doc.daily_stock_reconciliation);
+	if (!grid || Boolean(frm._daily_grid) === daily) return;
+	frm._daily_grid = daily;
+	const change = (fieldname, values) =>
+		Object.entries(values).forEach(([property, value]) =>
+			grid.update_docfield_property(fieldname, property, value)
+		);
+	change("counted", { hidden: daily ? 0 : 1, in_list_view: daily ? 1 : 0 });
+	change("gross_weight", {
+		in_list_view: daily ? 1 : 0,
+		columns: 2,
+		label: daily ? __("Weight (g)") : __("Gross Weight"),
+	});
+	["warehouse", "valuation_rate"].forEach((field) => change(field, { in_list_view: daily ? 0 : 1 }));
+	grid.reset_grid();
+}

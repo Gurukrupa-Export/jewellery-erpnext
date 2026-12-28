@@ -1,0 +1,356 @@
+{
+ "actions": [],
+ "autoname": "naming_series:",
+ "creation": "2026-12-28 14:00:00.000000",
+ "description": "Daily check of the physical stock of a warehouse against ERPNext. A record only: it never changes stock or accounts.",
+ "doctype": "DocType",
+ "document_type": "Document",
+ "engine": "InnoDB",
+ "field_order": [
+  "naming_series",
+  "company",
+  "posting_date",
+  "workflow_state",
+  "column_break_warehouse",
+  "warehouse",
+  "department",
+  "get_warehouse_wise_stock",
+  "stock_fetched_on",
+  "item_group_summary_section",
+  "item_group_summary",
+  "grand_total_gram",
+  "stock_comparison_section",
+  "physical_stock_reconciliation",
+  "get_physical_recon",
+  "stock_comparison",
+  "totals_section",
+  "excess_weight",
+  "column_break_shortage",
+  "shortage_weight",
+  "column_break_not_counted",
+  "items_not_counted",
+  "purity_difference_section",
+  "purity_difference",
+  "mismatch_section",
+  "mismatch_message",
+  "mismatch_trail",
+  "approval_section",
+  "approval_required",
+  "explanation",
+  "sent_for_approval_by",
+  "sent_for_approval_on",
+  "column_break_chief",
+  "chief_approved_by",
+  "chief_approved_on",
+  "items_section",
+  "items",
+  "amended_from"
+ ],
+ "fields": [
+  {
+   "fieldname": "naming_series",
+   "fieldtype": "Select",
+   "label": "Series",
+   "no_copy": 1,
+   "options": "MAT-DRECO-.YYYY.-",
+   "print_hide": 1,
+   "reqd": 1,
+   "set_only_once": 1
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "options": "Company",
+   "remember_last_selected_value": 1,
+   "reqd": 1
+  },
+  {
+   "default": "Today",
+   "description": "System stock is taken as at the end of this day (for today: as at now).",
+   "fieldname": "posting_date",
+   "fieldtype": "Date",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Reconciliation Date",
+   "reqd": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "workflow_state",
+   "fieldtype": "Link",
+   "hidden": 1,
+   "label": "Status",
+   "no_copy": 1,
+   "options": "Workflow State",
+   "print_hide": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_warehouse",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Warehouse",
+   "options": "Warehouse",
+   "reqd": 1
+  },
+  {
+   "fieldname": "department",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Department",
+   "options": "Department",
+   "read_only": 1
+  },
+  {
+   "depends_on": "eval:doc.docstatus==0",
+   "fieldname": "get_warehouse_wise_stock",
+   "fieldtype": "Button",
+   "label": "Get Warehouse Wise Stock"
+  },
+  {
+   "fieldname": "stock_fetched_on",
+   "fieldtype": "Datetime",
+   "label": "Stock Fetched On",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "item_group_summary_section",
+   "fieldtype": "Section Break",
+   "label": "Item Group Summary"
+  },
+  {
+   "fieldname": "item_group_summary",
+   "fieldtype": "Table",
+   "options": "Stock Reconciliation Item Group Summary",
+   "read_only": 1
+  },
+  {
+   "fieldname": "grand_total_gram",
+   "fieldtype": "Float",
+   "label": "Grand Total (g)",
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "fieldname": "stock_comparison_section",
+   "fieldtype": "Section Break",
+   "label": "Stock Comparison"
+  },
+  {
+   "description": "Choose an existing count of this warehouse and date, then click Get Physical Recon.",
+   "fieldname": "physical_stock_reconciliation",
+   "fieldtype": "Link",
+   "label": "Physical Stock Reconciliation",
+   "no_copy": 1,
+   "options": "Physical Stock Reconciliation"
+  },
+  {
+   "depends_on": "eval:doc.docstatus==0 && !doc.__islocal",
+   "fieldname": "get_physical_recon",
+   "fieldtype": "Button",
+   "label": "Get Physical Recon"
+  },
+  {
+   "fieldname": "stock_comparison",
+   "fieldtype": "Table",
+   "no_copy": 1,
+   "options": "Daily Stock Comparison",
+   "read_only": 1
+  },
+  {
+   "fieldname": "totals_section",
+   "fieldtype": "Section Break"
+  },
+  {
+   "fieldname": "excess_weight",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Total Excess (g)",
+   "no_copy": 1,
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_shortage",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "shortage_weight",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Total Shortage (g)",
+   "no_copy": 1,
+   "precision": "3",
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_not_counted",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "items_not_counted",
+   "fieldtype": "Int",
+   "label": "Items Not Counted",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "purity_difference_section",
+   "fieldtype": "Section Break",
+   "label": "Purity-wise Difference"
+  },
+  {
+   "fieldname": "purity_difference",
+   "fieldtype": "Table",
+   "no_copy": 1,
+   "options": "Daily Stock Purity Difference",
+   "read_only": 1
+  },
+  {
+   "depends_on": "eval:doc.mismatch_message || doc.approval_required",
+   "fieldname": "mismatch_section",
+   "fieldtype": "Section Break",
+   "label": "Why the Stock Does Not Match"
+  },
+  {
+   "fieldname": "mismatch_message",
+   "fieldtype": "Text",
+   "label": "Summary",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "depends_on": "eval:(doc.mismatch_trail || []).length",
+   "fieldname": "mismatch_trail",
+   "fieldtype": "Table",
+   "label": "Where It Went or Came From",
+   "no_copy": 1,
+   "options": "Daily Stock Mismatch Trail",
+   "read_only": 1
+  },
+  {
+   "depends_on": "eval:doc.approval_required",
+   "fieldname": "approval_section",
+   "fieldtype": "Section Break",
+   "label": "Approval"
+  },
+  {
+   "default": "0",
+   "fieldname": "approval_required",
+   "fieldtype": "Check",
+   "label": "Above Tolerance, Approval Required",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "description": "What was checked and what you think happened. Required before Send For Approval.",
+   "fieldname": "explanation",
+   "fieldtype": "Small Text",
+   "label": "Explanation for Approval",
+   "no_copy": 1
+  },
+  {
+   "fieldname": "sent_for_approval_by",
+   "fieldtype": "Link",
+   "label": "Sent For Approval By",
+   "no_copy": 1,
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "sent_for_approval_on",
+   "fieldtype": "Datetime",
+   "label": "Sent For Approval On",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "column_break_chief",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "chief_approved_by",
+   "fieldtype": "Link",
+   "label": "Approved by Chief of Production",
+   "no_copy": 1,
+   "options": "User",
+   "read_only": 1
+  },
+  {
+   "fieldname": "chief_approved_on",
+   "fieldtype": "Datetime",
+   "label": "Chief of Production Approved On",
+   "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "collapsible": 1,
+   "fieldname": "items_section",
+   "fieldtype": "Section Break",
+   "label": "Batch-wise Stock"
+  },
+  {
+   "fieldname": "items",
+   "fieldtype": "Table",
+   "options": "Daily Stock Reconciliation Item",
+   "read_only": 1
+  },
+  {
+   "fieldname": "amended_from",
+   "fieldtype": "Link",
+   "label": "Amended From",
+   "no_copy": 1,
+   "options": "Daily Stock Reconciliation",
+   "print_hide": 1,
+   "read_only": 1,
+   "search_index": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "is_submittable": 1,
+ "links": [],
+ "modified": "2026-12-28 17:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Jewellery Erpnext",
+ "name": "Daily Stock Reconciliation",
+ "naming_rule": "By \"Naming Series\" field",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "amend": 1,
+   "cancel": 1,
+   "create": 1,
+   "print": 1,
+   "export": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Stock Manager",
+   "share": 1,
+   "submit": 1,
+   "write": 1
+  },
+  {
+   "email": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "Chief of Production",
+   "submit": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "search_fields": "posting_date,warehouse",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": [],
+ "title_field": "warehouse",
+ "track_changes": 1
+}
