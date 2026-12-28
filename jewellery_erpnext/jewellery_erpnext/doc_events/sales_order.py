@@ -15,6 +15,9 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	clear_kggk_source,
 	set_bom_item_details,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.sales_order_serial_hold import (
+	check_serial_hold,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
@@ -58,6 +61,7 @@ def before_validate(self, method):
 	validate_sales_type(self)
 	validate_quotation_item(self)
 	validate_tracking_bom_not_shared(self)
+	check_serial_hold(self)
 	set_repair_serial_bom(self)
 	if should_create_boms_in_background(self):
 		enqueue_bom_creation(self)
