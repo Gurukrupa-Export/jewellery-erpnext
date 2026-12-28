@@ -103,6 +103,16 @@ TARGET_FIELDS = {
 	"gemstone_pcs": "custom_total_gemstone_pcs",
 }
 
+# Each side of a Repack on its own, per material bucket; 0 on any other purpose. In form
+# order: a material's source, then its target.
+SIDES = {"source": "s_warehouse", "target": "t_warehouse"}
+SIDE_MATERIALS = ("metal", "diamond", "finding", "gemstone")
+SOURCE_TARGET_FIELDS = {
+	f"{side}_{material}": f"custom_total_{side}_{material}_qty"
+	for material in SIDE_MATERIALS
+	for side in SIDES
+}
+
 
 def _get(row, fieldname):
 	"""Read ``fieldname`` off a row that may be a dict or a Document/namespace."""
@@ -153,8 +163,18 @@ def material_totals(rows):
 	return totals
 
 
+def source_target_qty(rows):
+	""":func:`material_totals` of each side's rows, keyed as ``SOURCE_TARGET_FIELDS``."""
+	totals = {}
+	for side, warehouse in SIDES.items():
+		materials = material_totals([row for row in rows or [] if _get(row, warehouse)])
+		for material in SIDE_MATERIALS:
+			totals[f"{side}_{material}"] = materials[material]
+	return totals
+
+
 def set_material_totals(doc, method=None):
-	"""Stamp the six header totals. Wired to Stock Entry ``validate``.
+	"""Stamp the six material totals, then the two Repack side totals. Wired to ``validate``.
 
 	``validate`` and not ``before_validate`` for three independent reasons: the earlier hook
 	runs ``CustomStockEntry.update_batches``, which REPLACES ``self.items`` wholesale when it
@@ -166,5 +186,16 @@ def set_material_totals(doc, method=None):
 	"""
 	totals = material_totals(doc.get("items"))
 	for key, fieldname in TARGET_FIELDS.items():
+		if hasattr(doc, fieldname) or doc.meta.has_field(fieldname):
+			doc.set(fieldname, totals[key])
+
+	set_source_target_qty(doc)
+
+
+def set_source_target_qty(doc):
+	"""Stamp the source and target totals: Repack only, 0 on every other purpose."""
+	rows = doc.get("items") if doc.get("purpose") == "Repack" else []
+	totals = source_target_qty(rows)
+	for key, fieldname in SOURCE_TARGET_FIELDS.items():
 		if hasattr(doc, fieldname) or doc.meta.has_field(fieldname):
 			doc.set(fieldname, totals[key])

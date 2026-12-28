@@ -394,3 +394,82 @@ class TestSetMaterialTotals(_Base):
 			mw.set_material_totals(doc)
 		self.assertAlmostEqual(doc.custom_total_metal_weight, 2.0, places=3)
 		self.assertFalse(hasattr(doc, "custom_total_diamond_pcs"))
+
+
+# ---------------------------------------------------------------------------
+# W50-W56: Total Source / Target Qty per material, Repack only
+# ---------------------------------------------------------------------------
+class TestSourceTargetQty(_Base):
+	def _stamp(self, rows, purpose="Repack", fields=None):
+		if fields is None:
+			fields = list(mw.SOURCE_TARGET_FIELDS.values())
+		doc = _FakeDoc(items=rows, purpose=purpose, meta=_FakeMeta(fields))
+		for f in fields:
+			setattr(doc, f, 0)
+		return self._restamp(doc)
+
+	def _restamp(self, doc):
+		with pinned_rounding():
+			mw.set_material_totals(doc)
+		return doc
+
+	def assertSides(self, doc, **expected):
+		"""Every source and target field: the ones named, and 0 for the rest."""
+		for key, fieldname in mw.SOURCE_TARGET_FIELDS.items():
+			with self.subTest(key=key):
+				self.assertAlmostEqual(getattr(doc, fieldname), expected.get(key, 0.0), places=3)
+
+	def test_w50_each_side_is_split_by_material(self):
+		"""MAT-STE-104745: a finding loss and two metal losses on one entry."""
+		rows = [
+			row("F", 0.04),
+			produce("FL", 0.04),
+			row("M", 0.003),
+			produce("ML", 0.003),
+			row("M", 0.467),
+			produce("ML", 0.467),
+		]
+		self.assertSides(
+			self._stamp(rows),
+			source_metal=0.47,
+			target_metal=0.47,
+			source_finding=0.04,
+			target_finding=0.04,
+		)
+		totals = self.totals(rows)
+		self.assertAlmostEqual(totals["metal"], 0.94, places=3)
+		self.assertAlmostEqual(totals["finding"], 0.08, places=3)
+
+	def test_w51_stones_and_unequal_sides(self):
+		rows = [
+			row("D", 0.5, uom="Carat"),
+			produce("D", 0.3, uom="Carat"),
+			produce("G", 0.2, uom="Carat"),
+		]
+		self.assertSides(
+			self._stamp(rows), source_diamond=0.5, target_diamond=0.3, target_gemstone=0.2
+		)
+
+	def test_w52_finished_goods_are_left_out(self):
+		rows = [row("MU00122", 1, uom="Nos"), produce("M", 2.614)]
+		self.assertSides(self._stamp(rows), target_metal=2.614)
+
+	def test_w53_other_purposes_store_zero(self):
+		"""Including an entry whose purpose was changed after the totals were stamped."""
+		self.assertSides(self._stamp([transfer("M", 2.0)], purpose="Material Transfer"))
+
+		doc = self._stamp([row("M", 1.0), produce("M", 1.0)])
+		doc.purpose = "Material Issue"
+		self.assertSides(self._restamp(doc))
+
+	def test_w54_recomputes_rather_than_accumulating(self):
+		doc = self._stamp([row("M", 4.0), produce("M", 4.0)])
+		self.assertSides(self._restamp(doc), source_metal=4.0, target_metal=4.0)
+
+	def test_w55_missing_fields_do_not_break_the_save(self):
+		doc = self._stamp([row("M", 1.0)], fields=[])
+		self.assertFalse(hasattr(doc, "custom_total_source_metal_qty"))
+
+	def test_w56_rounded_once_on_the_total(self):
+		doc = self._stamp([row("D", 0.1234, uom="Carat")] * 3)
+		self.assertSides(doc, source_diamond=0.370)
