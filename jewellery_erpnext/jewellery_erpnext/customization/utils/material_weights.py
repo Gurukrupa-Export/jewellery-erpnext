@@ -103,11 +103,14 @@ TARGET_FIELDS = {
 	"gemstone_pcs": "custom_total_gemstone_pcs",
 }
 
-# Each side of a Repack on its own. Unlike TARGET_FIELDS these count every row, finished
-# goods included, and stay 0 on any other purpose.
+# Each side of a Repack on its own, per material bucket; 0 on any other purpose. In form
+# order: a material's source, then its target.
+SIDES = {"source": "s_warehouse", "target": "t_warehouse"}
+SIDE_MATERIALS = ("metal", "diamond", "finding", "gemstone")
 SOURCE_TARGET_FIELDS = {
-	"source": "custom_total_source_qty",
-	"target": "custom_total_target_qty",
+	f"{side}_{material}": f"custom_total_{side}_{material}_qty"
+	for material in SIDE_MATERIALS
+	for side in SIDES
 }
 
 
@@ -161,18 +164,13 @@ def material_totals(rows):
 
 
 def source_target_qty(rows):
-	"""``{source, target}``: row qty summed per side, as keyed, rounded once on the total."""
-	source = target = 0.0
-	for row in rows or []:
-		qty = flt(_get(row, "qty"))
-		if _get(row, "s_warehouse"):
-			source += qty
-		if _get(row, "t_warehouse"):
-			target += qty
-	return {
-		"source": flt(source, WEIGHT_PRECISION),
-		"target": flt(target, WEIGHT_PRECISION),
-	}
+	""":func:`material_totals` of each side's rows, keyed as ``SOURCE_TARGET_FIELDS``."""
+	totals = {}
+	for side, warehouse in SIDES.items():
+		materials = material_totals([row for row in rows or [] if _get(row, warehouse)])
+		for material in SIDE_MATERIALS:
+			totals[f"{side}_{material}"] = materials[material]
+	return totals
 
 
 def set_material_totals(doc, method=None):
@@ -195,7 +193,7 @@ def set_material_totals(doc, method=None):
 
 
 def set_source_target_qty(doc):
-	"""Stamp Total Source Qty / Total Target Qty: Repack only, 0 on every other purpose."""
+	"""Stamp the source and target totals: Repack only, 0 on every other purpose."""
 	rows = doc.get("items") if doc.get("purpose") == "Repack" else []
 	totals = source_target_qty(rows)
 	for key, fieldname in SOURCE_TARGET_FIELDS.items():

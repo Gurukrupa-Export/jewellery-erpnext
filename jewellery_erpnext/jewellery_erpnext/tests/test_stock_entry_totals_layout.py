@@ -1,7 +1,8 @@
 # Copyright (c) 2026, Nirali and contributors
 # See license.txt
 
-"""Stock Entry header totals: four on the left, four on the right, in their own section.
+"""Stock Entry header totals in their own section: the six material totals on the left, the
+eight source and target ones on the right, and each hidden while it is 0.
 
 The order is resolved by frappe's own ``Meta.sort_fields`` over the shipped Stock Entry
 fields, on a site with a saved form order (Customize Form) and on one without. No DB.
@@ -25,13 +26,20 @@ LEFT = [
 	"custom_total_diamond_weight",
 	"custom_total_finding_weight",
 	"custom_total_gemstone_weight",
-]
-RIGHT = [
 	"custom_total_diamond_pcs",
 	"custom_total_gemstone_pcs",
-	"custom_total_source_qty",
-	"custom_total_target_qty",
 ]
+LABELS = {
+	"custom_total_source_metal_qty": "Total Source Metal Qty",
+	"custom_total_target_metal_qty": "Total Target Metal Qty",
+	"custom_total_source_diamond_qty": "Total Source Diamond Qty",
+	"custom_total_target_diamond_qty": "Total Target Diamond Qty",
+	"custom_total_source_finding_qty": "Total Source Finding Qty",
+	"custom_total_target_finding_qty": "Total Target Finding Qty",
+	"custom_total_source_gemstone_qty": "Total Source Gemstone Qty",
+	"custom_total_target_gemstone_qty": "Total Target Gemstone Qty",
+}
+RIGHT = list(LABELS)
 LAYOUT = dict(mod.LAYOUT_FIELDS)
 
 
@@ -83,7 +91,7 @@ class TestStockEntryTotalsLayout(TestCase):
 		"""The order of a customized site, after the patch's own rewrite."""
 		before = [d.fieldname for d in _standard_fields()]
 		at = before.index("items") + 1
-		before[at:at] = [mod.BLOCK_ANCHOR, *LEFT, *RIGHT[:2]]
+		before[at:at] = [mod.BLOCK_ANCHOR, *LEFT]
 		setter = frappe._dict(name="ps", value=json.dumps(before))
 		with patch.object(field_order_utils, "frappe") as fake:
 			fake.db.get_value.return_value = setter
@@ -106,7 +114,32 @@ class TestStockEntryTotalsLayout(TestCase):
 	def test_site_without_a_saved_form_order(self):
 		self.assertLayout(_resolve())
 
-	def test_new_totals_show_on_repack_only(self):
-		fields = {d["fieldname"]: d for d in mod._fields()}
-		for fieldname in RIGHT[2:]:
-			self.assertEqual(fields[fieldname]["depends_on"], 'eval:doc.purpose=="Repack"')
+	def test_labels(self):
+		labels = {d["fieldname"]: d["label"] for d in mod._fields() if d.get("label")}
+		self.assertEqual(labels, LABELS)
+
+	def _arrange(self, existing=None):
+		"""Run arrange_totals with no DB; returns the fake frappe it wrote to."""
+		with (
+			patch.object(mod, "frappe") as fake,
+			patch.object(mod, "rewrite_field_order"),
+			patch.object(mod, "rewrite_insert_after_chain"),
+		):
+			fake.db.exists.return_value = existing
+			mod.arrange_totals()
+		return fake
+
+	def test_a_total_shows_only_above_zero(self):
+		setters = [c.args[0] for c in self._arrange().make_property_setter.call_args_list]
+		shown_when = {
+			d["fieldname"]: d["value"] for d in setters if d["property"] == "depends_on"
+		}
+		expected = {name: f"eval:doc.{name}>0" for name in LEFT}
+		for name in RIGHT:
+			expected[name] = f'eval:doc.purpose=="Repack" && doc.{name}>0'
+		self.assertEqual(shown_when, expected)
+
+	def test_second_run_updates_the_same_setters(self):
+		fake = self._arrange(existing="ps")
+		fake.make_property_setter.assert_not_called()
+		self.assertEqual(fake.db.set_value.call_count, len(LEFT + RIGHT) + 1)

@@ -1,14 +1,15 @@
-"""Add Total Source Qty / Total Target Qty to the Stock Entry header, for Repack entries.
+"""Add source and target totals to the Stock Entry header, for Repack entries.
 
 A Repack consumes on some rows and produces on others. The material totals
 (``custom_total_metal_weight`` and the rest) add every row, so 0.090 g in and 0.090 g out
-reads 0.180. These two keep the sides apart. Set on every save by
+reads 0.180. These keep the sides apart, per material: Total Source Metal Qty / Total Target
+Metal Qty, and the same for diamond, finding and gemstone. Set on every save by
 ``customization/utils/material_weights.set_source_target_qty``.
 
-The header then carries eight totals, laid out four left and four right. They need a section
+The six material totals go on the left and these eight on the right. They need a section
 of their own: they used to share one with the Items table, and a column break there would
 halve the table. ``field_order_utils`` explains why both the saved form order and the
-``insert_after`` chain are written.
+``insert_after`` chain are written. Each total shows only when it is greater than 0.
 
 Submitted entries are never saved again, so the existing Repacks are filled here. That runs
 in primary-key batches with a commit after each, leaves ``modified`` alone, and writes only
@@ -20,6 +21,12 @@ rows whose totals differ, so a second run changes nothing. Ad-hoc entry point::
 import frappe
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+from jewellery_erpnext.jewellery_erpnext.customization.utils.material_weights import (
+	SIDE_MATERIALS,
+	SIDES,
+	SOURCE_TARGET_FIELDS,
+	VARIANT_BUCKETS,
+)
 from jewellery_erpnext.patches.field_order_utils import (
 	rewrite_field_order,
 	rewrite_insert_after_chain,
@@ -27,9 +34,9 @@ from jewellery_erpnext.patches.field_order_utils import (
 
 DOCTYPE = "Stock Entry"
 ANCHOR = "custom_total_gemstone_pcs"
-FIELDS = (
-	("custom_total_source_qty", "Total Source Qty"),
-	("custom_total_target_qty", "Total Target Qty"),
+FIELDS = tuple(
+	(fieldname, f"Total {key.replace('_', ' ').title()} Qty")
+	for key, fieldname in SOURCE_TARGET_FIELDS.items()
 )
 BATCH = 5000
 
@@ -51,13 +58,22 @@ BLOCK = [
 	"custom_total_diamond_weight",
 	"custom_total_finding_weight",
 	"custom_total_gemstone_weight",
-	COLUMN_BREAK,
 	"custom_total_diamond_pcs",
 	"custom_total_gemstone_pcs",
-	"custom_total_source_qty",
-	"custom_total_target_qty",
+	COLUMN_BREAK,
+	*(fieldname for fieldname, _label in FIELDS),
 	END_SECTION,
 ]
+REPACK_ONLY = tuple(fieldname for fieldname, _label in FIELDS)
+TOTALS = [name for name in BLOCK if name not in dict(LAYOUT_FIELDS)]
+
+
+def _shown_when(fieldname):
+	"""``depends_on``: a total of 0 is hidden; the source and target totals also need a Repack."""
+	has_value = f"doc.{fieldname}>0"
+	if fieldname in REPACK_ONLY:
+		return f'eval:doc.purpose=="Repack" && {has_value}'
+	return f"eval:{has_value}"
 
 
 def _fields():
@@ -71,7 +87,7 @@ def _fields():
 				"fieldtype": "Float",
 				"label": label,
 				"insert_after": previous,
-				"depends_on": 'eval:doc.purpose=="Repack"',
+				"depends_on": _shown_when(fieldname),
 				"read_only": 1,
 				"module": "Jewellery Erpnext",
 			}
@@ -100,14 +116,17 @@ def execute():
 def arrange_totals():
 	rewrite_field_order(DOCTYPE, BLOCK)
 	rewrite_insert_after_chain(DOCTYPE, BLOCK, BLOCK_ANCHOR)
-	_pin_insert_after("custom_total_metal_weight", SECTION)
+	_set_property("custom_total_metal_weight", "insert_after", SECTION)
+	for fieldname in TOTALS:
+		_set_property(fieldname, "depends_on", _shown_when(fieldname))
 
 
-def _pin_insert_after(fieldname, value):
-	"""gke_customization's fixture resets this anchor on every migrate; the setter outranks it."""
+def _set_property(fieldname, prop, value):
+	"""A Property Setter, not the Custom Field: gke_customization's fixture owns the weight
+	fields and resets them on every migrate, and a setter outranks it."""
 	name = frappe.db.exists(
 		"Property Setter",
-		{"doc_type": DOCTYPE, "field_name": fieldname, "property": "insert_after"},
+		{"doc_type": DOCTYPE, "field_name": fieldname, "property": prop},
 	)
 	if name:
 		frappe.db.set_value("Property Setter", name, "value", value)
@@ -116,7 +135,7 @@ def _pin_insert_after(fieldname, value):
 		{
 			"doctype": DOCTYPE,
 			"fieldname": fieldname,
-			"property": "insert_after",
+			"property": prop,
 			"value": value,
 			"property_type": "Data",
 		},
@@ -125,7 +144,27 @@ def _pin_insert_after(fieldname, value):
 	)
 
 
+def _side_totals():
+	"""``{fieldname: SQL sum}`` over Stock Entry Detail, the twin of ``source_target_qty``."""
+	sums = {}
+	for side, warehouse in SIDES.items():
+		on_side = f"IFNULL({warehouse}, '') <> ''"
+		for material in SIDE_MATERIALS:
+			variants = ", ".join(
+				f"'{variant}'" for variant, bucket in VARIANT_BUCKETS.items() if bucket == material
+			)
+			sums[SOURCE_TARGET_FIELDS[f"{side}_{material}"]] = (
+				f"ROUND(SUM(IF({on_side} AND custom_variant_of IN ({variants}), qty, 0)), 3)"
+			)
+	return sums
+
+
 def backfill():
+	sums = _side_totals()
+	selected = ", ".join(f"{expression} AS {field}" for field, expression in sums.items())
+	assigned = ", ".join(f"se.{field} = totals.{field}" for field in sums)
+	changed = " OR ".join(f"IFNULL(se.{field}, 0) <> totals.{field}" for field in sums)
+
 	last = ""
 	while True:
 		names = frappe.db.sql_list(
@@ -140,22 +179,16 @@ def backfill():
 		if not names:
 			break
 		frappe.db.sql(
-			"""
+			f"""
 			UPDATE `tabStock Entry` se
 			JOIN (
-				SELECT
-					parent,
-					ROUND(SUM(IF(IFNULL(s_warehouse, '') <> '', qty, 0)), 3) AS source_qty,
-					ROUND(SUM(IF(IFNULL(t_warehouse, '') <> '', qty, 0)), 3) AS target_qty
+				SELECT parent, {selected}
 				FROM `tabStock Entry Detail`
 				WHERE parent IN %(names)s AND parenttype = 'Stock Entry'
 				GROUP BY parent
 			) totals ON totals.parent = se.name
-			SET
-				se.custom_total_source_qty = totals.source_qty,
-				se.custom_total_target_qty = totals.target_qty
-			WHERE IFNULL(se.custom_total_source_qty, 0) <> totals.source_qty
-				OR IFNULL(se.custom_total_target_qty, 0) <> totals.target_qty
+			SET {assigned}
+			WHERE {changed}
 			""",
 			{"names": tuple(names)},
 		)
