@@ -142,7 +142,7 @@
    "width": "135"
   },
   {
-   "description": "From the Company's Tolerance section, by item group. A bigger difference needs approval.",
+   "description": "From Company, section Daily Stock Reconciliation Tolerance, by item group. A bigger difference needs approval.",
    "fieldname": "tolerance",
    "fieldtype": "Float",
    "label": "Tolerance",
