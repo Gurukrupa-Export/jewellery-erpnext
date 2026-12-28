@@ -21,7 +21,7 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 		frm.set_query("warehouse", () => ({
 			filters: { company: frm.doc.company, is_group: 0, disabled: 0 },
 		}));
-		// The counts are cancelled with their check, by the server.
+		// Submitted counts are cancelled with their check, by the server.
 		frm.ignore_doctypes_on_cancel_all = ["Physical Stock Reconciliation"];
 		dsr_set_formatters();
 	},
