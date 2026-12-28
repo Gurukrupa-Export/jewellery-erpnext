@@ -47,6 +47,10 @@ frappe.ui.form.on("Manufacturing Work Order", {
 												(response.message.transfers || []).join(", ") || __("None"),
 											]
 										) +
+										// Borrowed gold moved on to each store warehouse it was drawn from.
+										(response.message.rebalance
+											? "<br>" + __("Store Transfer: {0}", [response.message.rebalance])
+											: "") +
 										(swaps ? "<br><br>" + __("Taken back from:") + "<br>" + swaps : ""),
 								});
 								frm.reload_doc();
@@ -79,7 +83,12 @@ frappe.ui.form.on("Manufacturing Work Order", {
 					}
 				});
 		}
-		if (frm.doc.docstatus === 1 &&["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(frm.doc.department)){
+		if (
+			frm.doc.docstatus === 1 &&
+			["Computer Aided Designing - GEPL", "Computer Aided Manufacturing - GEPL"].includes(
+				frm.doc.department
+			)
+		) {
 			frm.add_custom_button(__("Finish"), function () {
 				frappe.confirm(__("Mark open Manufacturing Operation(s) as Finished?"), () => {
 					frm.call({
