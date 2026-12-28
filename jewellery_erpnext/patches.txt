@@ -182,4 +182,5 @@ jewellery_erpnext.patches.renumber_stock_comparison_rows #2026-12-21 Stock Compa
 jewellery_erpnext.patches.add_stock_entry_loss_type_field #2026-12-22 Process Loss Stock Entry: Loss Type field, Employee shown
 jewellery_erpnext.patches.copy_issue_remarks_to_department_ir_receive #2026-12-28 Department IR: Receives show their Issue's Remarks (existing Receives filled)
 jewellery_erpnext.patches.add_sales_order_close_fields #2026-12-23 Closed / Reason on draft Sales Orders replaced by a newer one
-jewellery_erpnext.patches.create_daily_stock_reconciliation_workflow #2026-12-28 Daily Stock Reconciliation: Department Head and Chief of Production approve a difference above tolerance
+jewellery_erpnext.patches.create_daily_stock_reconciliation_workflow #2026-12-28 Daily Stock Reconciliation: the Chief of Production approves a difference above tolerance
+jewellery_erpnext.patches.add_daily_stock_tolerance_fields #2026-12-28 Company: Daily Stock Reconciliation Tolerance, apart from the rate tolerance of sales documents
