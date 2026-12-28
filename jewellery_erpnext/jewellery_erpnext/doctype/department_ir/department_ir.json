@@ -118,9 +118,11 @@
    "fieldtype": "Column Break"
   },
   {
+   "fetch_from": "receive_against.remarks",
    "fieldname": "remarks",
    "fieldtype": "Small Text",
-   "label": "Remarks"
+   "label": "Remarks",
+   "read_only_depends_on": "eval:doc.type==\"Receive\""
   },
   {
    "fieldname": "company",
@@ -244,7 +246,7 @@
    "link_fieldname": "department_ir"
   }
  ],
- "modified": "2026-12-26 12:00:00.000000",
+ "modified": "2026-12-28 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Department IR",
