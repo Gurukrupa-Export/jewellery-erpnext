@@ -47,6 +47,9 @@ runs:
 
     - name: Migrate
       shell: bash
+      # Unbuffered output so each migrate phase gets its real timestamp in the log.
+      env:
+        PYTHONUNBUFFERED: "1"
       run: |
         cd ~/frappe-bench
         bench --site test_site migrate
