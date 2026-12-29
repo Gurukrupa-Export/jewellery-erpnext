@@ -106,9 +106,29 @@ def check_pieces(row_name, qty, weight, uom):
 
 
 class PhysicalStockReconciliation(Document):
+	def insert(self, *args, **kwargs):
+		"""A count cancelled with its daily check still names it when amended, and Frappe refuses a link
+		to a cancelled document. It goes to the draft that amends that check, else it is free."""
+		daily = self.get("amended_from") and self.get("daily_stock_reconciliation")
+		if daily and frappe.db.get_value(DAILY, daily, "docstatus") == 2:
+			self.daily_stock_reconciliation = frappe.db.get_value(
+				DAILY,
+				{
+					"amended_from": daily,
+					"docstatus": 0,
+					"workflow_state": ["in", ["", DRAFT_STATE]],
+				},
+				"name",
+			)
+		return super().insert(*args, **kwargs)
+
 	def before_validate(self):
 		"""Its rows can't change while its Stock Reconciliation is in Send For Approval (the state
-		this child showed before the save). Header fields stay editable."""
+		this child showed before the save). Header fields stay editable. The count of a daily check has
+		its own rule, for the whole form: validate_daily_link."""
+		before = self.get_doc_before_save()
+		if before and before.get("daily_stock_reconciliation"):
+			return
 		check_items_locked_in_approval(
 			self,
 			CHILD_STATUS_FIELD,
@@ -132,9 +152,11 @@ class PhysicalStockReconciliation(Document):
 		self.release_from_daily_check()
 
 	def before_cancel(self):
-		"""The count of a daily check that is sent or submitted stays with it. Cancelling the check frees
-		the count, with its status unchanged."""
+		"""The count of a daily check that is sent or submitted stays with it: it is cancelled together
+		with the check, never alone."""
 		self.check_daily_in_draft()
+		if self.get("daily_stock_reconciliation"):
+			self.set(CHILD_STATUS_FIELD, reconciliation_status(None, 2))
 		if not self.counted_by:
 			# Saved before the field existed: the cancel replaces who changed it last.
 			self.counted_by = people_text(
@@ -174,7 +196,21 @@ class PhysicalStockReconciliation(Document):
 	def before_submit(self):
 		"""A child is submitted together with its Stock Reconciliation (submit_child_reconciliations,
 		when the parent is already docstatus 1 in the same transaction), never ahead of it: its state
-		follows the parent's (Draft, Send For Approval, Submitted)."""
+		follows the parent's (Draft, Send For Approval, Submitted). So is the count of a daily check
+		(DailyStockReconciliation.on_submit)."""
+		daily = self.get("daily_stock_reconciliation")
+		state = daily and self._daily_state(daily)
+		if state and state.docstatus != 1:
+			frappe.throw(
+				_(
+					"This count is submitted together with its Daily Stock Reconciliation {0} ({1}). "
+					"Submit or approve that one instead."
+				).format(
+					frappe.bold(daily),
+					reconciliation_status(state.workflow_state, state.docstatus),
+				),
+				title=_("Submitted With Its Daily Check"),
+			)
 		if not self.get("stock_reconcillation"):
 			return
 		reco = self._stock_reconciliation()
@@ -189,6 +225,11 @@ class PhysicalStockReconciliation(Document):
 				),
 				title=_("Submitted With Its Stock Reconciliation"),
 			)
+
+	def _daily_state(self, daily):
+		return frappe.db.get_value(
+			DAILY, daily, ["docstatus", "workflow_state"], as_dict=True
+		)
 
 	def _stock_reconciliation(self):
 		fields = ["docstatus"]
@@ -228,7 +269,16 @@ class PhysicalStockReconciliation(Document):
 			)
 
 	def set_stock_reconciliation_status(self):
-		"""Show the linked Stock Reconciliation's status (kept in step by its hooks)."""
+		"""Show the status of the linked Stock Reconciliation (kept in step by its hooks) or daily check
+		(DailyStockReconciliation.show_state_on_counts)."""
+		if self.get("daily_stock_reconciliation"):
+			state = self._daily_state(self.daily_stock_reconciliation)
+			if state:
+				self.set(
+					CHILD_STATUS_FIELD,
+					reconciliation_status(state.workflow_state, state.docstatus),
+				)
+			return
 		if not _has_field(self.doctype, CHILD_STATUS_FIELD) or not self.get(
 			"stock_reconcillation"
 		):
@@ -322,6 +372,9 @@ class PhysicalStockReconciliation(Document):
 		)
 		if not daily:
 			return
+		self.flags.counts_work_orders = daily.check_type not in (None, "", "Items")
+		if self.docstatus == 1:
+			return  # submitted with its check, as it was compared there
 		if not self.department:
 			self.department = daily.department
 		elif daily.department and daily.department != self.department:
@@ -335,7 +388,6 @@ class PhysicalStockReconciliation(Document):
 			)
 		self.company, self.posting_date = daily.company, daily.posting_date
 		self.purpose = self.purpose or "Stock Reconciliation"
-		self.flags.counts_work_orders = daily.check_type not in (None, "", "Items")
 		if self.flags.counts_work_orders:
 			return  # work orders are counted by department, whatever the warehouse
 		self.set_warehouse = daily.warehouse
@@ -361,7 +413,7 @@ class PhysicalStockReconciliation(Document):
 				)
 			)
 		if self.docstatus == 1 and old and _counted_rows(self) == _counted_rows(old):
-			return  # submitted by the user as it was saved: allowed whatever the daily check's state
+			return  # submitted as it was saved: before_submit looks at the daily check's state
 		for name in sorted(linked):
 			daily = frappe.db.get_value(
 				DAILY, name, ["docstatus", "workflow_state"], as_dict=True
@@ -437,8 +489,8 @@ class PhysicalStockReconciliation(Document):
 			)
 
 	def set_counted_by(self):
-		"""Keep everyone who entered or changed a quantity: none of them may approve the daily check
-		that uses this count. Worked out here, whatever the form sent."""
+		"""Keep everyone who entered or changed a quantity, for the daily check that uses this
+		count. Worked out here, whatever the form sent."""
 		old = self.get_doc_before_save()
 		earlier = old or (
 			frappe.get_doc(self.doctype, self.amended_from)

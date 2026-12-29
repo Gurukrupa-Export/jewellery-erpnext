@@ -73,8 +73,7 @@
   },
   {
    "allow_on_submit": 1,
-   "depends_on": "eval:!doc.daily_stock_reconciliation",
-   "description": "Status of the linked Stock Reconciliation, kept in step with it.",
+   "description": "Status of the linked Stock Reconciliation or Daily Stock Reconciliation, kept in step with it.",
    "fieldname": "stock_reconciliation_status",
    "fieldtype": "Data",
    "in_list_view": 1,
@@ -256,7 +255,7 @@
    "search_index": 1
   },
   {
-   "description": "Everyone who entered or changed a quantity. They cannot approve the Daily Stock Reconciliation that uses this count.",
+   "description": "Everyone who entered or changed a quantity.",
    "fieldname": "counted_by",
    "fieldtype": "Small Text",
    "hidden": 1,
@@ -288,7 +287,7 @@
  "icon": "fa fa-upload-alt",
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-29 12:00:00.000000",
+ "modified": "2026-12-29 22:30:00.000000",
  "modified_by": "shubham_k@gkexport.com",
  "module": "Jewellery Erpnext",
  "name": "Physical Stock Reconciliation",
