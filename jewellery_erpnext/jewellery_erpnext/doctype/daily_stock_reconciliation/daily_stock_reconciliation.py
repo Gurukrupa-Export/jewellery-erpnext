@@ -60,7 +60,10 @@ from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.mism
 	warehouses_of,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation.physical_stock_reconciliation import (
+	check_pieces,
 	match_qty_and_weight,
+	people_of,
+	people_text,
 )
 from jewellery_erpnext.utils import bulk_map
 
@@ -314,12 +317,26 @@ def typed_counts(rows, saved, items):
 				(old.get("physical_qty"), old.get("physical_weight")) if old else None,
 				factor,
 			)
+		elif code in items:
+			check_pieces(name, qty, weight, items[code].get("stock_uom"))
 		totals[code] = {
 			"counted": int(bool(flt(qty) or flt(weight) or cint(row.get("counted")))),
 			"physical_qty": flt(qty, PRECISION),
 			"physical_weight": flt(flt(qty) * factor if factor else weight, PRECISION),
 		}
 	return {code: total for code, total in totals.items() if total["counted"]}
+
+
+def link_count(name, daily):
+	"""Write (or clear) a check's ID on a count. The time moves, so a form of the count opened earlier
+	can't save over the link; who last changed the count stays: linking is not counting."""
+	frappe.db.set_value(
+		PHYSICAL,
+		name,
+		"daily_stock_reconciliation",
+		daily,
+		modified_by=frappe.db.get_value(PHYSICAL, name, "modified_by"),
+	)
 
 
 def _physical_of(rows):
@@ -490,9 +507,9 @@ class DailyStockReconciliation(Document):
 		self.load_system_stock(
 			[*before, *chosen], include_empty=not cint(ignore_empty_stock)
 		)
-		if self.header_changed(self._saved()):
-			self.set("stock_comparison", [])
-		self.keep_typed_counts()
+		saved = self._saved() or self.amended_original()
+		self.drop_counts_of_another_header(saved)
+		self.keep_typed_counts(None if self.header_changed(saved) else saved)
 		self.set_summaries()
 		now = self.item_codes()
 		if not now:
@@ -513,14 +530,30 @@ class DailyStockReconciliation(Document):
 		if self.name and frappe.db.exists(DAILY, self.name):
 			return frappe.get_doc(DAILY, self.name)
 
-	def keep_typed_counts(self):
-		"""The comparison rows shown until the save: the new stock beside what was entered so far. The
-		save works everything out again."""
-		physical = _physical_of(self.stock_comparison)
+	def amended_original(self):
+		"""The cancelled check this new one amends: its figures and the people who counted them."""
+		if self.amended_from:
+			return frappe.get_doc(DAILY, self.amended_from)
+
+	def keep_typed_counts(self, saved=None):
+		"""The comparison rows shown until the save: the new stock beside what was entered so far, read
+		as the save reads it. The save works everything out again."""
 		items = bulk_map(
 			"Item",
-			[*self.item_codes(), *physical],
+			[
+				*self.item_codes(),
+				*(row.item_code for row in self.stock_comparison if row.item_code),
+			],
 			["item_name", "item_group", "stock_uom"],
+		)
+		physical = (
+			_physical_of(self.stock_comparison)
+			if self.count_source == PHYSICAL
+			else typed_counts(
+				self.stock_comparison,
+				{row.item_code: row for row in saved.stock_comparison} if saved else {},
+				items,
+			)
 		)
 		self.set(
 			"stock_comparison",
@@ -544,7 +577,7 @@ class DailyStockReconciliation(Document):
 		for field in APPROVAL_FIELDS:
 			self.set(field, None)
 		self.set_system_stock(old)
-		self.set_physical_side(old)
+		self.set_physical_side(old or self.amended_original())
 		self.set_summaries()
 
 	def before_save(self):
@@ -572,15 +605,25 @@ class DailyStockReconciliation(Document):
 
 	def on_cancel(self):
 		"""The counts keep their status. They are only freed (before Frappe's back-link check), so that
-		a new daily check can use them; the comment keeps which ones belonged here."""
+		a new daily check can use them; the comment keeps which ones belonged here, and ``counted_by``
+		who counted, for the check that amends this one."""
 		counts = self.physical_documents()
+		if counts:
+			self.db_set(
+				"counted_by",
+				people_text([*cstr(self.counted_by).split("\n"), *self.count_people()]),
+				update_modified=False,
+			)
 		for name in counts:
-			frappe.db.set_value(PHYSICAL, name, "daily_stock_reconciliation", None)
+			link_count(name, None)
 		if counts:
 			self.add_comment(
 				"Info",
 				_("Counts of this cancelled check: {0}").format(", ".join(counts)),
 			)
+
+	def on_discard(self):
+		self.on_cancel()  # Frappe's Discard cancels a draft without it: the count must be freed too
 
 	def on_update(self):
 		self.link_chosen_count()
@@ -658,6 +701,24 @@ class DailyStockReconciliation(Document):
 		return bool(old) and any(
 			cstr(old.get(f)) != cstr(self.get(f)) for f in HEADER_FIELDS
 		)
+
+	def header_key(self):
+		return " | ".join(cstr(self.get(f)) for f in HEADER_FIELDS)
+
+	def drop_counts_of_another_header(self, saved):
+		"""A count belongs to the company, warehouse and date it was entered for (``counted_for``). What
+		was entered for others goes; what was entered since the change stays, saved or not. Returns
+		what it was entered for, when new figures were among those that went."""
+		now = self.header_key()
+		entered_for = self.counted_for or (saved or self).header_key()
+		self.counted_for = now
+		if entered_for != now:
+			new = _physical_of(self.stock_comparison) != (
+				_physical_of(saved.stock_comparison) if saved else {}
+			)
+			self.set("stock_comparison", [])
+			self.count_source = self.counted_by = None
+			return entered_for if new else None
 
 	def load_system_stock(self, item_codes=(), include_empty=False):
 		"""Read the ledger: every item with ``all_items``, else ``item_codes``. An item named there that
@@ -780,12 +841,12 @@ class DailyStockReconciliation(Document):
 		if self.header_changed(old):
 			self.free_counts_of_old_header()
 		elif before and before != chosen:
-			frappe.db.set_value(PHYSICAL, before, "daily_stock_reconciliation", None)
+			link_count(before, None)
 		if not chosen or before == chosen:
 			return
 		count = frappe.get_doc(PHYSICAL, chosen)
 		if count.daily_stock_reconciliation != self.name:
-			count.db_set("daily_stock_reconciliation", self.name)
+			link_count(chosen, self.name)
 		self.tick_counted_rows(count)
 
 	def free_counts_of_old_header(self):
@@ -797,7 +858,7 @@ class DailyStockReconciliation(Document):
 			if name != self.physical_stock_reconciliation
 		]
 		for name in freed:
-			frappe.db.set_value(PHYSICAL, name, "daily_stock_reconciliation", None)
+			link_count(name, None)
 		if freed:
 			frappe.msgprint(
 				_(
@@ -847,6 +908,21 @@ class DailyStockReconciliation(Document):
 			PHYSICAL, filters=filters, pluck="name", order_by="name asc"
 		)
 
+	def count_people(self):
+		"""Everyone who entered or changed the linked counts."""
+		return [
+			user
+			for count in frappe.get_all(
+				PHYSICAL,
+				filters={
+					"daily_stock_reconciliation": self.name,
+					"docstatus": ["!=", 2],
+				},
+				fields=["owner", "modified_by", "counted_by"],
+			)
+			for user in people_of(count)
+		]
+
 	def counted_now(self):
 		"""``{item_code: totals}`` of what the linked Physical Stock Reconciliations say now."""
 		names = self.physical_documents()
@@ -866,7 +942,8 @@ class DailyStockReconciliation(Document):
 		are read by Get Physical Recon only (``flags.get_physical_recon``) and any other save keeps the
 		figures already saved; without one they are what Stock Comparison says."""
 		if self.flags.get_physical_recon:
-			self.count_source, self.counted_by = PHYSICAL, None
+			self.count_source = PHYSICAL
+			self.counted_by = people_text(self.count_people())
 			return self.counted_now()
 		kept = _physical_of(old.stock_comparison) if old else {}
 		saved = {row.item_code: row for row in old.stock_comparison} if old else {}
@@ -901,26 +978,62 @@ class DailyStockReconciliation(Document):
 					alert=True,
 				)
 			return kept
-		if old and old.count_source == PHYSICAL:
-			# The count was taken off: its figures go with it.
+		if old and old.count_source == PHYSICAL and self.count_source == PHYSICAL:
+			# The count was taken off: its figures go with it. (A form that fetched afresh has cleared
+			# count_source: what it holds was entered there.)
 			self.count_source = self.counted_by = None
+			if kept and old.name != self.name:
+				frappe.msgprint(
+					_(
+						"The figures of {0} came from a Physical Stock Reconciliation. Choose it again, then click Get Physical Recon."
+					).format(frappe.bold(old.name)),
+					title=_("Choose the Count Again"),
+					indicator="orange",
+				)
 			return {}
 		typed = typed_counts(self.stock_comparison, saved, units)
 		self.count_source = TYPED if typed else None
-		people = cstr(old.counted_by if old else "").split("\n")
-		if typed != kept:
+		people = cstr(old.counted_by if old else "").split(
+			"\n"
+		)  # of a cancelled check too
+		if typed != kept or (typed and not self.counted_by):  # cleared, entered again
 			people.append(frappe.session.user)
-		self.counted_by = "\n".join(dict.fromkeys(p for p in people if p)) or None
+		self.counted_by = people_text(people)
+		self.say_what_became_zero(typed, kept)
 		return typed
+
+	def say_what_became_zero(self, typed, kept):
+		"""A file keeps the old Counted tick when only the figures are cleared."""
+		zero = [
+			code
+			for code, now in typed.items()
+			if not now["physical_qty"] and (kept.get(code) or {}).get("physical_qty")
+		]
+		if zero:
+			frappe.msgprint(
+				_(
+					"These items are counted as zero now: {0}. If one was not counted, untick Counted."
+				).format(escape_html(_shortened(zero))),
+				title=_("Counted as Zero"),
+				indicator="orange",
+			)
 
 	def set_physical_side(self, old):
 		"""Compare the system stock with what was counted. Figures of another warehouse, date or company
 		are dropped. An item counted but not chosen is added with its own stock: beside a system
-		quantity of 0 it would look like an excess."""
+		quantity of 0 it would look like an excess. ``old``: the check as last saved, or the cancelled
+		one it amends."""
+		if entered_for := self.drop_counts_of_another_header(old):
+			frappe.msgprint(
+				_(
+					"The figures in Stock Comparison were not saved: they were entered for {0}. Click Fetch Items from Warehouse, then enter them again."
+				).format(frappe.bold(escape_html(entered_for))),
+				title=_("Counts Not Saved"),
+				indicator="orange",
+			)
 		if self.header_changed(old):
 			old = None
-			if not self.flags.get_physical_recon:
-				self.set("stock_comparison", [])
+		seen = self.stock_seen_when_counted(old)
 		physical = self.physical_side(old)
 		chosen = set(self.item_codes())
 		added = sorted(set(physical) - chosen)
@@ -944,10 +1057,14 @@ class DailyStockReconciliation(Document):
 			if r.difference_qty
 		]
 		rows = build_comparison(self.items, physical, items, self.tolerances())
-		self.warn_stock_changed_after_count(old, rows)
-		if self.flags.get_physical_recon or before != [
-			(r.item_code, r.difference_qty) for r in rows if r.difference_qty
-		]:
+		self.warn_stock_changed_after_count(seen, rows)
+		amends = old and old.name != self.name  # its trail stays with it
+		if (
+			self.flags.get_physical_recon
+			or amends
+			or before
+			!= [(r.item_code, r.difference_qty) for r in rows if r.difference_qty]
+		):
 			reasons, trail = find_reasons(self, rows)
 			self.set("mismatch_trail", trail)
 		else:
@@ -962,18 +1079,38 @@ class DailyStockReconciliation(Document):
 			)
 		self.set("stock_comparison", rows)
 
-	def warn_stock_changed_after_count(self, old, rows):
-		"""The stock was fetched again: the count is older than the stock it is now compared with."""
-		counted = {
-			r.item_code: flt(r.system_qty, PRECISION)
-			for r in (old.stock_comparison if old else [])
-			if r.counted
+	def stock_seen_when_counted(self, old):
+		"""``{item_code: system quantity}`` beside each count when it was entered: the saved one, or for
+		a count entered since, the one on the form."""
+		saved = {
+			r.item_code: r for r in (old.stock_comparison if old else []) if r.counted
 		}
+		seen = {code: flt(r.system_qty, PRECISION) for code, r in saved.items()}
+		for r in self.stock_comparison:
+			entered = flt(r.physical_qty) or flt(r.physical_weight) or cint(r.counted)
+			before = saved.get(r.item_code)
+			if (
+				entered
+				and flt(r.system_qty)
+				and not (
+					before
+					and flt(before.physical_qty, PRECISION)
+					== flt(r.physical_qty, PRECISION)
+				)
+			):
+				seen[r.item_code] = flt(r.system_qty, PRECISION)
+		return seen
+
+	def warn_stock_changed_after_count(self, counted, rows):
+		"""The stock was read again: the count is older than the stock it is now compared with.
+		``counted``: ``stock_seen_when_counted``."""
 		moved = [
 			f"{escape_html(r.item_code)}: {counted[r.item_code]:.{PRECISION}f} &rarr; "
 			f"{r.system_qty:.{PRECISION}f} {escape_html(r.stock_uom or '')}"
 			for r in rows
-			if r.item_code in counted and counted[r.item_code] != r.system_qty
+			if r.counted
+			and r.item_code in counted
+			and counted[r.item_code] != r.system_qty
 		]
 		if not moved:
 			return
@@ -1118,6 +1255,7 @@ class DailyStockReconciliation(Document):
 						"items_left_out",
 						"count_source",
 						"counted_by",
+						"counted_for",
 						"physical_stock_reconciliation",
 						"explanation",
 						"mismatch_message",
@@ -1212,16 +1350,11 @@ class DailyStockReconciliation(Document):
 				_("Only a {0} can approve this.").format(_(CHIEF_ROLE)),
 				frappe.PermissionError,
 			)
-		counted_by = frappe.get_all(
-			PHYSICAL,
-			filters={"daily_stock_reconciliation": self.name, "docstatus": ["!=", 2]},
-			fields=["owner", "modified_by"],
-		)
 		if user in {
 			self.owner,
 			self.sent_for_approval_by,
 			*cstr(self.counted_by).split("\n"),
-			*(u for c in counted_by for u in (c.owner, c.modified_by)),
+			*self.count_people(),
 		}:
 			frappe.throw(
 				_("You counted or raised this check, so someone else must approve it."),

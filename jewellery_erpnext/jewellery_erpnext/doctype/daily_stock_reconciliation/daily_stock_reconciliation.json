@@ -29,6 +29,7 @@
   "column_break_count",
   "count_source",
   "counted_by",
+  "counted_for",
   "comparison_table_section",
   "stock_comparison",
   "totals_section",
@@ -77,8 +78,8 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Department",
-   "options": "Department",
-   "reqd": 1
+   "mandatory_depends_on": "eval:!doc.workflow_state || doc.workflow_state == \"Draft\"",
+   "options": "Department"
   },
   {
    "default": "0",
@@ -214,6 +215,16 @@
    "fieldtype": "Small Text",
    "label": "Physical Qty Entered By",
    "no_copy": 1,
+   "read_only": 1
+  },
+  {
+   "description": "Company, warehouse and date the physical figures were entered for.",
+   "fieldname": "counted_for",
+   "fieldtype": "Small Text",
+   "hidden": 1,
+   "label": "Counted For",
+   "no_copy": 1,
+   "print_hide": 1,
    "read_only": 1
   },
   {
@@ -370,7 +381,7 @@
  "grid_page_length": 50,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-29 11:00:00.000000",
+ "modified": "2026-12-29 13:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Reconciliation",
