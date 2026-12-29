@@ -1,23 +1,24 @@
 # Copyright (c) 2026, Nirali and contributors
 # For license information, please see license.txt
 
-"""Daily Stock Reconciliation: the physical stock of one warehouse checked against ERPNext.
+"""Daily Stock Reconciliation: the physical stock of a warehouse checked against ERPNext.
 
 A record only. It is a plain Document (not ERPNext's StockController): it has no stock or
 accounting code, so saving, submitting or cancelling it never writes a Stock Ledger Entry, a GL
 Entry, a Bin or a valuation.
 
-    Get Warehouse Wise Stock   the system stock, batch-wise (``items``)
-    Physical Stock Reconciliation   what was counted, item-wise (its own document)
-    Get Physical Recon         brings the counts here and compares them, item-wise
+    Fetch Items from Warehouse   the system stock, batch-wise (``items``), of all or some items, as on
+                                 the Stock Reconciliation
+    Stock Comparison             item-wise. The physical side is typed or uploaded here, or comes from
+                                 an existing Physical Stock Reconciliation with Get Physical Recon
     mismatch_trail             why an item differs: work orders, entries, reservations, MOP Logs
 
 The counts are never created, submitted or cancelled from here: the user chooses an existing Physical
 Stock Reconciliation, and submits it by hand, before or after its daily check.
 
 Everything the user reviews is worked out on the server: the system stock is read again when the
-rows sent differ from the saved ones, and the physical figures are taken only from the linked
-Physical Stock Reconciliations. A counted item above the Company's tolerance needs the Chief of
+rows sent differ from the saved ones (they only say which items to check), and once a Physical Stock
+Reconciliation is linked, the physical figures are taken only from it. A counted item above the Company's tolerance needs the Chief of
 Production (``validate_approval``); items nobody counted are only shown. That is checked here and not
 only by the Workflow, so a missing or edited Workflow cannot skip it.
 """
@@ -47,6 +48,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stoc
 	NO_PURE_WEIGHT_GROUPS,
 	PRECISION,
 	PURITY_ATTRIBUTE,
+	_as_list,
 	build_item_group_summary,
 	pure_weight,
 	pure_weight_exact,
@@ -55,6 +57,10 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stoc
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.mismatch_trail import (
 	find_reasons,
+	warehouses_of,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation.physical_stock_reconciliation import (
+	match_qty_and_weight,
 )
 from jewellery_erpnext.utils import bulk_map
 
@@ -67,6 +73,9 @@ PENDING_CHIEF = "Pending Chief of Production"
 SUBMITTED = "Submitted"
 
 CHIEF_ROLE = "Chief of Production"
+
+# ``count_source``: where the physical figures come from.
+TYPED = "Stock Comparison"
 
 NOT_COUNTED, MATCHED, WITHIN, EXCESS, SHORTAGE = (
 	"Not Counted",
@@ -102,16 +111,19 @@ MAX_MESSAGE_ITEMS = 20
 # ------------------------------------------------------------------------------------------------
 
 
-def get_system_stock(warehouse, posting_date):
-	"""``[{item_code, item_name, item_group, stock_uom, batch_no, qty}]`` held by ``warehouse`` at the
-	end of ``posting_date`` (for today: now), one row per batch, one per item without batches.
+def get_system_stock(warehouses, posting_date):
+	"""``[{item_code, item_name, item_group, stock_uom, warehouse, batch_no, qty}]`` held by
+	``warehouses`` at the end of ``posting_date`` (for today: now), one row per batch, one per item
+	without batches.
 
 	The same figures as ERPNext's Stock Reconciliation "Fetch Items from Warehouse", which runs its
 	whole Batch-Wise Balance report for that (~200 s on a big ledger). Here the warehouse's own Bins
 	lead to the ledger rows of only those items (``item_code, warehouse, posting_datetime`` index):
 	under a second for the biggest warehouses."""
 	day_end = f"{getdate(posting_date)} 23:59:59"
-	values = {"warehouse": warehouse, "day_end": day_end}
+	if not warehouses:
+		return []
+	values = {"warehouses": tuple(warehouses), "day_end": day_end}
 	items = """
 		from `tabBin` bin
 		straight_join `tabItem` item
@@ -122,19 +134,19 @@ def get_system_stock(warehouse, posting_date):
 	"""
 	batches = frappe.db.sql(
 		f"""
-		select item_code, item_name, item_group, stock_uom, batch_no, sum(qty) as qty
+		select item_code, item_name, item_group, stock_uom, warehouse, batch_no, sum(qty) as qty
 		from (
-			select item.name as item_code, item.item_name, item.item_group, item.stock_uom, entry.batch_no, entry.qty
+			select item.name as item_code, item.item_name, item.item_group, item.stock_uom, bin.warehouse, entry.batch_no, entry.qty
 			{items}
 			straight_join `tabSerial and Batch Entry` entry on entry.parent = sle.serial_and_batch_bundle
-			where bin.warehouse = %(warehouse)s and item.has_batch_no = 1 and ifnull(entry.batch_no, '') != ''
+			where bin.warehouse in %(warehouses)s and item.has_batch_no = 1 and ifnull(entry.batch_no, '') != ''
 			union all
-			select item.name, item.item_name, item.item_group, item.stock_uom, sle.batch_no, sle.actual_qty
+			select item.name, item.item_name, item.item_group, item.stock_uom, bin.warehouse, sle.batch_no, sle.actual_qty
 			{items}
-			where bin.warehouse = %(warehouse)s and item.has_batch_no = 1
+			where bin.warehouse in %(warehouses)s and item.has_batch_no = 1
 				and ifnull(sle.batch_no, '') != '' and ifnull(sle.serial_and_batch_bundle, '') = ''
 		) moves
-		group by item_code, batch_no
+		group by item_code, warehouse, batch_no
 		""",
 		values,
 		as_dict=True,
@@ -143,13 +155,13 @@ def get_system_stock(warehouse, posting_date):
 	# carries the new balance, not the change, so summing the changes would be wrong).
 	others = frappe.db.sql(
 		f"""
-		select item_code, item_name, item_group, stock_uom, null as batch_no, qty
+		select item_code, item_name, item_group, stock_uom, warehouse, null as batch_no, qty
 		from (
-			select item.name as item_code, item.item_name, item.item_group, item.stock_uom,
+			select item.name as item_code, item.item_name, item.item_group, item.stock_uom, bin.warehouse,
 				sle.qty_after_transaction as qty,
-				row_number() over (partition by item.name order by sle.posting_datetime desc, sle.creation desc) as newest
+				row_number() over (partition by item.name, bin.warehouse order by sle.posting_datetime desc, sle.creation desc) as newest
 			{items}
-			where bin.warehouse = %(warehouse)s and item.has_batch_no = 0
+			where bin.warehouse in %(warehouses)s and item.has_batch_no = 0
 		) balances
 		where newest = 1
 		""",
@@ -161,15 +173,82 @@ def get_system_stock(warehouse, posting_date):
 		row.qty = flt(row.qty, PRECISION)
 		if row.qty:
 			rows.append(row)
-	return sorted(
-		rows, key=lambda r: (cstr(r.item_group), r.item_code, cstr(r.batch_no))
+	return sorted(rows, key=_stock_order)
+
+
+def _stock_order(row):
+	return (
+		cstr(row.item_group),
+		row.item_code,
+		cstr(row.warehouse),
+		cstr(row.batch_no),
 	)
+
+
+def empty_stock_rows(warehouses, item_codes=None):
+	"""One row of quantity 0 per item of ``item_codes`` (else per item with a Bin), so that an item
+	ERPNext has nothing of can be counted too. In the warehouse that last held it, else the first."""
+	filters = {"warehouse": ["in", warehouses]}
+	if item_codes is not None:
+		filters["item_code"] = ["in", list(item_codes)]
+	held = dict(
+		frappe.get_all(
+			"Bin",
+			filters=filters,
+			fields=["item_code", "warehouse"],
+			order_by="warehouse desc",
+			as_list=True,
+		)
+	)
+	codes = held if item_codes is None else item_codes
+	items = bulk_map(
+		"Item",
+		list(codes),
+		[
+			"item_name",
+			"item_group",
+			"stock_uom",
+			"disabled",
+			"is_stock_item",
+			"has_variants",
+		],
+	)
+	rows = []
+	for code in codes:
+		item = items.get(code) or {}
+		usable = (
+			cint(item.get("is_stock_item"))
+			and not cint(item.get("disabled"))
+			and not cint(item.get("has_variants"))
+		)
+		if not usable and item_codes is None:
+			continue
+		if not usable:
+			frappe.throw(
+				_("{0} is not an active stock item, so it can't be checked.").format(
+					frappe.bold(escape_html(code))
+				),
+				title=_("Item Not Found"),
+			)
+		rows.append(
+			frappe._dict(
+				item_code=code,
+				item_name=item.get("item_name"),
+				item_group=item.get("item_group"),
+				stock_uom=item.get("stock_uom"),
+				warehouse=held.get(code) or warehouses[0],
+				batch_no=None,
+				qty=0.0,
+			)
+		)
+	return rows
 
 
 def _stock_key(rows):
 	return sorted(
 		(
 			cstr(r.get("item_code")),
+			cstr(r.get("warehouse")),
 			cstr(r.get("batch_no")),
 			flt(r.get("qty"), PRECISION),
 		)
@@ -202,6 +281,58 @@ def physical_totals(rows, items):
 		entry["physical_qty"] += qty
 		entry["physical_weight"] += qty * factor if factor else weight
 	return totals
+
+
+def typed_counts(rows, saved, items):
+	"""``physical_totals`` of what was typed or uploaded in Stock Comparison: one row per item. Quantity
+	and weight follow the rule of the count's own form. ``saved``: ``{item_code: saved row}``."""
+	totals = {}
+	for row in rows:
+		code = row.get("item_code")
+		if not code:
+			continue
+		name, qty, weight = (
+			frappe.bold(escape_html(code)),
+			row.get("physical_qty"),
+			row.get("physical_weight"),
+		)
+		if code in totals:
+			frappe.throw(
+				_("{0} is in Stock Comparison twice. Keep one row per item.").format(
+					name
+				),
+				title=_("Item Repeated"),
+			)
+		if flt(qty) < 0 or flt(weight) < 0:
+			frappe.throw(_("{0}: a counted quantity can't be negative.").format(name))
+		factor = GRAM_FACTORS.get((items.get(code) or {}).get("stock_uom"))
+		if factor:
+			old = saved.get(code) or {}
+			qty, weight = match_qty_and_weight(
+				name,
+				(qty, weight),
+				(old.get("physical_qty"), old.get("physical_weight")) if old else None,
+				factor,
+			)
+		totals[code] = {
+			"counted": int(bool(flt(qty) or flt(weight) or cint(row.get("counted")))),
+			"physical_qty": flt(qty, PRECISION),
+			"physical_weight": flt(flt(qty) * factor if factor else weight, PRECISION),
+		}
+	return {code: total for code, total in totals.items() if total["counted"]}
+
+
+def _physical_of(rows):
+	"""``{item_code: totals}`` of the counted rows of a saved Stock Comparison."""
+	return {
+		row.item_code: {
+			"counted": 1,
+			"physical_qty": flt(row.physical_qty, PRECISION),
+			"physical_weight": flt(row.physical_weight, PRECISION),
+		}
+		for row in rows
+		if cint(row.counted)
+	}
 
 
 def build_comparison(system_rows, physical, items, tolerances):
@@ -258,6 +389,13 @@ def tolerance_of(item_group, tolerances):
 		flt(
 			tolerances.get(TOLERANCE_FIELDS.get(item_group, OTHER_TOLERANCE)), PRECISION
 		)
+	)
+
+
+def _shortened(codes):
+	more = len(codes) - MAX_MESSAGE_ITEMS
+	return ", ".join(codes[:MAX_MESSAGE_ITEMS]) + (
+		" " + _("and {0} more").format(more) if more > 0 else ""
 	)
 
 
@@ -330,21 +468,67 @@ class DailyStockReconciliation(Document):
 	# --- buttons --------------------------------------------------------------------------------
 
 	@frappe.whitelist()
-	def get_warehouse_wise_stock(self):
-		"""Fill the document (not saved yet) with the warehouse's system stock."""
+	def get_warehouse_wise_stock(
+		self, warehouse=None, item_codes=None, select_all=1, ignore_empty_stock=1
+	):
+		"""Fill the document (not saved yet) with the system stock of ``warehouse``: every item, else
+		``item_codes`` besides the items already in the table. Another warehouse starts afresh."""
 		self.check_permission("create" if self.is_new() else "write")
 		self._check_draft()
-		self.validate_header()
+		chosen = _as_list(item_codes)
+		if warehouse and warehouse != self.warehouse:
+			self.warehouse, self.all_items = warehouse, 0
+		if not cint(select_all) and not chosen:
+			frappe.throw(_("Select at least one item, or tick Select All Items."))
 		self.set_department()
-		self.load_system_stock()
+		self.validate_header()
+		covered = warehouses_of(self.warehouse)
+		self.set("items", [row for row in self.items if row.warehouse in covered])
+		before = self.item_codes()
+		if cint(select_all):
+			self.all_items = 1
+		self.load_system_stock(
+			[*before, *chosen], include_empty=not cint(ignore_empty_stock)
+		)
+		if self.header_changed(self._saved()):
+			self.set("stock_comparison", [])
+		self.keep_typed_counts()
 		self.set_summaries()
-		if not self.items:
+		now = self.item_codes()
+		if not now:
 			frappe.msgprint(
 				_("No stock in {0} on {1}.").format(
 					frappe.bold(self.warehouse),
 					frappe.format(self.posting_date, "Date"),
 				)
 			)
+		asked = now if cint(select_all) else chosen
+		return {
+			"added": len(set(now) - set(before)),
+			"already": len(set(asked) & set(before)),
+		}
+
+	def _saved(self):
+		"""The document as last saved; None for one never saved (a form gives it a temporary name)."""
+		if self.name and frappe.db.exists(DAILY, self.name):
+			return frappe.get_doc(DAILY, self.name)
+
+	def keep_typed_counts(self):
+		"""The comparison rows shown until the save: the new stock beside what was entered so far. The
+		save works everything out again."""
+		physical = _physical_of(self.stock_comparison)
+		items = bulk_map(
+			"Item",
+			[*self.item_codes(), *physical],
+			["item_name", "item_group", "stock_uom"],
+		)
+		self.set(
+			"stock_comparison",
+			build_comparison(self.items, physical, items, self.tolerances()),
+		)
+
+	def item_codes(self):
+		return list(dict.fromkeys(row.item_code for row in self.items if row.item_code))
 
 	# --- lifecycle ------------------------------------------------------------------------------
 
@@ -354,8 +538,8 @@ class DailyStockReconciliation(Document):
 			# Waiting for approval, or being submitted: only the state may change.
 			self.check_nothing_changed(old)
 			return
-		self.validate_header()
 		self.set_department()
+		self.validate_header()
 		self.validate_chosen_count()
 		for field in APPROVAL_FIELDS:
 			self.set(field, None)
@@ -374,12 +558,13 @@ class DailyStockReconciliation(Document):
 		"""Something was fetched and counted, and the figures are what the counts say now."""
 		if not self.items:
 			frappe.throw(
-				_("Click Get Warehouse Wise Stock first."), title=_("No Stock Fetched")
+				_("Click Fetch Items from Warehouse first."),
+				title=_("No Stock Fetched"),
 			)
 		if not any(row.counted for row in self.stock_comparison):
 			frappe.throw(
 				_(
-					"Choose an existing Physical Stock Reconciliation, then click Get Physical Recon."
+					"Enter Physical Qty in Stock Comparison, or choose an existing Physical Stock Reconciliation and click Get Physical Recon."
 				),
 				title=_("Nothing Counted"),
 			)
@@ -412,7 +597,7 @@ class DailyStockReconciliation(Document):
 			)
 
 	def validate_header(self):
-		for field in HEADER_FIELDS:
+		for field in ("department", *HEADER_FIELDS):
 			if not self.get(field):
 				frappe.throw(
 					_("Select the {0} first.").format(_(self.meta.get_label(field)))
@@ -423,56 +608,131 @@ class DailyStockReconciliation(Document):
 		warehouse = frappe.db.get_value(
 			"Warehouse", self.warehouse, ["is_group", "company"], as_dict=True
 		)
-		if warehouse.is_group:
-			frappe.throw(
-				_("{0} is a group. Choose a warehouse under it.").format(
-					frappe.bold(self.warehouse)
-				)
-			)
 		if warehouse.company != self.company:
 			frappe.throw(
 				_("Warehouse {0} does not belong to {1}.").format(
 					frappe.bold(self.warehouse), self.company
 				)
 			)
+		department = self.department_of_warehouse()
+		if department and department != self.department:
+			frappe.throw(
+				_("Warehouse {0} belongs to {1}, not {2}.").format(
+					frappe.bold(self.warehouse), department, self.department
+				),
+				title=_("Different Department"),
+			)
+		if not warehouse.is_group:
+			return
+		children = warehouses_of(self.warehouse)
+		if not children:
+			frappe.throw(
+				_("No employee warehouses are under {0}.").format(
+					frappe.bold(self.warehouse)
+				)
+			)
+		for child in children:
+			frappe.has_permission("Warehouse", "read", doc=child, throw=True)
+
+	def department_of_warehouse(self):
+		"""The warehouse's department; a parent of employee warehouses names it in its own field."""
+		meta = frappe.get_meta("Warehouse")
+		fields = [
+			f
+			for f in ("department", "custom_parent_department_warehouse")
+			if meta.has_field(f)
+		]
+		if not fields or not self.warehouse:
+			return None
+		found = (
+			frappe.db.get_value("Warehouse", self.warehouse, fields, as_dict=True) or {}
+		)
+		return next((found[f] for f in fields if found.get(f)), None)
 
 	def set_department(self):
-		if frappe.get_meta("Warehouse").has_field("department"):
-			self.department = frappe.db.get_value(
-				"Warehouse", self.warehouse, "department"
-			)
+		"""Chosen by the user; one made without it (import, API) takes the warehouse's."""
+		if not self.department:
+			self.department = self.department_of_warehouse()
 
 	def header_changed(self, old):
 		return bool(old) and any(
 			cstr(old.get(f)) != cstr(self.get(f)) for f in HEADER_FIELDS
 		)
 
-	def load_system_stock(self):
+	def load_system_stock(self, item_codes=(), include_empty=False):
+		"""Read the ledger: every item with ``all_items``, else ``item_codes``. An item named there that
+		ERPNext has nothing of stays, with quantity 0."""
 		self.stock_fetched_on = now_datetime()
-		self.set("items", get_system_stock(self.warehouse, self.posting_date))
+		warehouses = warehouses_of(self.warehouse)
+		stock = get_system_stock(warehouses, self.posting_date)
+		held = {row.item_code for row in stock}
+		wanted = list(dict.fromkeys(item_codes))
+		if self.all_items:
+			rows, self.items_left_out = stock, 0
+		else:
+			rows = [row for row in stock if row.item_code in set(wanted)]
+			self.items_left_out = len(held - set(wanted))
+		missing = [code for code in wanted if code not in held]
+		empty = empty_stock_rows(warehouses, missing) if missing else []
+		if include_empty and self.all_items:
+			empty += [
+				row
+				for row in empty_stock_rows(warehouses)
+				if row.item_code not in held and row.item_code not in missing
+			]
+		self.set("items", sorted([*rows, *empty], key=_stock_order))
 
 	def set_system_stock(self, old):
 		"""The rows are read from the ledger again whenever they are not the saved ones: a new or
-		re-fetched document, or a changed header. What the browser sent is never stored."""
-		if (
-			old
-			and not self.header_changed(old)
-			and _stock_key(old.items) == _stock_key(self.items)
-			and get_datetime(old.stock_fetched_on)
-			== get_datetime(self.stock_fetched_on)
-		):
-			return
-		if not self.items:
-			self.stock_fetched_on = None
+		re-fetched document, a changed header, an uploaded file. The rows only say which items are
+		checked; a quantity the browser sent is never stored."""
+		codes, moved = self.item_codes(), self.header_changed(old)
+		if old and not moved:
+			if (
+				_stock_key(old.items) == _stock_key(self.items)
+				and get_datetime(old.stock_fetched_on)
+				== get_datetime(self.stock_fetched_on)
+				and cint(old.all_items) == cint(self.all_items)
+			):
+				self.items_left_out = old.items_left_out
+				return
+		if not codes:
+			self.set("items", [])
+			self.stock_fetched_on, self.all_items, self.items_left_out = None, 0, 0
 			return
 		shown = _stock_key(self.items)
-		self.load_system_stock()
+		if self.all_items and moved:
+			codes = []  # those of the earlier warehouse or date
+		elif self.all_items and self.removed_items(codes):
+			self.all_items = 0
+		self.load_system_stock(codes)
 		if _stock_key(self.items) != shown:
 			frappe.msgprint(
-				_("Stock moved since it was fetched. The latest stock is saved."),
+				_(
+					"System quantities are always read from ERPNext. The latest stock is saved."
+				),
 				indicator="orange",
 				alert=True,
 			)
+
+	def removed_items(self, codes):
+		"""Items with stock when it was fetched that are not in the table any more: deleted by hand or
+		left out of an uploaded file. What came in after the fetch was never there to remove."""
+		stock = get_system_stock(warehouses_of(self.warehouse), self.posting_date)
+		gone = {row.item_code for row in stock} - set(codes)
+		if not gone or not self.stock_fetched_on:
+			return gone
+		return gone - set(
+			frappe.get_all(
+				"Stock Ledger Entry",
+				filters={
+					"item_code": ["in", list(gone)],
+					"warehouse": ["in", warehouses_of(self.warehouse)],
+					"creation": [">", self.stock_fetched_on],
+				},
+				pluck="item_code",
+			)
+		)
 
 	# --- physical side --------------------------------------------------------------------------
 
@@ -494,7 +754,12 @@ class DailyStockReconciliation(Document):
 			problem = _("it belongs to {0}").format(count.stock_reconcillation)
 		elif count.get("daily_stock_reconciliation") not in (None, "", self.name):
 			problem = _("it belongs to {0}").format(count.daily_stock_reconciliation)
-		elif count.company != self.company or warehouses != {self.warehouse}:
+		elif (
+			count.company != self.company
+			or (count.set_warehouse or self.warehouse) != self.warehouse
+			or not warehouses
+			or not warehouses <= {self.warehouse, *warehouses_of(self.warehouse)}
+		):
 			problem = _("it is not a count of {0}").format(self.warehouse)
 		elif getdate(count.posting_date) != getdate(self.posting_date):
 			problem = _("its date is {0}").format(
@@ -559,14 +824,10 @@ class DailyStockReconciliation(Document):
 				zero.append(row.item_code)
 		if not zero:
 			return
-		more = len(zero) - MAX_MESSAGE_ITEMS
-		names = ", ".join(zero[:MAX_MESSAGE_ITEMS]) + (
-			" " + _("and {0} more").format(more) if more > 0 else ""
-		)
 		frappe.msgprint(
 			_(
 				"{0} has quantity 0 for these items, so they are counted as zero: {1}"
-			).format(frappe.bold(count.name), escape_html(names))
+			).format(frappe.bold(count.name), escape_html(_shortened(zero)))
 			+ "<br><br>"
 			+ (
 				_(
@@ -600,24 +861,78 @@ class DailyStockReconciliation(Document):
 			rows, bulk_map("Item", [r.item_code for r in rows], ["stock_uom"])
 		)
 
+	def physical_side(self, old):
+		"""``{item_code: totals}`` of what was counted. With a Physical Stock Reconciliation linked they
+		are read by Get Physical Recon only (``flags.get_physical_recon``) and any other save keeps the
+		figures already saved; without one they are what Stock Comparison says."""
+		if self.flags.get_physical_recon:
+			self.count_source, self.counted_by = PHYSICAL, None
+			return self.counted_now()
+		kept = _physical_of(old.stock_comparison) if old else {}
+		saved = {row.item_code: row for row in old.stock_comparison} if old else {}
+		codes = [row.item_code for row in self.stock_comparison if row.item_code]
+		units = bulk_map("Item", codes, ["stock_uom"])
+		# The count taken off by this save is still linked: link_chosen_count frees it afterwards.
+		before = old.physical_stock_reconciliation if old else None
+		linked = self.physical_stock_reconciliation or next(
+			(
+				name
+				for name in (self.physical_documents() if old else [])
+				if name != before
+			),
+			None,
+		)
+		if linked:
+			self.count_source = old.count_source if old else None
+			self.counted_by = old.counted_by if old else None
+			if typed_counts(self.stock_comparison, saved, units) != kept:
+				frappe.msgprint(
+					_(
+						"The count comes from {0}, so the figures entered in Stock Comparison were not saved."
+					).format(frappe.bold(linked)),
+					indicator="orange",
+				)
+			elif self.count_source == TYPED and kept:
+				frappe.msgprint(
+					_(
+						"Get Physical Recon will replace the figures entered in Stock Comparison with those of the count."
+					),
+					indicator="orange",
+					alert=True,
+				)
+			return kept
+		if old and old.count_source == PHYSICAL:
+			# The count was taken off: its figures go with it.
+			self.count_source = self.counted_by = None
+			return {}
+		typed = typed_counts(self.stock_comparison, saved, units)
+		self.count_source = TYPED if typed else None
+		people = cstr(old.counted_by if old else "").split("\n")
+		if typed != kept:
+			people.append(frappe.session.user)
+		self.counted_by = "\n".join(dict.fromkeys(p for p in people if p)) or None
+		return typed
+
 	def set_physical_side(self, old):
-		"""Compare the system stock with the counts. The counts are read by Get Physical Recon only
-		(``flags.get_physical_recon``); any other save keeps the figures already saved, unless they are
-		those of another warehouse, date or company."""
+		"""Compare the system stock with what was counted. Figures of another warehouse, date or company
+		are dropped. An item counted but not chosen is added with its own stock: beside a system
+		quantity of 0 it would look like an excess."""
 		if self.header_changed(old):
 			old = None
-		if self.flags.get_physical_recon:
-			physical = self.counted_now()
-		else:
-			physical = {
-				row.item_code: {
-					"counted": 1,
-					"physical_qty": row.physical_qty,
-					"physical_weight": row.physical_weight,
-				}
-				for row in (old.stock_comparison if old else [])
-				if row.counted
-			}
+			if not self.flags.get_physical_recon:
+				self.set("stock_comparison", [])
+		physical = self.physical_side(old)
+		chosen = set(self.item_codes())
+		added = sorted(set(physical) - chosen)
+		if self.items and not self.all_items and added:
+			self.load_system_stock([*self.item_codes(), *added])
+			frappe.msgprint(
+				_(
+					"These items were counted, so they are part of this check: {0}. To leave one out, clear its count."
+				).format(escape_html(_shortened(added))),
+				title=_("Counted Items Added"),
+				indicator="orange",
+			)
 		items = bulk_map(
 			"Item",
 			[r.item_code for r in self.items] + list(physical),
@@ -691,7 +1006,10 @@ class DailyStockReconciliation(Document):
 		) or {}
 
 	def check_count_is_current(self):
-		"""Refuse to submit figures that are not what the counts say now."""
+		"""Refuse to submit figures that are not what the counts say now. Figures entered here have no
+		other document to differ from."""
+		if self.count_source == TYPED and not self.physical_documents():
+			return
 		saved = {
 			r.item_code: (
 				flt(r.physical_qty, PRECISION),
@@ -745,9 +1063,16 @@ class DailyStockReconciliation(Document):
 
 	def build_message(self):
 		rows = [r for r in self.stock_comparison if flt(r.difference_qty)]
-		if not rows and not self.items_not_counted:
-			return _("All {0} items match.").format(len(self.stock_comparison))
 		lines = []
+		if cint(self.get("items_left_out")):
+			total = len(self.stock_comparison)
+			lines.append(
+				_(
+					"Only {0} of {1} items were chosen. The others were not checked."
+				).format(total, total + cint(self.items_left_out))
+			)
+		if not rows and not self.items_not_counted:
+			lines.append(_("All {0} items match.").format(len(self.stock_comparison)))
 		for row in sorted(
 			rows, key=lambda r: (r.status == WITHIN, -abs(flt(r.difference_qty)))
 		)[:MAX_MESSAGE_ITEMS]:
@@ -788,6 +1113,11 @@ class DailyStockReconciliation(Document):
 					for f in (
 						*HEADER_FIELDS,
 						*APPROVAL_FIELDS,
+						"department",
+						"all_items",
+						"items_left_out",
+						"count_source",
+						"counted_by",
 						"physical_stock_reconciliation",
 						"explanation",
 						"mismatch_message",
@@ -890,6 +1220,7 @@ class DailyStockReconciliation(Document):
 		if user in {
 			self.owner,
 			self.sent_for_approval_by,
+			*cstr(self.counted_by).split("\n"),
 			*(u for c in counted_by for u in (c.owner, c.modified_by)),
 		}:
 			frappe.throw(
