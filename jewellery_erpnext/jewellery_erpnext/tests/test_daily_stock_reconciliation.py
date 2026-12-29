@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 
 import frappe
+from frappe.model.document import Document
 from frappe.utils import flt
 
 from jewellery_erpnext.jewellery_erpnext.doc_events import (
@@ -28,6 +29,12 @@ from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation impo
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation import (
 	physical_stock_reconciliation as psr,
+)
+from jewellery_erpnext.patches import (
+	create_daily_stock_reconciliation_workflow,
+	rename_daily_stock_statuses,
+	set_daily_stock_pure_weight,
+	update_daily_stock_approval,
 )
 from jewellery_erpnext.patches.add_daily_stock_tolerance_fields import (
 	FIELDS as TOLERANCE_CUSTOM_FIELDS,
@@ -92,7 +99,7 @@ class TestComparison(_Base):
 		self.assertEqual(
 			(row.system_qty, row.physical_qty, row.difference_qty), (100, 95, -5)
 		)
-		self.assertEqual((row.difference_weight, row.status), (-5, dsr.SHORTAGE))
+		self.assertEqual((row.difference_weight, row.status), (-5, dsr.NEGATIVE))
 
 	def test_boxes_counted_apart_are_added(self):
 		"""Each box lists every item; the rows a box did not count add nothing."""
@@ -114,13 +121,13 @@ class TestComparison(_Base):
 			(rows["M-22"].status, rows["M-22"].difference_qty), (dsr.NOT_COUNTED, 0)
 		)
 		self.assertEqual(
-			(rows["M-18"].status, rows["M-18"].difference_qty), (dsr.SHORTAGE, -7)
+			(rows["M-18"].status, rows["M-18"].difference_qty), (dsr.NEGATIVE, -7)
 		)
 
 	def test_an_item_erpnext_does_not_have_is_an_excess(self):
 		row = self.compare([], [_count("M-18", 3)])["M-18"]
 		self.assertEqual(
-			(row.system_qty, row.difference_qty, row.status), (0, 3, dsr.EXCESS)
+			(row.system_qty, row.difference_qty, row.status), (0, 3, dsr.POSITIVE)
 		)
 
 	def test_carat_weight_is_in_gram(self):
@@ -174,11 +181,11 @@ class TestComparison(_Base):
 			(0, dsr.MATCHED),
 			(0.5, dsr.WITHIN),
 			(-0.5, dsr.WITHIN),
-			(0.501, dsr.EXCESS),
-			(-0.501, dsr.SHORTAGE),
+			(0.501, dsr.POSITIVE),
+			(-0.501, dsr.NEGATIVE),
 		):
 			self.assertEqual(dsr.difference_status(difference, 0.5), status, difference)
-		self.assertEqual(dsr.difference_status(0.001, 0), dsr.EXCESS)
+		self.assertEqual(dsr.difference_status(0.001, 0), dsr.POSITIVE)
 
 
 class TestMessage(_Base):
@@ -206,15 +213,15 @@ class TestMessage(_Base):
 				{
 					"item_code": "M-22",
 					"difference_qty": -5,
-					"status": dsr.SHORTAGE,
+					"status": dsr.NEGATIVE,
 					"likely_reason": "Likely: X.",
 				},
 				{"item_code": "F-22", "difference_qty": 0, "status": dsr.NOT_COUNTED},
 				not_counted=1,
 			),
 			[
-				"M-22: short 5.000 Gram. Likely: X.",
-				"M-18: excess 0.200 Gram (within tolerance).",
+				"M-22: negative 5.000 Gram. Likely: X.",
+				"M-18: positive 0.200 Gram (within tolerance).",
 				"Not counted (1): F-22",
 			],
 		)
@@ -508,16 +515,16 @@ class TestApproval(_Base):
 		self.refused(
 			"Fill Explanation",
 			dsr.DRAFT,
-			dsr.PENDING_CHIEF,
+			dsr.APPROVAL_STATE,
 			self.STORE,
 			explanation=" ",
 		)
-		doc = self.move(dsr.DRAFT, dsr.PENDING_CHIEF, self.STORE)
+		doc = self.move(dsr.DRAFT, dsr.APPROVAL_STATE, self.STORE)
 		self.assertEqual(doc.sent_for_approval_by, self.STORE)
 
 	def test_the_approval_is_recorded(self):
 		doc = self.move(
-			dsr.PENDING_CHIEF,
+			dsr.APPROVAL_STATE,
 			dsr.SUBMITTED,
 			self.CHIEF,
 			docstatus=1,
@@ -525,20 +532,22 @@ class TestApproval(_Base):
 		)
 		self.assertEqual(doc.chief_approved_by, self.CHIEF)
 
-	def test_nobody_approves_their_own_check(self):
-		self.refused(
-			"someone else must approve",
-			dsr.PENDING_CHIEF,
+	def test_a_chief_may_approve_their_own_check(self):
+		doc = self.move(
+			dsr.APPROVAL_STATE,
 			dsr.SUBMITTED,
 			self.STORE,
 			docstatus=1,
 			roles=[dsr.CHIEF_ROLE],
+			counted_by=self.STORE,
+			sent_for_approval_by=self.STORE,
 		)
+		self.assertEqual(doc.chief_approved_by, self.STORE)
 
 	def test_the_role_is_needed(self):
 		self.refused(
 			"Only a Chief of Production",
-			dsr.PENDING_CHIEF,
+			dsr.APPROVAL_STATE,
 			dsr.SUBMITTED,
 			self.CHIEF,
 			docstatus=1,
@@ -547,7 +556,7 @@ class TestApproval(_Base):
 
 	def test_send_back_clears_who_sent_it(self):
 		doc = self.move(
-			dsr.PENDING_CHIEF, dsr.DRAFT, self.CHIEF, sent_for_approval_by=self.STORE
+			dsr.APPROVAL_STATE, dsr.DRAFT, self.CHIEF, sent_for_approval_by=self.STORE
 		)
 		self.assertIsNone(doc.sent_for_approval_by)
 
@@ -555,8 +564,8 @@ class TestApproval(_Base):
 		for statuses, required in (
 			((dsr.MATCHED, dsr.NOT_COUNTED), 0),
 			((dsr.WITHIN, dsr.NOT_COUNTED), 0),
-			((dsr.SHORTAGE, dsr.NOT_COUNTED), 1),
-			((dsr.EXCESS, dsr.MATCHED), 1),
+			((dsr.NEGATIVE, dsr.NOT_COUNTED), 1),
+			((dsr.POSITIVE, dsr.MATCHED), 1),
 			((dsr.NOT_COUNTED,), 0),
 		):
 			doc = frappe.new_doc(dsr.DAILY)
@@ -577,7 +586,48 @@ class TestApproval(_Base):
 			self.assertEqual(doc.approval_required, required, statuses)
 
 
-class TestCountIsSubmittedByHand(_Base):
+class TestRowPureWeight(_Base):
+	"""Each row of the Stock Comparison shows the pure gold of its difference, cut to 3 decimals."""
+
+	PURITIES = {"M-22": 91.75}
+
+	def test_of_the_difference(self):
+		doc = frappe.new_doc(dsr.DAILY)
+		for item_code, difference in (("M-22", -2.035), ("D-1", 3), ("M-22", 0)):
+			doc.append(
+				"stock_comparison",
+				{
+					"item_code": item_code,
+					"difference_qty": difference,
+					"pure_weight": 9,
+				},
+			)
+		with (
+			patch.object(dsr, "purity_items", return_value=self.PURITIES),
+			patch.object(dsr, "_metal_touch", return_value={}),
+		):
+			doc.set_item_summaries()
+		self.assertEqual([r.pure_weight for r in doc.stock_comparison], [-1.867, 0, 0])
+
+	def test_rows_already_saved_are_filled(self):
+		patch_module = set_daily_stock_pure_weight
+		rows = [
+			frappe._dict(name="r1", item_code="M-22", difference_qty=-2.035),
+			frappe._dict(name="r2", item_code="D-1", difference_qty=3),
+		]
+		with (
+			patch.object(frappe, "get_all", return_value=rows),
+			patch.object(patch_module, "purity_items", return_value=self.PURITIES),
+			patch.object(frappe.db, "set_value") as set_value,
+		):
+			patch_module.execute()
+		self.assertEqual(
+			[c.args[1:] for c in set_value.call_args_list],
+			[("r1", "pure_weight", -1.867)],
+		)
+
+
+class TestCountFollowsItsDailyCheck(_Base):
 	def count(self, docstatus, qty=95):
 		return frappe.get_doc(
 			{
@@ -604,26 +654,184 @@ class TestCountIsSubmittedByHand(_Base):
 			count.validate_daily_link()
 			count.before_submit()
 
-	def test_cancelling_the_daily_check_only_frees_it(self):
-		doc = frappe.new_doc(dsr.DAILY)
+	def follow(self, action, counts, fails=None):
+		"""What ``on_<action>`` of the check does to its ``counts`` ({name: docstatus}): ``(done, freed)``."""
+		doc, done = frappe.new_doc(dsr.DAILY), []
+
+		class Count:
+			def __init__(self, name):
+				self.name, self.flags = name, frappe._dict()
+
+			def run(self, what):
+				assert self.flags.ignore_permissions  # the Chief may only read counts
+				if self.name == fails:
+					frappe.throw("Row 1 is wrong")
+				done.append((self.name, what))
+
+			def submit(self):
+				self.run("submit")
+
+			def cancel(self):
+				self.run("cancel")
+
+		def linked(docstatus=None):
+			return [n for n, d in counts.items() if docstatus is None or d == docstatus]
+
 		with (
-			patch.object(doc, "physical_documents", return_value=["P-1", "P-2"]),
+			patch.object(doc, "physical_documents", side_effect=linked),
+			patch.object(doc, "count_people", return_value=[]),
+			patch.object(doc, "db_set"),
 			patch.object(doc, "add_comment"),
-			patch.object(frappe.db, "set_value") as set_value,
-			patch.object(frappe, "get_doc") as get_doc,
+			patch.object(dsr, "link_count") as link,
+			patch.object(
+				frappe, "get_doc", side_effect=lambda _doctype, name: Count(name)
+			),
 		):
-			doc.on_cancel()
-		get_doc.assert_not_called()  # so it can be neither submitted nor cancelled
+			getattr(doc, f"on_{action}")()
+		return done, [call.args for call in link.call_args_list]
+
+	def test_submitted_with_the_daily_check(self):
+		for counts, done in (
+			({}, []),
+			({"P-1": 0}, [("P-1", "submit")]),
+			({"P-1": 0, "P-2": 0, "P-3": 1}, [("P-1", "submit"), ("P-2", "submit")]),
+		):
+			self.assertEqual(self.follow("submit", counts), (done, []))
+
+	def test_one_count_that_fails_stops_the_daily_check(self):
+		for action, docstatus in (("submit", 0), ("cancel", 1)):
+			with self.assertRaisesRegex(frappe.ValidationError, "P-2.*Row 1 is wrong"):
+				self.follow(action, {"P-1": docstatus, "P-2": docstatus}, fails="P-2")
+
+	def test_cancelled_with_the_daily_check(self):
+		"""A draft left by a check submitted before counts followed it is only freed."""
 		self.assertEqual(
-			[call.args for call in set_value.call_args_list],
-			[
-				(dsr.PHYSICAL, name, "daily_stock_reconciliation", None)
-				for name in ("P-1", "P-2")
-			],
+			self.follow("cancel", {"P-1": 1, "P-2": 0}),
+			([("P-1", "cancel")], [("P-2", None)]),
 		)
 
-	def test_the_daily_check_never_submits_it(self):
-		self.assertFalse(hasattr(dsr.DailyStockReconciliation, "on_submit"))
+	def test_discarding_a_draft_check_only_frees_it(self):
+		self.assertEqual(
+			self.follow("discard", {"P-1": 1, "P-2": 0}),
+			([], [("P-1", None), ("P-2", None)]),
+		)
+
+	def test_it_shows_the_state_of_the_daily_check(self):
+		for docstatus, state, shown in (
+			(0, dsr.DRAFT, dsr.DRAFT),
+			(0, dsr.APPROVAL_STATE, dsr.APPROVAL_STATE),
+			(1, dsr.SUBMITTED, dsr.SUBMITTED),
+		):
+			check = frappe.new_doc(dsr.DAILY)
+			check.update(
+				{"name": "DSR-1", "docstatus": docstatus, "workflow_state": state}
+			)
+			counts = [
+				frappe._dict({"name": "P-1", psr.CHILD_STATUS_FIELD: "Other"}),
+				frappe._dict({"name": "P-2", psr.CHILD_STATUS_FIELD: shown}),
+			]
+			with (
+				patch.object(frappe, "get_all", return_value=counts),
+				patch.object(dsr, "write_on_count") as write,
+			):
+				check.show_state_on_counts()
+			write.assert_called_once_with("P-1", {psr.CHILD_STATUS_FIELD: shown})
+			count = self.count(docstatus)
+			value = frappe._dict(docstatus=docstatus, workflow_state=state)
+			with patch.object(frappe.db, "get_value", return_value=value):
+				count.set_stock_reconciliation_status()
+			self.assertEqual(count.get(psr.CHILD_STATUS_FIELD), shown)
+
+	def test_a_cancelled_count_shows_it(self):
+		count = self.count(1)
+		count.set(psr.CHILD_STATUS_FIELD, dsr.SUBMITTED)
+		count.counted_by = "counter@example.com"
+		with patch.object(count, "check_daily_in_draft"):
+			count.before_cancel()
+		self.assertEqual(count.get(psr.CHILD_STATUS_FIELD), "Cancelled")
+
+	def test_a_freed_count_shows_no_state(self):
+		for daily, values in (
+			("DSR-1", {"daily_stock_reconciliation": "DSR-1"}),
+			(None, {"daily_stock_reconciliation": None, psr.CHILD_STATUS_FIELD: None}),
+		):
+			with patch.object(dsr, "write_on_count") as write:
+				dsr.link_count("P-1", daily)
+			write.assert_called_once_with("P-1", values)
+
+	def test_an_older_count_of_another_department_is_submitted(self):
+		"""The check compared it already: its header can't stop the check now."""
+		daily = frappe._dict(department="Casting", check_type="Items", company="C")
+		for docstatus in (0, 1):
+			count = self.count(docstatus)
+			count.department = "Setting"
+			with patch.object(frappe.db, "get_value", return_value=daily):
+				if docstatus:
+					count.set_daily_header()
+					self.assertEqual(count.department, "Setting")
+				else:
+					self.assertRaises(frappe.ValidationError, count.set_daily_header)
+
+	def amended(self, doc, get_value):
+		"""``doc`` as it reaches Frappe's insert."""
+		with (
+			patch.object(frappe.db, "get_value", side_effect=get_value),
+			patch.object(Document, "insert"),
+		):
+			doc.insert()
+		return doc
+
+	def test_an_amended_count_goes_to_the_amended_check(self):
+		for docstatus, draft, daily in (
+			(2, "DSR-1-1", "DSR-1-1"),
+			(2, None, None),
+			(1, "DSR-1-1", "DSR-1"),
+		):
+
+			def get_value(_doctype, name, *args, docstatus=docstatus, draft=draft):
+				if name == "DSR-1":
+					return docstatus
+				self.assertEqual(
+					(name["amended_from"], name["docstatus"]), ("DSR-1", 0)
+				)
+				return draft
+
+			count = self.count(0)
+			count.amended_from = "P-1"
+			self.amended(count, get_value)
+			self.assertEqual(count.daily_stock_reconciliation, daily)
+
+	def test_an_amended_check_drops_the_cancelled_count(self):
+		for docstatus, amended_from, kept in (
+			(2, "DSR-1", None),
+			(1, "DSR-1", "P-1"),
+			(2, None, "P-1"),  # not amended: Frappe refuses the link
+		):
+			check = frappe.new_doc(dsr.DAILY)
+			check.update(
+				{"amended_from": amended_from, "physical_stock_reconciliation": "P-1"}
+			)
+			self.amended(check, lambda *args, docstatus=docstatus: docstatus)
+			self.assertEqual(check.physical_stock_reconciliation, kept)
+
+	def test_statuses_already_saved_are_renamed(self):
+		with patch.object(frappe.db, "set_value") as set_value:
+			rename_daily_stock_statuses.execute()
+		self.assertEqual(
+			{
+				(c.args[0], c.args[1]["status"], c.args[3])
+				for c in set_value.call_args_list
+			},
+			{
+				(table, old, new)
+				for table in (
+					"Daily Stock Comparison",
+					"Daily Stock Work Order",
+					"Daily Stock Mismatch Summary",
+				)
+				for old, new in (("Excess", dsr.POSITIVE), ("Shortage", dsr.NEGATIVE))
+			},
+		)
 
 	def test_only_a_free_count_of_the_same_warehouse_and_date_is_chosen(self):
 		good = {
@@ -669,13 +877,82 @@ class TestCountIsSubmittedByHand(_Base):
 						frappe.ValidationError, check.validate_chosen_count
 					)
 
-	def test_by_hand_before_and_after_the_daily_check(self):
-		for docstatus, state in (
-			(0, dsr.DRAFT),
-			(0, dsr.PENDING_CHIEF),
-			(1, dsr.SUBMITTED),
+	def test_the_state_has_the_name_stock_reconciliation_uses(self):
+		new = update_daily_stock_approval
+		self.assertEqual(new.NEW, dsr.APPROVAL_STATE)
+		steps = {
+			(state, action, to)
+			for state, action, to, *_ in create_daily_stock_reconciliation_workflow.TRANSITIONS
+		}
+		self.assertIn((dsr.DRAFT, "Submit", dsr.SUBMITTED), steps)
+		self.assertIn((dsr.DRAFT, "Send For Approval", dsr.APPROVAL_STATE), steps)
+		self.assertIn((dsr.APPROVAL_STATE, "Approve", dsr.SUBMITTED), steps)
+		workflow = frappe._dict(
+			states=[frappe._dict(state=new.OLD), frappe._dict(state="Draft")],
+			transitions=[
+				frappe._dict(state="Draft", next_state=new.OLD, allowed="Mine"),
+				frappe._dict(state=new.OLD, next_state="Submitted", action="Approve"),
+			],
+			flags=frappe._dict(),
+		)
+		for row in (*workflow.states, *workflow.transitions):
+			row.set = row.__setitem__
+		saves = []
+		workflow.save = lambda: saves.append(1)
+		for _run in range(2):
+			with (
+				patch.object(frappe, "get_all", return_value=["W"]),
+				patch.object(frappe, "get_doc", return_value=workflow),
+				patch.object(frappe.db, "set_value") as set_value,
+			):
+				new.update_workflow()
+				new.rename_saved_states()
+		self.assertEqual(len(saves), 1)  # nothing left to rename the second time
+		self.assertEqual([r.state for r in workflow.states], [new.NEW, "Draft"])
+		self.assertEqual(
+			[(r.state, r.next_state) for r in workflow.transitions],
+			[("Draft", new.NEW), (new.NEW, "Submitted")],
+		)
+		self.assertEqual(workflow.transitions[0].allowed, "Mine")
+		self.assertEqual(
+			[row.allow_self_approval for row in workflow.transitions], [None, 1]
+		)
+		self.assertEqual(
+			[(c.args[0], c.args[3]) for c in set_value.call_args_list],
+			[
+				(dsr.DAILY, new.NEW),
+				("Workflow Action", new.NEW),
+				(dsr.PHYSICAL, new.NEW),
+			],
+		)
+
+	def test_reasons_are_shown_on_a_site_with_its_own_permissions(self):
+		for present, added in (
+			((), []),
+			((0,), ["System Manager", "Chief of Production"]),
+			((0, 1), []),
 		):
-			self.link(self.count(1), docstatus, state)
+
+			def exists(_doctype, filters, present=present):
+				return filters.get("permlevel", 0) in present
+
+			with (
+				patch.object(frappe.db, "exists", side_effect=exists),
+				patch.object(frappe, "get_doc") as get_doc,
+				patch.object(frappe, "clear_cache"),
+			):
+				update_daily_stock_approval.allow_reasons()
+			rows = [call.args[0] for call in get_doc.call_args_list]
+			self.assertEqual([row["role"] for row in rows], added)
+			for row in rows:
+				self.assertEqual((row["permlevel"], row["read"]), (1, 1))
+				self.assertNotIn("write", row)
+
+	def test_never_submitted_ahead_of_its_daily_check(self):
+		for state in (dsr.DRAFT, dsr.APPROVAL_STATE):
+			with self.assertRaisesRegex(frappe.ValidationError, "submitted together"):
+				self.link(self.count(1), 0, state)
+		self.link(self.count(1), 1, dsr.SUBMITTED)
 
 	def test_submitting_cannot_change_a_count_already_checked(self):
 		with self.assertRaises(frappe.ValidationError):
@@ -860,17 +1137,18 @@ class TestChosenCount(_Base):
 		):
 			check.link_chosen_count()
 		calls = set_value.call_args_list
-		self.linked_to = next((c.args[3] for c in calls if c.args[3]), None)
+		links = [(c.args[1], c.args[2]["daily_stock_reconciliation"]) for c in calls]
+		self.linked_to = next((daily for _name, daily in links if daily), None)
 		for call in calls:
 			self.assertEqual(call.kwargs, {"modified_by": "counter@example.com"})
 		return (
 			{row.item_code: row.counted for row in count.items},
-			[call.args[1] for call in calls if not call.args[3]],
+			[name for name, daily in links if not daily],
 			" ".join(call.args[0] for call in msgprint.call_args_list),
 		)
 
 	def test_zero_in_an_earlier_count_is_counted(self):
-		"""100 g in the system and 0 in the count is a shortage, not an item nobody counted."""
+		"""100 g in the system and 0 in the count is a negative difference, not an item nobody counted."""
 		for docstatus, advice in ((0, "untick Counted"), (1, "choose another count")):
 			ticks, _freed, message = self.choose(
 				[("M-22", 0, 0), ("M-18", 50, 0)], docstatus
@@ -961,7 +1239,7 @@ class TestFiguresStayTrue(_Base):
 					"physical_qty": physical,
 					"physical_weight": physical,
 					"difference_qty": physical - system,
-					"status": dsr.SHORTAGE,
+					"status": dsr.NEGATIVE,
 					"likely_reason": "Likely: moved",
 				},
 			)
@@ -983,7 +1261,7 @@ class TestFiguresStayTrue(_Base):
 		row, messages = self.compare(self.daily(), self.daily())
 		self.assertEqual(
 			(row.physical_qty, row.status, row.likely_reason),
-			(95, dsr.SHORTAGE, "Likely: moved"),
+			(95, dsr.NEGATIVE, "Likely: moved"),
 		)
 		self.assertEqual(messages, [])
 
@@ -1018,7 +1296,7 @@ class TestFiguresStayTrue(_Base):
 					self.assertRaises(frappe.ValidationError, doc.check_ready)
 
 	def test_nothing_changes_while_it_waits_or_on_submit(self):
-		for state, docstatus in ((dsr.PENDING_CHIEF, 0), (dsr.SUBMITTED, 1)):
+		for state, docstatus in ((dsr.APPROVAL_STATE, 0), (dsr.SUBMITTED, 1)):
 			for change in (
 				{},
 				{"physical": 100},
@@ -1027,7 +1305,7 @@ class TestFiguresStayTrue(_Base):
 				{"explanation": "Other"},
 				{"physical_stock_reconciliation": "P-2"},
 			):
-				old = self.daily(workflow_state=dsr.PENDING_CHIEF)
+				old = self.daily(workflow_state=dsr.APPROVAL_STATE)
 				new = self.daily(
 					**{"workflow_state": state, "docstatus": docstatus, **change}
 				)
@@ -1088,7 +1366,7 @@ class TestCountedHere(_Base):
 		)
 		rows = self.save(new)
 		self.assertEqual(
-			(rows["M-22"].status, rows["M-22"].difference_qty), (dsr.SHORTAGE, -100)
+			(rows["M-22"].status, rows["M-22"].difference_qty), (dsr.NEGATIVE, -100)
 		)
 		self.assertEqual(rows["D-1"].status, dsr.NOT_COUNTED)
 		self.assertEqual((new.count_source, new.counted_by), (dsr.TYPED, self.USER))
@@ -1111,7 +1389,7 @@ class TestCountedHere(_Base):
 		row = rows["M-22"]
 		self.assertEqual(
 			(row.system_qty, row.difference_qty, row.tolerance, row.status),
-			(100, -5, 0, dsr.SHORTAGE),
+			(100, -5, 0, dsr.NEGATIVE),
 		)
 
 	def test_a_weight_gives_the_quantity_and_a_corrected_one_reaches_it(self):
@@ -1148,38 +1426,6 @@ class TestCountedHere(_Base):
 		new = self.check([{"item_code": "M-22", "physical_qty": 96}])
 		self.save(new, old, user="other@example.com")
 		self.assertEqual(new.counted_by, f"{self.USER}\nother@example.com")
-
-	def test_they_cannot_approve(self):
-		doc = self.check([], owner="x@example.com", counted_by=f"y\n{self.USER}")
-		for user, allowed in ((self.USER, False), ("chief@example.com", True)):
-			with (
-				patch.object(frappe, "session", frappe._dict(user=user)),
-				patch.object(frappe, "get_roles", return_value=[dsr.CHIEF_ROLE]),
-				patch.object(frappe, "get_all", return_value=[]),
-			):
-				if allowed:
-					doc.check_approver()
-				else:
-					self.assertRaises(frappe.ValidationError, doc.check_approver)
-
-	def test_the_people_of_the_linked_counts_cannot_approve(self):
-		doc = self.check([], owner="x@example.com")
-		count = frappe._dict(owner="a", modified_by="b", counted_by=f"a\n{self.USER}")
-		older = frappe._dict(owner="a", modified_by=self.USER, counted_by=None)
-		for counts, allowed in (
-			([count], False),
-			([older], False),
-			([frappe._dict(count, counted_by="a", modified_by=self.USER)], True),
-		):
-			with (
-				patch.object(frappe, "session", frappe._dict(user=self.USER)),
-				patch.object(frappe, "get_roles", return_value=[dsr.CHIEF_ROLE]),
-				patch.object(frappe, "get_all", return_value=counts),
-			):
-				if allowed:
-					doc.check_approver()  # only submitted it: entered no quantity
-				else:
-					self.assertRaises(frappe.ValidationError, doc.check_approver)
 
 	def amend(self, source, counted_by, **values):
 		"""``(new check, its row)``: the form's Amend copies every field, also the no_copy ones."""
@@ -1230,7 +1476,7 @@ class TestCountedHere(_Base):
 	def test_an_amended_check_never_takes_a_count_for_typed(self):
 		new, row = self.amend(dsr.PHYSICAL, self.USER)
 		self.assertEqual((row.status, new.count_source), (dsr.NOT_COUNTED, None))
-		self.assertIn("Choose it again", self.messages)
+		self.assertIn("Choose the count here", self.messages)
 		new, row = self.amend(
 			dsr.PHYSICAL, self.USER, physical_stock_reconciliation="P-1"
 		)
@@ -1332,7 +1578,7 @@ class TestCountedHere(_Base):
 		rows = self.save(new, stock=stock)
 		self.assertEqual(self.loaded, ["M-22", "D-1"])
 		self.assertEqual(
-			(rows["D-1"].status, rows["D-1"].difference_qty), (dsr.SHORTAGE, -1)
+			(rows["D-1"].status, rows["D-1"].difference_qty), (dsr.NEGATIVE, -1)
 		)
 		self.assertIn("D-1", self.messages)
 
@@ -1793,8 +2039,8 @@ class TestWorkOrders(_Base):
 			{
 				"SAME": (dsr.MATCHED, 0),
 				"NEAR": (dsr.WITHIN, -0.05),
-				"LESS": (dsr.SHORTAGE, -1),
-				"MORE": (dsr.EXCESS, 0.051),
+				"LESS": (dsr.NEGATIVE, -1),
+				"MORE": (dsr.POSITIVE, 0.051),
 				"LOST": (dsr.NOT_COUNTED, 0),
 				"TICK": (wo.NOT_WEIGHED, 0),
 				"WAX": (dsr.MATCHED, 0),
@@ -1806,7 +2052,7 @@ class TestWorkOrders(_Base):
 			(1, 1, 1.05),
 		)
 		message = doc.mismatch_message
-		self.assertIn("LESS: short 1.000 g", message)
+		self.assertIn("LESS: negative 1.000 g", message)
 		self.assertIn("EXTRA: found, but not in ERPNext's list (4.000 g)", message)
 		self.assertIn("Found but not weighed (1): TICK", message)
 		self.assertIn("Not found (1): LOST", message)
@@ -1911,7 +2157,7 @@ class TestWorkOrders(_Base):
 			)
 			allowed.assert_called_once()
 			self.assertEqual(
-				[row.status for row in doc.work_orders], [dsr.SHORTAGE, dsr.NOT_COUNTED]
+				[row.status for row in doc.work_orders], [dsr.NEGATIVE, dsr.NOT_COUNTED]
 			)
 			doc.get_work_orders(wo.EMPLOYEE_WORK_ORDER)
 		self.assertEqual({row.counted for row in doc.work_orders}, {0})
@@ -2066,10 +2312,10 @@ class TestWorkOrders(_Base):
 			{"check_type": wo.EMPLOYEE_WORK_ORDER},
 			{},
 		):
-			old = self.check(("A", 9, 1), workflow_state=dsr.PENDING_CHIEF)
+			old = self.check(("A", 9, 1), workflow_state=dsr.APPROVAL_STATE)
 			new = self.check(
 				change.pop("found", ("A", 9, 1)),
-				**{"workflow_state": dsr.PENDING_CHIEF, **change},
+				**{"workflow_state": dsr.APPROVAL_STATE, **change},
 			)
 			same = new.work_orders[0].physical_weight == 9 and not change
 			with patch.object(new, "get_doc_before_save", return_value=old):
@@ -2259,7 +2505,7 @@ class TestTransitAndWindow(_Base):
 			new.validate()
 
 	def test_material_in_transit(self):
-		pending, submitted = dsr.PENDING_CHIEF, dsr.SUBMITTED
+		pending, submitted = dsr.APPROVAL_STATE, dsr.SUBMITTED
 		for before, after, docstatus, refused in (
 			(None, dsr.DRAFT, 0, True),
 			(dsr.DRAFT, dsr.DRAFT, 0, True),
@@ -2293,11 +2539,11 @@ class TestTransitAndWindow(_Base):
 			(self.check(stock_fetched_on="2026-12-28 11:00:00"), old, True),
 			(self.check(physical_stock_reconciliation="P-1"), old, True),
 			(self.check(explanation="Checked twice"), old, False),
-			(self.check(dsr.PENDING_CHIEF), old, False),
+			(self.check(dsr.APPROVAL_STATE), old, False),
 			(self.check(dsr.SUBMITTED, 1), old, False),
 			(
 				self.check(dsr.SUBMITTED, 1),
-				self.check(dsr.PENDING_CHIEF),
+				self.check(dsr.APPROVAL_STATE),
 				False,
 			),
 		):
@@ -2521,8 +2767,8 @@ class TestSummaryTable(_Base):
 			[
 				row("A", 0, dsr.MATCHED),
 				row("B", 0.4, dsr.WITHIN),
-				row("C", -2, dsr.SHORTAGE, likely_reason="Moved"),
-				row("D", 5, dsr.EXCESS),
+				row("C", -2, dsr.NEGATIVE, likely_reason="Moved"),
+				row("D", 5, dsr.POSITIVE),
 				row("E", 0, dsr.NOT_COUNTED),
 			]
 		)
@@ -2544,7 +2790,7 @@ class TestSummaryTable(_Base):
 				row("W-1", 0, dsr.NOT_COUNTED),
 				row("W-2", 0, dsr.NOT_COUNTED, "Moved after the list was taken"),
 				row("W-3", 0, wo.NOT_IN_LIST),
-				row("W-4", -1, dsr.SHORTAGE),
+				row("W-4", -1, dsr.NEGATIVE),
 			]
 		)
 		self.assertEqual([r["subject"] for r in rows], ["W-4", "W-3", "W-2"])
