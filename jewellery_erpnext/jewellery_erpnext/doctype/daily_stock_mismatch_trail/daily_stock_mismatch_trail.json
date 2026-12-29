@@ -153,9 +153,10 @@
    "read_only": 1
   }
  ],
+ "grid_page_length": 100000,
  "istable": 1,
  "links": [],
- "modified": "2026-12-28 14:45:00.000000",
+ "modified": "2026-12-29 14:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Mismatch Trail",
