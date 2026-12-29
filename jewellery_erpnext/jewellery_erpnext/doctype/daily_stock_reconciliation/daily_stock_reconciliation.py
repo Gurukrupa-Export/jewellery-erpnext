@@ -7,10 +7,15 @@ A record only. It is a plain Document (not ERPNext's StockController): it has no
 accounting code, so saving, submitting or cancelling it never writes a Stock Ledger Entry, a GL
 Entry, a Bin or a valuation.
 
+One check covers items, or the work orders of a department (``check_type``; ``work_orders.py``). What a
+department may fetch is set in its master (``department_options``).
+
     Fetch Items from Warehouse   the system stock, batch-wise (``items``), of all or some items, as on
                                  the Stock Reconciliation
     Stock Comparison             item-wise. The physical side is typed or uploaded here, or comes from
                                  an existing Physical Stock Reconciliation with Get Physical Recon
+    Get Work Orders              the department's work orders and their gross weight (``work_orders``),
+                                 counted in the same two ways
     mismatch_trail             why an item differs: work orders, entries, reservations, MOP Logs
 
 The counts are never created, submitted or cancelled from here: the user chooses an existing Physical
@@ -55,6 +60,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stoc
 	purity_items,
 	truncate_pure_weight,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
+	work_orders as wo,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.mismatch_trail import (
 	find_reasons,
 	warehouses_of,
@@ -98,8 +106,25 @@ TOLERANCE_FIELDS = {
 	"Gemstone - V": "custom_daily_stock_gemstone_tolerance",
 }
 OTHER_TOLERANCE = "custom_daily_stock_other_tolerance"
+WORK_ORDER_TOLERANCE = "custom_daily_stock_work_order_tolerance"
+
+# What a department may fetch: fields of its master (patches.add_department_daily_stock_options).
+FROM_WAREHOUSE = "custom_daily_stock_from_warehouse"
+WAREHOUSE_TYPES = {
+	"custom_daily_stock_raw_material": "Raw Material",
+	"custom_daily_stock_reserve": "Reserve",
+	"custom_daily_stock_scrap": "Scrap",
+}
+FROM_WORK_ORDERS = "custom_daily_stock_work_orders"
+WORK_ORDER_TYPES = {
+	"custom_daily_stock_department_work_order": wo.DEPARTMENT_WORK_ORDER,
+	"custom_daily_stock_employee_work_order": wo.EMPLOYEE_WORK_ORDER,
+}
+FROM_EMPLOYEES = "custom_daily_stock_from_employees"
 
 HEADER_FIELDS = ("company", "posting_date", "warehouse")
+WORK_ORDER_HEADER_FIELDS = ("company", "posting_date", "department", "check_type")
+NEEDS_APPROVAL = (EXCESS, SHORTAGE, wo.NOT_IN_LIST)
 APPROVAL_FIELDS = (
 	"sent_for_approval_by",
 	"sent_for_approval_on",
@@ -107,6 +132,67 @@ APPROVAL_FIELDS = (
 	"chief_approved_on",
 )
 MAX_MESSAGE_ITEMS = 20
+
+
+# ------------------------------------------------------------------------------------------------
+# Who checks what
+# ------------------------------------------------------------------------------------------------
+
+
+@frappe.whitelist()
+def department_options(department=None):
+	"""What the Department master allows: the warehouse types, the work order types and the employee
+	warehouses. Nothing until it is ticked there."""
+	fields = [
+		FROM_WAREHOUSE,
+		*WAREHOUSE_TYPES,
+		FROM_WORK_ORDERS,
+		*WORK_ORDER_TYPES,
+		FROM_EMPLOYEES,
+	]
+	ticked = (
+		frappe.db.get_value("Department", department, fields, as_dict=True)
+		if department
+		else None
+	) or {}
+
+	def allowed(button, types):
+		return [
+			name
+			for field, name in types.items()
+			if cint(ticked.get(button)) and cint(ticked.get(field))
+		]
+
+	return {
+		"warehouse_types": allowed(FROM_WAREHOUSE, WAREHOUSE_TYPES),
+		"work_order_types": allowed(FROM_WORK_ORDERS, WORK_ORDER_TYPES),
+		"employee_warehouses": cint(ticked.get(FROM_EMPLOYEES)),
+	}
+
+
+@frappe.whitelist()
+def my_department():
+	"""The department (and its company) in the user's own active Employee record."""
+	department = frappe.db.get_value(
+		"Employee", {"user_id": frappe.session.user, "status": "Active"}, "department"
+	)
+	return {
+		"department": department,
+		"company": frappe.db.get_value("Department", department, "company")
+		if department
+		else None,
+	}
+
+
+@frappe.whitelist()
+def work_order_exists(name):
+	"""For the scan field: who counts stock may not be allowed to open work orders."""
+	frappe.has_permission(DAILY, "write", throw=True)
+	return bool(frappe.db.exists("Manufacturing Work Order", {"name": cstr(name)}))
+
+
+def chooses_department():
+	return "System Manager" in frappe.get_roles()
 
 
 # ------------------------------------------------------------------------------------------------
@@ -493,12 +579,15 @@ class DailyStockReconciliation(Document):
 		self.check_permission("create" if self.is_new() else "write")
 		self._check_draft()
 		chosen = _as_list(item_codes)
+		self.switch_to(wo.ITEMS)
 		if warehouse and warehouse != self.warehouse:
 			self.warehouse, self.all_items = warehouse, 0
 		if not cint(select_all) and not chosen:
 			frappe.throw(_("Select at least one item, or tick Select All Items."))
-		self.set_department()
+		saved = self._saved() or self.amended_original()
+		self.set_department(saved)
 		self.validate_header()
+		self.check_allowed()
 		covered = warehouses_of(self.warehouse)
 		self.set("items", [row for row in self.items if row.warehouse in covered])
 		before = self.item_codes()
@@ -507,7 +596,6 @@ class DailyStockReconciliation(Document):
 		self.load_system_stock(
 			[*before, *chosen], include_empty=not cint(ignore_empty_stock)
 		)
-		saved = self._saved() or self.amended_original()
 		self.drop_counts_of_another_header(saved)
 		self.keep_typed_counts(None if self.header_changed(saved) else saved)
 		self.set_summaries()
@@ -524,6 +612,58 @@ class DailyStockReconciliation(Document):
 			"added": len(set(now) - set(before)),
 			"already": len(set(asked) & set(before)),
 		}
+
+	@frappe.whitelist()
+	def get_work_orders(self, check_type):
+		"""Fill the document (not saved yet) with the work orders of the department and their gross
+		weight. Those of the other type, or items, are replaced; what was counted for this type stays."""
+		self.check_permission("create" if self.is_new() else "write")
+		self._check_draft()
+		if check_type not in wo.OPERATION_STATUS:
+			frappe.throw(_("Choose the type of work orders."))
+		self.switch_to(check_type)
+		saved = self._saved() or self.amended_original()
+		self.set_department(saved)
+		self.validate_header()
+		self.check_allowed()
+		self.drop_counts_of_another_header(saved)
+		self.set(
+			"work_orders",
+			self.compare_work_orders(
+				self.load_jobs(), wo.typed_work_orders(self.work_orders)
+			),
+		)
+		self.set_summaries()
+		found = sum(1 for row in self.work_orders if row.in_list)
+		if not found:
+			frappe.msgprint(
+				_("No {0} in {1} now.").format(
+					_(check_type), frappe.bold(self.department)
+				)
+			)
+		return {"found": found}
+
+	def is_work_order_check(self):
+		return self.get("check_type") in wo.OPERATION_STATUS
+
+	def switch_to(self, check_type):
+		"""A check covers one type. What belongs to the other goes."""
+		if (self.check_type or wo.ITEMS) == check_type:
+			return
+		self.check_type = check_type
+		self.physical_stock_reconciliation = None
+		self.stock_fetched_on = None
+		self.clear_other_type()
+
+	def clear_other_type(self):
+		if self.is_work_order_check():
+			self.warehouse = None
+			self.employee_raw_material = self.all_items = self.items_left_out = 0
+			for table in ("items", "stock_comparison"):
+				self.set(table, [])
+		else:
+			self.set("work_orders", [])
+		self.scan_work_order = None
 
 	def _saved(self):
 		"""The document as last saved; None for one never saved (a form gives it a temporary name)."""
@@ -571,13 +711,20 @@ class DailyStockReconciliation(Document):
 			# Waiting for approval, or being submitted: only the state may change.
 			self.check_nothing_changed(old)
 			return
-		self.set_department()
+		earlier = old or self.amended_original()
+		self.set_department(old)
+		self.clear_other_type()
 		self.validate_header()
+		if not earlier or self.header_changed(earlier):
+			self.check_allowed()
 		self.validate_chosen_count()
 		for field in APPROVAL_FIELDS:
 			self.set(field, None)
-		self.set_system_stock(old)
-		self.set_physical_side(old or self.amended_original())
+		if self.is_work_order_check():
+			self.set_work_orders(earlier)
+		else:
+			self.set_system_stock(old)
+			self.set_physical_side(earlier)
 		self.set_summaries()
 
 	def before_save(self):
@@ -589,14 +736,21 @@ class DailyStockReconciliation(Document):
 
 	def check_ready(self):
 		"""Something was fetched and counted, and the figures are what the counts say now."""
-		if not self.items:
+		of_work_orders = self.is_work_order_check()
+		if not self.get("work_orders" if of_work_orders else "items"):
 			frappe.throw(
-				_("Click Fetch Items from Warehouse first."),
-				title=_("No Stock Fetched"),
+				_("Click Get Work Orders first.")
+				if of_work_orders
+				else _("Click Fetch Items from Warehouse first."),
+				title=_("Nothing Fetched"),
 			)
-		if not any(row.counted for row in self.stock_comparison):
+		if not any(row.counted for row in self.compared()):
 			frappe.throw(
 				_(
+					"Scan the work orders you find, or choose an existing Physical Stock Reconciliation and click Get Physical Recon."
+				)
+				if of_work_orders
+				else _(
 					"Enter Physical Qty in Stock Comparison, or choose an existing Physical Stock Reconciliation and click Get Physical Recon."
 				),
 				title=_("Nothing Counted"),
@@ -640,13 +794,26 @@ class DailyStockReconciliation(Document):
 			)
 
 	def validate_header(self):
-		for field in ("department", *HEADER_FIELDS):
+		of_work_orders = self.is_work_order_check()
+		for field in (
+			"department",
+			*(WORK_ORDER_HEADER_FIELDS if of_work_orders else HEADER_FIELDS),
+		):
 			if not self.get(field):
 				frappe.throw(
 					_("Select the {0} first.").format(_(self.meta.get_label(field)))
 				)
 		if getdate(self.posting_date) > getdate(nowdate()):
 			frappe.throw(_("Reconciliation Date can't be in the future."))
+		if of_work_orders:
+			company = frappe.db.get_value("Department", self.department, "company")
+			if company and company != self.company:
+				frappe.throw(
+					_("Department {0} does not belong to {1}.").format(
+						frappe.bold(self.department), self.company
+					)
+				)
+			return
 		frappe.has_permission("Warehouse", "read", doc=self.warehouse, throw=True)
 		warehouse = frappe.db.get_value(
 			"Warehouse", self.warehouse, ["is_group", "company"], as_dict=True
@@ -692,18 +859,77 @@ class DailyStockReconciliation(Document):
 		)
 		return next((found[f] for f in fields if found.get(f)), None)
 
-	def set_department(self):
-		"""Chosen by the user; one made without it (import, API) takes the warehouse's."""
-		if not self.department:
-			self.department = self.department_of_warehouse()
+	def set_department(self, old=None):
+		"""Chosen by a System Manager; one made without it (import, API) takes the warehouse's. Everybody
+		else checks the department of their own Employee record. ``old``: the check as last saved, whose
+		department stays whoever saves it."""
+		if chooses_department():
+			if not self.department:
+				self.department = self.department_of_warehouse()
+			return
+		if old and old.department and old.department == self.department:
+			return
+		own = my_department()["department"]
+		if not own:
+			frappe.throw(
+				_(
+					"Your user has no active Employee record with a department, so you can't make a daily check. Ask HR to set it."
+				),
+				title=_("Department Missing"),
+			)
+		if self.department and self.department != own:
+			frappe.throw(
+				_("You can check only your own department, {0}.").format(
+					frappe.bold(own)
+				),
+				title=_("Different Department"),
+			)
+		self.department = own
+
+	def check_allowed(self):
+		"""The Department master says what may be fetched. The form hides the rest; this refuses it."""
+		options = department_options(self.department)
+		if self.is_work_order_check():
+			what, allowed = (
+				_(self.check_type),
+				self.check_type in options["work_order_types"],
+			)
+		else:
+			warehouse = frappe.db.get_value(
+				"Warehouse",
+				self.warehouse,
+				["is_group", "warehouse_type"],
+				as_dict=True,
+			)
+			if warehouse.is_group:
+				what, allowed = _("Employee Warehouse"), options["employee_warehouses"]
+			else:
+				what = _("{0} (type {1})").format(
+					self.warehouse, _(warehouse.warehouse_type or "None")
+				)
+				allowed = warehouse.warehouse_type in options["warehouse_types"]
+		if not allowed:
+			frappe.throw(
+				_(
+					"{0} is not allowed for {1}. It is allowed in the Department master, section Daily Stock Reconciliation."
+				).format(frappe.bold(escape_html(what)), frappe.bold(self.department)),
+				title=_("Not Allowed for This Department"),
+			)
 
 	def header_changed(self, old):
-		return bool(old) and any(
-			cstr(old.get(f)) != cstr(self.get(f)) for f in HEADER_FIELDS
-		)
+		return bool(
+			old
+		) and self.header_values() != DailyStockReconciliation.header_values(old)
+
+	def header_values(self):
+		of_work_orders = self.get("check_type") in wo.OPERATION_STATUS
+		return [
+			cstr(self.get(f))
+			for f in (WORK_ORDER_HEADER_FIELDS if of_work_orders else HEADER_FIELDS)
+		]
 
 	def header_key(self):
-		return " | ".join(cstr(self.get(f)) for f in HEADER_FIELDS)
+		return " | ".join(self.header_values())
 
 	def drop_counts_of_another_header(self, saved):
 		"""A count belongs to the company, warehouse and date it was entered for (``counted_for``). What
@@ -713,12 +939,34 @@ class DailyStockReconciliation(Document):
 		entered_for = self.counted_for or (saved or self).header_key()
 		self.counted_for = now
 		if entered_for != now:
-			new = _physical_of(self.stock_comparison) != (
-				_physical_of(saved.stock_comparison) if saved else {}
-			)
+			new = self.figures() != (saved.figures() if saved else [{}, {}])
 			self.set("stock_comparison", [])
+			self.set("work_orders", [])
 			self.count_source = self.counted_by = None
 			return entered_for if new else None
+
+	def figures(self):
+		return [_physical_of(self.stock_comparison), wo.physical_of(self.work_orders)]
+
+	def load_jobs(self):
+		"""The work orders now. ERPNext keeps no operation status of an earlier day."""
+		if getdate(self.posting_date) != getdate(nowdate()):
+			frappe.throw(
+				_(
+					"Work orders can be checked only for today: ERPNext does not keep where they were on {0}."
+				).format(frappe.format(self.posting_date, "Date")),
+				title=_("Only for Today"),
+			)
+		self.stock_fetched_on = now_datetime()
+		return wo.jobs_of(self.department, self.check_type)
+
+	def compare_work_orders(self, jobs, physical):
+		return wo.compare(
+			jobs,
+			physical,
+			abs(flt(self.tolerances().get(WORK_ORDER_TOLERANCE), PRECISION)),
+			difference_status,
+		)
 
 	def load_system_stock(self, item_codes=(), include_empty=False):
 		"""Read the ledger: every item with ``all_items``, else ``item_codes``. An item named there that
@@ -808,6 +1056,11 @@ class DailyStockReconciliation(Document):
 			None,
 			"",
 		}
+		of_work_orders = self.is_work_order_check()
+		has_items = any(row.item_code for row in count.items)
+		has_work_orders = any(
+			row.manufacturing_work_order and not row.item_code for row in count.items
+		)
 		problem = None
 		if count.docstatus == 2:
 			problem = _("it is cancelled")
@@ -815,7 +1068,15 @@ class DailyStockReconciliation(Document):
 			problem = _("it belongs to {0}").format(count.stock_reconcillation)
 		elif count.get("daily_stock_reconciliation") not in (None, "", self.name):
 			problem = _("it belongs to {0}").format(count.daily_stock_reconciliation)
-		elif (
+		elif of_work_orders and (
+			count.company != self.company or count.department != self.department
+		):
+			problem = _("it is not a count of {0}").format(self.department)
+		elif of_work_orders and (has_items or not has_work_orders):
+			problem = _("it is not a count of work orders")
+		elif not of_work_orders and has_work_orders and not has_items:
+			problem = _("it is a count of work orders")
+		elif not of_work_orders and (
 			count.company != self.company
 			or (count.set_warehouse or self.warehouse) != self.warehouse
 			or not warehouses
@@ -863,7 +1124,10 @@ class DailyStockReconciliation(Document):
 			frappe.msgprint(
 				_(
 					"{0} was counted for the earlier company, warehouse or date, so it no longer belongs to this check. Its status is unchanged. Choose a count of {1}."
-				).format(frappe.bold(", ".join(freed)), frappe.bold(self.warehouse)),
+				).format(
+					frappe.bold(", ".join(freed)),
+					frappe.bold(self.warehouse or self.department),
+				),
 				title=_("Choose Another Count"),
 				indicator="orange",
 			)
@@ -871,7 +1135,14 @@ class DailyStockReconciliation(Document):
 	def tick_counted_rows(self, count):
 		"""A count made without a daily check has no Counted ticks (the box is hidden there): what it
 		lists was counted, and 0 means none was found. A count that has ticks was made for a daily
-		check, where a row without one is an item nobody counted."""
+		check, where a row without one is an item nobody counted. A work order in a count was found."""
+		for row in count.items:
+			if (
+				row.manufacturing_work_order
+				and not row.item_code
+				and not cint(row.counted)
+			):
+				row.db_set("counted", 1, update_modified=False)
 		rows = [row for row in count.items if row.item_code]
 		has_ticks = any(cint(row.counted) for row in rows)
 		found = {row.item_code for row in rows if flt(row.qty) or flt(row.gross_weight)}
@@ -931,10 +1202,40 @@ class DailyStockReconciliation(Document):
 		rows = frappe.get_all(
 			"Child Stock Reconcilation Item",
 			filters={"parenttype": PHYSICAL, "parent": ["in", names], "counted": 1},
-			fields=["item_code", "qty", "gross_weight", "counted"],
+			fields=[
+				"item_code",
+				"qty",
+				"gross_weight",
+				"counted",
+				"manufacturing_work_order",
+			],
 		)
+		if self.is_work_order_check():
+			return wo.scanned_work_orders(rows)
 		return physical_totals(
 			rows, bulk_map("Item", [r.item_code for r in rows], ["stock_uom"])
+		)
+
+	def compared(self):
+		"""The table that holds system beside physical."""
+		return self.work_orders if self.is_work_order_check() else self.stock_comparison
+
+	def saved_counts(self):
+		"""What the comparison says was counted, as last saved."""
+		return (
+			wo.physical_of(self.work_orders)
+			if self.is_work_order_check()
+			else _physical_of(self.stock_comparison)
+		)
+
+	def entered_counts(self, old):
+		"""What the comparison says now: scanned, typed or uploaded."""
+		if self.is_work_order_check():
+			return wo.typed_work_orders(self.work_orders)
+		saved = {row.item_code: row for row in old.stock_comparison} if old else {}
+		codes = [row.item_code for row in self.stock_comparison if row.item_code]
+		return typed_counts(
+			self.stock_comparison, saved, bulk_map("Item", codes, ["stock_uom"])
 		)
 
 	def physical_side(self, old):
@@ -945,10 +1246,7 @@ class DailyStockReconciliation(Document):
 			self.count_source = PHYSICAL
 			self.counted_by = people_text(self.count_people())
 			return self.counted_now()
-		kept = _physical_of(old.stock_comparison) if old else {}
-		saved = {row.item_code: row for row in old.stock_comparison} if old else {}
-		codes = [row.item_code for row in self.stock_comparison if row.item_code]
-		units = bulk_map("Item", codes, ["stock_uom"])
+		kept = old.saved_counts() if old else {}
 		# The count taken off by this save is still linked: link_chosen_count frees it afterwards.
 		before = old.physical_stock_reconciliation if old else None
 		linked = self.physical_stock_reconciliation or next(
@@ -962,7 +1260,7 @@ class DailyStockReconciliation(Document):
 		if linked:
 			self.count_source = old.count_source if old else None
 			self.counted_by = old.counted_by if old else None
-			if typed_counts(self.stock_comparison, saved, units) != kept:
+			if self.entered_counts(old) != kept:
 				frappe.msgprint(
 					_(
 						"The count comes from {0}, so the figures entered in Stock Comparison were not saved."
@@ -991,7 +1289,7 @@ class DailyStockReconciliation(Document):
 					indicator="orange",
 				)
 			return {}
-		typed = typed_counts(self.stock_comparison, saved, units)
+		typed = self.entered_counts(old)
 		self.count_source = TYPED if typed else None
 		people = cstr(old.counted_by if old else "").split(
 			"\n"
@@ -999,7 +1297,10 @@ class DailyStockReconciliation(Document):
 		if typed != kept or (typed and not self.counted_by):  # cleared, entered again
 			people.append(frappe.session.user)
 		self.counted_by = people_text(people)
-		self.say_what_became_zero(typed, kept)
+		if (
+			not self.is_work_order_check()
+		):  # there a tick without a weight is Not Weighed
+			self.say_what_became_zero(typed, kept)
 		return typed
 
 	def say_what_became_zero(self, typed, kept):
@@ -1018,19 +1319,68 @@ class DailyStockReconciliation(Document):
 				indicator="orange",
 			)
 
+	def say_counts_dropped(self, entered_for, button):
+		frappe.msgprint(
+			_(
+				"The figures entered here were not saved: they were entered for {0}. Click {1}, then enter them again."
+			).format(frappe.bold(escape_html(entered_for)), button),
+			title=_("Counts Not Saved"),
+			indicator="orange",
+		)
+
+	def set_work_orders(self, old):
+		"""The Work Orders table: ERPNext's list beside what was found. The list is read again for a new,
+		re-fetched or changed check; the rows sent only say what was found. ``old``: as
+		``set_physical_side``."""
+		if entered_for := self.drop_counts_of_another_header(old):
+			self.say_counts_dropped(entered_for, _("Get Work Orders"))
+		if self.header_changed(old):
+			old = None
+		if old and get_datetime(old.stock_fetched_on) == get_datetime(
+			self.stock_fetched_on
+		):
+			jobs = [row.as_dict() for row in old.work_orders if row.in_list]
+		elif self.work_orders or self.stock_fetched_on:
+			jobs = self.load_jobs()
+		else:
+			jobs = []
+		rows = self.compare_work_orders(jobs, self.physical_side(old))
+
+		def picture(rows):
+			return [
+				(
+					r.manufacturing_work_order,
+					r.status,
+					flt(r.difference_weight, PRECISION),
+				)
+				for r in rows
+			]
+
+		if (
+			old
+			and not self.flags.get_physical_recon
+			and picture(old.work_orders) == picture(rows)
+		):
+			reasons = {
+				r.manufacturing_work_order: r.likely_reason for r in old.work_orders
+			}
+			trail = old.mismatch_trail
+		elif any(row.counted for row in rows):
+			reasons, trail = wo.find_reasons(self, rows)
+		else:
+			reasons, trail = {}, []
+		for row in rows:
+			row.likely_reason = reasons.get(row.manufacturing_work_order)
+		self.set("work_orders", rows)
+		self.set("mismatch_trail", trail)
+
 	def set_physical_side(self, old):
 		"""Compare the system stock with what was counted. Figures of another warehouse, date or company
 		are dropped. An item counted but not chosen is added with its own stock: beside a system
 		quantity of 0 it would look like an excess. ``old``: the check as last saved, or the cancelled
 		one it amends."""
 		if entered_for := self.drop_counts_of_another_header(old):
-			frappe.msgprint(
-				_(
-					"The figures in Stock Comparison were not saved: they were entered for {0}. Click Fetch Items from Warehouse, then enter them again."
-				).format(frappe.bold(escape_html(entered_for))),
-				title=_("Counts Not Saved"),
-				indicator="orange",
-			)
+			self.say_counts_dropped(entered_for, _("Fetch Items from Warehouse"))
 		if self.header_changed(old):
 			old = None
 		seen = self.stock_seen_when_counted(old)
@@ -1133,7 +1483,11 @@ class DailyStockReconciliation(Document):
 	def tolerances(self):
 		fields = [
 			f
-			for f in {*TOLERANCE_FIELDS.values(), OTHER_TOLERANCE}
+			for f in {
+				*TOLERANCE_FIELDS.values(),
+				OTHER_TOLERANCE,
+				WORK_ORDER_TOLERANCE,
+			}
 			if frappe.db.has_column("Company", f)
 		]
 		return (
@@ -1147,22 +1501,17 @@ class DailyStockReconciliation(Document):
 		other document to differ from."""
 		if self.count_source == TYPED and not self.physical_documents():
 			return
-		saved = {
-			r.item_code: (
-				flt(r.physical_qty, PRECISION),
-				flt(r.physical_weight, PRECISION),
-			)
-			for r in self.stock_comparison
-			if r.counted
-		}
-		now = {
-			code: (
-				flt(t["physical_qty"], PRECISION),
-				flt(t["physical_weight"], PRECISION),
-			)
-			for code, t in self.counted_now().items()
-		}
-		if saved != now:
+
+		def rounded(counts):
+			return {
+				code: (
+					flt(t["physical_qty"], PRECISION),
+					flt(t["physical_weight"], PRECISION),
+				)
+				for code, t in counts.items()
+			}
+
+		if rounded(self.saved_counts()) != rounded(self.counted_now()):
 			frappe.throw(
 				_(
 					"The Physical Stock Reconciliation changed after Get Physical Recon. Bring it back to Draft, click Get Physical Recon and check again."
@@ -1173,6 +1522,33 @@ class DailyStockReconciliation(Document):
 	# --- summaries ------------------------------------------------------------------------------
 
 	def set_summaries(self):
+		rows = self.compared()
+		if self.is_work_order_check():
+			for table in ("item_group_summary", "purity_difference"):
+				self.set(table, [])
+			self.grand_total_gram = flt(
+				sum(flt(row.system_weight) for row in rows), PRECISION
+			)
+		else:
+			self.set_item_summaries()
+
+		weights = [flt(r.difference_weight, PRECISION) for r in rows]
+		self.excess_weight = flt(sum(w for w in weights if w > 0), PRECISION)
+		self.shortage_weight = flt(-sum(w for w in weights if w < 0), PRECISION)
+		counting_started = any(r.counted for r in rows)
+		self.items_not_counted = sum(1 for r in rows if not r.counted)
+		self.approval_required = int(
+			counting_started and any(r.status in NEEDS_APPROVAL for r in rows)
+		)
+		self.mismatch_message = None
+		if counting_started:
+			self.mismatch_message = (
+				self.build_work_order_message()
+				if self.is_work_order_check()
+				else self.build_message()
+			)
+
+	def set_item_summaries(self):
 		rows = self.stock_comparison
 		codes = sorted({r.item_code for r in [*self.items, *rows]})
 		purities = purity_items(codes)
@@ -1188,15 +1564,38 @@ class DailyStockReconciliation(Document):
 			"purity_difference", purity_difference(rows, _metal_touch(codes), purities)
 		)
 
-		weights = [flt(r.difference_weight, PRECISION) for r in rows]
-		self.excess_weight = flt(sum(w for w in weights if w > 0), PRECISION)
-		self.shortage_weight = flt(-sum(w for w in weights if w < 0), PRECISION)
-		counting_started = any(r.counted for r in rows)
-		self.items_not_counted = sum(1 for r in rows if not r.counted)
-		self.approval_required = int(
-			counting_started and any(r.status in (EXCESS, SHORTAGE) for r in rows)
+	def build_work_order_message(self):
+		rows = self.work_orders
+		wrong = sorted(
+			(r for r in rows if wo.differs(r)),
+			key=lambda r: (r.status == WITHIN, -abs(flt(r.difference_weight))),
 		)
-		self.mismatch_message = self.build_message() if counting_started else None
+		lines = []
+		for row in wrong[:MAX_MESSAGE_ITEMS]:
+			weight = f"{abs(flt(row.difference_weight)):.{PRECISION}f} g"
+			if row.status == wo.NOT_IN_LIST:
+				what = _("found, but not in ERPNext's list ({0})").format(weight)
+			else:
+				what = f"{_('excess') if row.difference_weight > 0 else _('short')} {weight}"
+				if row.status == WITHIN:
+					what += f" ({_('within tolerance')})"
+			lines.append(
+				f"{row.manufacturing_work_order}: {what}. {row.likely_reason or ''}".strip()
+			)
+		if len(wrong) > MAX_MESSAGE_ITEMS:
+			lines.append(
+				_("... and {0} more in Work Orders.").format(
+					len(wrong) - MAX_MESSAGE_ITEMS
+				)
+			)
+		for status, label in (
+			(wo.NOT_WEIGHED, _("Found but not weighed ({0}): {1}")),
+			(NOT_COUNTED, _("Not found ({0}): {1}")),
+		):
+			names = [r.manufacturing_work_order for r in rows if r.status == status]
+			if names:
+				lines.append(label.format(len(names), _shortened(names)))
+		return "\n".join(lines) or _("All {0} work orders match.").format(len(rows))
 
 	def build_message(self):
 		rows = [r for r in self.stock_comparison if flt(r.difference_qty)]
@@ -1251,6 +1650,7 @@ class DailyStockReconciliation(Document):
 						*HEADER_FIELDS,
 						*APPROVAL_FIELDS,
 						"department",
+						"check_type",
 						"all_items",
 						"items_left_out",
 						"count_source",
@@ -1274,6 +1674,18 @@ class DailyStockReconciliation(Document):
 					)
 					for r in doc.stock_comparison
 				),
+				[
+					(
+						cstr(r.manufacturing_work_order),
+						flt(r.system_weight, PRECISION),
+						flt(r.physical_weight, PRECISION),
+						flt(r.difference_weight, PRECISION),
+						cint(r.counted),
+						cstr(r.status),
+						cstr(r.likely_reason),
+					)
+					for r in doc.work_orders
+				],
 				[
 					(
 						cstr(r.item_code),
@@ -1304,7 +1716,7 @@ class DailyStockReconciliation(Document):
 			if not self.approval_required:
 				frappe.throw(
 					_(
-						"No counted item is above tolerance. Submit it, no approval is needed."
+						"Nothing counted is above tolerance. Submit it, no approval is needed."
 					)
 				)
 			if not cstr(self.explanation).strip():
@@ -1391,7 +1803,7 @@ class DailyStockReconciliation(Document):
 					"Daily stock check {0} of {1} needs your approval: excess {2} g, shortage {3} g"
 				).format(
 					self.name,
-					self.warehouse,
+					self.warehouse or f"{self.department} ({_(self.check_type)})",
 					f"{flt(self.excess_weight):.3f}",
 					f"{flt(self.shortage_weight):.3f}",
 				),
@@ -1420,7 +1832,7 @@ def get_physical_recon(name):
 	doc.save()
 	return {
 		"counts": counts,
-		"counted": any(row.counted for row in doc.stock_comparison),
+		"counted": any(row.counted for row in doc.compared()),
 		"message": doc.mismatch_message,
 		"approval_required": doc.approval_required,
 		"not_counted": doc.items_not_counted,
