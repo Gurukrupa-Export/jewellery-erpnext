@@ -1513,6 +1513,19 @@ class TestRecordOnly(unittest.TestCase):
 				"Data",
 			)
 
+	def test_every_row_of_a_table_is_shown(self):
+		"""Frappe shows 50 rows a page unless the table's DocType says otherwise."""
+		for table in (
+			"items",
+			"stock_comparison",
+			"purity_difference",
+			"mismatch_trail",
+		):
+			doctype = frappe.get_meta(dsr.DAILY).get_field(table).options
+			self.assertGreaterEqual(
+				frappe.get_meta(doctype).grid_page_length, 100000, doctype
+			)
+
 	def test_it_is_a_plain_document(self):
 		from erpnext.controllers.stock_controller import StockController
 
