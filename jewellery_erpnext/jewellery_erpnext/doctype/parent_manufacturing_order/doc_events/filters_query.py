@@ -192,17 +192,23 @@ def customer_grade_rows(order, rows):
 	"""
 	if not refuses_customer_grade(order):
 		return []
-	grades = item_diamond_grades([row.get("item_code") for row in rows])
+	# A Material Request row reserves its Alternative Item when it has one, so that stone is
+	# judged as well as the Item Code. Stock Entry rows have no Alternative Item.
+	drawn = [
+		(row.get("idx"), item)
+		for row in rows
+		for item in (row.get("item_code"), row.get("custom_alternative_item"))
+		if item
+	]
+	grades = item_diamond_grades([item for _idx, item in drawn])
 	if not grades:
 		return []
 	flags = _grade_flags(set(grades.values()))
 	exempt = order.get("diamond_grade") if order.get("sales_type") == "Hybrid" else None
 	return [
-		(row.get("idx"), row.get("item_code"), grades[row.get("item_code")])
-		for row in rows
-		if grades.get(row.get("item_code"))
-		and flags.get(grades[row.get("item_code")])
-		and grades[row.get("item_code")] != exempt
+		(idx, item, grades[item])
+		for idx, item in drawn
+		if grades.get(item) and flags.get(grades[item]) and grades[item] != exempt
 	]
 
 

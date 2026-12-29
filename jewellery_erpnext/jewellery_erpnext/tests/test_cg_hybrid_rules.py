@@ -13,6 +13,7 @@ test here reuses its site stubs and calls the same guard.
 """
 
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import frappe
@@ -25,6 +26,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_entry.doc_events im
 from jewellery_erpnext.jewellery_erpnext.customization.utils import (
 	ownership_priority as opri,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events import material_request
 from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
 	customer_finding_loss_gate as loss_gate,
 )
@@ -273,6 +275,46 @@ class TestHybridRules(hfb._Case):
 		with self.assertRaises(frappe.ValidationError) as raised:
 			run(other_item)
 		self.assertIn(other_grade, str(raised.exception))
+
+	def test_HY06_material_request_judges_the_alternative_item_before_reserving(self):
+		"""A request row reserves its Alternative Item, so a customer-grade stone named there is
+		refused too, and before the reserve entry is built."""
+		request = SimpleNamespace(
+			workflow_state="Material Reserved",
+			custom_reserve_se=None,
+			manufacturing_order=PMO_NAME,
+			items=[
+				frappe._dict(
+					idx=1,
+					item_code=fx.DIAMOND,
+					custom_alternative_item=fx.CUSTOMER_GRADE_DIAMOND,
+				)
+			],
+		)
+		grades = {
+			fx.DIAMOND: fx.COMPANY_DIAMOND_GRADE,
+			fx.CUSTOMER_GRADE_DIAMOND: fx.CUSTOMER_DIAMOND_GRADE,
+		}
+		with patch.object(
+			material_request, "validate_gemstone_alternative_items"
+		), patch.object(
+			material_request, "_diamond_order", return_value=_hybrid_order()
+		), patch.object(
+			filters_query,
+			"item_diamond_grades",
+			side_effect=lambda codes: {c: grades[c] for c in codes if c in grades},
+		), patch.object(
+			filters_query,
+			"_grade_flags",
+			side_effect=lambda names: {
+				g: int(g == fx.CUSTOMER_DIAMOND_GRADE) for g in names
+			},
+		), patch.object(
+			frappe, "new_doc", side_effect=AssertionError("the reserve entry was built")
+		):
+			with self.assertRaises(frappe.ValidationError) as raised:
+				material_request.create_stock_entry(request, None)
+		self.assertIn(fx.CUSTOMER_GRADE_DIAMOND, str(raised.exception))
 
 	def test_HY_unlisted_finding_on_company_batch_is_not_an_ownership_error(self):
 		"""Customer Gold = Yes makes every finding "customer-provided", but a finding the
