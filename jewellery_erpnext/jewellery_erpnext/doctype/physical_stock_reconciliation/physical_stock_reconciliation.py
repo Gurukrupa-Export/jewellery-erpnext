@@ -4,7 +4,7 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, flt
+from frappe.utils import cint, cstr, flt
 
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
 	CHILD_STATUS_FIELD,
@@ -23,11 +23,81 @@ from jewellery_erpnext.utils import bulk_map
 DAILY = "Daily Stock Reconciliation"
 
 
+def people_text(people):
+	"""One user a line, each once, as ``counted_by`` keeps them."""
+	return "\n".join(dict.fromkeys(user for user in people if user)) or None
+
+
+def people_of(count):
+	"""Everyone who entered or changed a quantity of a count. One saved before ``counted_by`` existed
+	knows only who made it and who saved it last."""
+	names = cstr(count.get("counted_by")).split("\n")
+	return [count.get("owner"), *(names if any(names) else [count.get("modified_by")])]
+
+
+def _quantities(doc):
+	return [
+		(
+			cstr(row.item_code),
+			flt(row.qty),
+			flt(row.gross_weight),
+			bool(flt(row.qty) or flt(row.gross_weight) or cint(row.counted)),
+		)
+		for row in doc.get("items") or []
+	]
+
+
 def _counted_rows(doc):
 	return doc.get("daily_stock_reconciliation"), [
 		(row.item_code, flt(row.qty), flt(row.gross_weight), cint(row.counted))
 		for row in doc.get("items") or []
 	]
+
+
+def match_qty_and_weight(row_name, typed, saved, factor):
+	"""``(qty, weight)`` of a gram or carat item, saying the same. ``typed`` and ``saved`` are such pairs.
+	The one changed since the last save sets the other, so a corrected weight reaches the quantity,
+	which is what the daily check compares. Used by the count and by a daily check counted in place."""
+	qty, weight = (flt(value, PRECISION) for value in typed)
+	from_weight = flt(weight / factor, PRECISION)
+	if not weight or qty == from_weight or flt(qty * factor, PRECISION) == weight:
+		return typed
+	qty_changed = not saved or flt(saved[0], PRECISION) != qty
+	weight_changed = not saved or flt(saved[1], PRECISION) != weight
+	if weight_changed and (not qty or not qty_changed):
+		return from_weight, typed[1]
+	if qty_changed and not qty:
+		# Not counted, or none found? A wrong guess would hide a shortage, or make one up.
+		frappe.throw(
+			_(
+				"{0}: the quantity was cleared, but its weight {1} g is still there. Clear the weight too. Then tick Counted if none was found, or untick it if it was not counted."
+			).format(row_name, f"{weight:.{PRECISION}f}"),
+			title=_("Clear the Weight Too"),
+		)
+	if weight_changed:
+		frappe.throw(
+			_(
+				"{0} has quantity {1} but weight {2} g, which is quantity {3}. Correct one of them, or clear one and it is worked out."
+			).format(
+				row_name,
+				f"{qty:.{PRECISION}f}",
+				f"{weight:.{PRECISION}f}",
+				f"{from_weight:.{PRECISION}f}",
+			),
+			title=_("Quantity and Weight Differ"),
+		)
+	return typed[0], flt(qty * factor, PRECISION) if qty_changed else typed[1]
+
+
+def check_pieces(row_name, qty, weight, uom):
+	"""Of an item in pieces the weight does not give the quantity: alone, it would count as none."""
+	if flt(weight) and not flt(qty):
+		frappe.throw(
+			_(
+				"{0} is counted in {1}, so its weight alone is not enough. Enter the quantity, or clear the weight."
+			).format(row_name, uom),
+			title=_("Quantity Missing"),
+		)
 
 
 class PhysicalStockReconciliation(Document):
@@ -49,6 +119,7 @@ class PhysicalStockReconciliation(Document):
 		self.set_stock_reconciliation_status()
 		self.validate_item_codes()
 		self.set_daily_counts()
+		self.set_counted_by()
 		self.set_pure_weight()
 
 	def on_update(self):
@@ -58,6 +129,15 @@ class PhysicalStockReconciliation(Document):
 		"""The count of a daily check that is sent or submitted stays with it. Cancelling the check frees
 		the count, with its status unchanged."""
 		self.check_daily_in_draft()
+		if not self.counted_by:
+			# Saved before the field existed: the cancel replaces who changed it last.
+			self.counted_by = people_text(
+				people_of(
+					frappe.db.get_value(
+						self.doctype, self.name, ["owner", "modified_by"], as_dict=True
+					)
+				)
+			)
 
 	def on_trash(self):
 		self.check_daily_in_draft()
@@ -183,6 +263,10 @@ class PhysicalStockReconciliation(Document):
 
 	def set_daily_header(self):
 		"""Company and warehouse are the daily check's own, whatever the form sent."""
+		from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.mismatch_trail import (
+			warehouses_of,
+		)
+
 		daily = frappe.db.get_value(
 			DAILY,
 			self.daily_stock_reconciliation,
@@ -194,8 +278,11 @@ class PhysicalStockReconciliation(Document):
 		self.company, self.set_warehouse = daily.company, daily.warehouse
 		self.department, self.posting_date = daily.department, daily.posting_date
 		self.purpose = self.purpose or "Stock Reconciliation"
+		covered = warehouses_of(daily.warehouse)
 		for row in self.get("items") or []:
-			row.warehouse = daily.warehouse
+			# Of a parent, the row says which employee's warehouse was counted.
+			if row.warehouse not in covered:
+				row.warehouse = daily.warehouse
 
 	def validate_daily_link(self):
 		"""A count belongs to one document, and changes only while its daily check is in Draft."""
@@ -259,38 +346,37 @@ class PhysicalStockReconciliation(Document):
 				)
 			factor = GRAM_FACTORS.get((units.get(row.item_code) or {}).get("stock_uom"))
 			if factor:
-				self.match_qty_and_weight(row, saved.get(row.name), factor)
+				before = saved.get(row.name)
+				row.qty, row.gross_weight = match_qty_and_weight(
+					_("Row #{0}: {1}").format(row.idx, frappe.bold(row.item_code)),
+					(row.qty, row.gross_weight),
+					(before.qty, before.gross_weight) if before else None,
+					factor,
+				)
+			elif self.docstatus == 0 and row.item_code in units:
+				check_pieces(
+					_("Row #{0}: {1}").format(row.idx, frappe.bold(row.item_code)),
+					row.qty,
+					row.gross_weight,
+					units[row.item_code].get("stock_uom"),
+				)
 			row.counted = int(
 				bool(flt(row.qty) or flt(row.gross_weight) or cint(row.counted))
 			)
 
-	def match_qty_and_weight(self, row, saved, factor):
-		"""The quantity and the weight of a gram or carat item say the same. The one changed since the
-		last save sets the other, so a corrected weight reaches the quantity, which is what the daily
-		check compares."""
-		qty, weight = flt(row.qty, PRECISION), flt(row.gross_weight, PRECISION)
-		from_weight = flt(weight / factor, PRECISION)
-		if not weight or qty == from_weight or flt(qty * factor, PRECISION) == weight:
-			return
-		qty_changed = not saved or flt(saved.qty, PRECISION) != qty
-		weight_changed = not saved or flt(saved.gross_weight, PRECISION) != weight
-		if weight_changed and (not qty or not qty_changed):
-			row.qty = from_weight
-		elif weight_changed:
-			frappe.throw(
-				_(
-					"Row #{0}: {1} has quantity {2} but weight {3} g, which is quantity {4}. Correct one of them, or clear one and it is worked out."
-				).format(
-					row.idx,
-					frappe.bold(row.item_code),
-					f"{qty:.{PRECISION}f}",
-					f"{weight:.{PRECISION}f}",
-					f"{from_weight:.{PRECISION}f}",
-				),
-				title=_("Quantity and Weight Differ"),
-			)
-		elif qty_changed:
-			row.gross_weight = flt(qty * factor, PRECISION)
+	def set_counted_by(self):
+		"""Keep everyone who entered or changed a quantity: none of them may approve the daily check
+		that uses this count. Worked out here, whatever the form sent."""
+		old = self.get_doc_before_save()
+		earlier = old or (
+			frappe.get_doc(self.doctype, self.amended_from)
+			if self.get("amended_from")
+			else None
+		)
+		people = people_of(earlier) if earlier else []
+		if not old or _quantities(self) != _quantities(old):
+			people.append(frappe.session.user)
+		self.counted_by = people_text(people)
 
 	@frappe.whitelist()
 	def fetch_daily_stock_items(self):
