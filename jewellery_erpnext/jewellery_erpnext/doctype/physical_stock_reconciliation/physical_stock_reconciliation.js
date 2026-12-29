@@ -187,7 +187,8 @@ async function daily_fetch_items(frm) {
 
 function daily_mark_counted(frm, cdt, cdn) {
 	const row = locals[cdt][cdn];
-	if (!frm.doc.daily_stock_reconciliation) return;
+	// A work order that was scanned was found, with or without a weight.
+	if (!frm.doc.daily_stock_reconciliation || (row.manufacturing_work_order && !row.item_code)) return;
 	const counted = flt(row.qty) || flt(row.gross_weight) ? 1 : 0;
 	if (cint(row.counted) === counted) return;
 	frappe.model.set_value(cdt, cdn, "counted", counted);
@@ -199,17 +200,31 @@ function daily_mark_counted(frm, cdt, cdn) {
 	}
 }
 
-// Item, Quantity, Weight, Counted for a daily count; the usual columns otherwise.
-function daily_count_grid(frm) {
+// Item, Quantity, Weight, Counted for a daily count (Work Order, Weight when the check covers work
+// orders); the usual columns otherwise.
+async function daily_count_grid(frm) {
 	const grid = frm.fields_dict.items?.grid;
-	const daily = Boolean(frm.doc.daily_stock_reconciliation);
-	if (!grid || Boolean(frm._daily_grid) === daily) return;
-	frm._daily_grid = daily;
+	const name = frm.doc.daily_stock_reconciliation;
+	const daily = Boolean(name);
+	if (!grid) return;
+	const type = daily
+		? (await frappe.db.get_value("Daily Stock Reconciliation", name, "check_type")).message?.check_type
+		: null;
+	if (frm.doc.daily_stock_reconciliation !== name) return;
+	const work_orders = Boolean(type) && type !== "Items";
+	const layout = daily ? (work_orders ? "work orders" : "items") : "";
+	if ((frm._daily_grid || "") === layout) return;
+	frm._daily_grid = layout;
 	const change = (fieldname, values) =>
 		Object.entries(values).forEach(([property, value]) =>
 			grid.update_docfield_property(fieldname, property, value)
 		);
-	change("counted", { hidden: daily ? 0 : 1, in_list_view: daily ? 1 : 0 });
+	const items = daily && !work_orders;
+	change("counted", { hidden: items ? 0 : 1, in_list_view: items ? 1 : 0 });
+	change("manufacturing_work_order", { in_list_view: work_orders ? 1 : 0, columns: 3 });
+	["item_code", "qty", "pure_weight"].forEach((field) =>
+		change(field, { in_list_view: work_orders ? 0 : 1 })
+	);
 	change("gross_weight", {
 		in_list_view: daily ? 1 : 0,
 		columns: 2,

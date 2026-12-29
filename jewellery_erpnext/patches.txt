@@ -194,6 +194,7 @@ jewellery_erpnext.patches.add_sales_order_close_fields #2026-12-23 Closed / Reas
 jewellery_erpnext.patches.copy_issue_remarks_to_department_ir_receive #2026-12-28 Department IR: Receives show their Issue's Remarks (existing Receives filled)
 jewellery_erpnext.patches.add_stock_entry_source_target_qty_fields #2026-12-28 Stock Entry: alloy apart from metal (Total Alloy Weight, Total Source / Target Alloy Qty), existing entries filled
 jewellery_erpnext.patches.create_daily_stock_reconciliation_workflow #2026-12-28 Daily Stock Reconciliation: the Chief of Production approves a difference above tolerance
-jewellery_erpnext.patches.add_daily_stock_tolerance_fields #2026-12-28 Company: Daily Stock Reconciliation Tolerance, apart from the rate tolerance of sales documents
+jewellery_erpnext.patches.add_daily_stock_tolerance_fields #2026-12-29 Company: Daily Stock Reconciliation Tolerance, with one for the gross weight of work orders
 jewellery_erpnext.patches.set_daily_stock_scope #2026-12-29 Daily Stock Reconciliation: earlier checks marked All Items, warehouse on their rows
+jewellery_erpnext.patches.add_department_daily_stock_options #2026-12-29 Department: what it may fetch in a Daily Stock Reconciliation
 jewellery_erpnext.patches.ensure_read_path_indexes

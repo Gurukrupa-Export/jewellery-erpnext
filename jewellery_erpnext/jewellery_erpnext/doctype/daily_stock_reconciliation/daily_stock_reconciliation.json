@@ -2,7 +2,7 @@
  "actions": [],
  "autoname": "naming_series:",
  "creation": "2026-12-28 14:00:00.000000",
- "description": "Daily check of the physical stock of a warehouse against ERPNext. A record only: it never changes stock or accounts.",
+ "description": "Daily check of the physical stock of a warehouse, or of the work orders of a department, against ERPNext. A record only: it never changes stock or accounts.",
  "doctype": "DocType",
  "document_type": "Document",
  "engine": "InnoDB",
@@ -11,6 +11,7 @@
   "company",
   "department",
   "employee_raw_material",
+  "check_type",
   "workflow_state",
   "column_break_warehouse",
   "posting_date",
@@ -30,6 +31,9 @@
   "count_source",
   "counted_by",
   "counted_for",
+  "work_orders_section",
+  "scan_work_order",
+  "work_orders",
   "comparison_table_section",
   "stock_comparison",
   "totals_section",
@@ -86,7 +90,19 @@
    "description": "Check one group of employee warehouses, with Fetch Items from Employee Warehouse.",
    "fieldname": "employee_raw_material",
    "fieldtype": "Check",
-   "label": "Employee Raw Material"
+   "label": "Employee Raw Material",
+   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\""
+  },
+  {
+   "default": "Items",
+   "description": "Set by the button used: one check covers items, or one type of work orders.",
+   "fieldname": "check_type",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Reconcile",
+   "options": "Items\nDepartment Work Order\nEmployee Work Order",
+   "read_only": 1
   },
   {
    "allow_on_submit": 1,
@@ -122,7 +138,8 @@
    "label": "Warehouse",
    "options": "Warehouse",
    "read_only": 1,
-   "reqd": 1
+   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\"",
+   "mandatory_depends_on": "eval:!doc.check_type || doc.check_type == \"Items\""
   },
   {
    "default": "0",
@@ -150,7 +167,8 @@
   {
    "fieldname": "items_section",
    "fieldtype": "Section Break",
-   "label": "Items"
+   "label": "Items",
+   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\""
   },
   {
    "allow_bulk_edit": 1,
@@ -161,7 +179,8 @@
   {
    "fieldname": "item_group_summary_section",
    "fieldtype": "Section Break",
-   "label": "Item Group Summary"
+   "label": "Item Group Summary",
+   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\""
   },
   {
    "allow_bulk_edit": 1,
@@ -228,8 +247,33 @@
    "read_only": 1
   },
   {
+   "depends_on": "eval:doc.check_type && doc.check_type != \"Items\"",
+   "fieldname": "work_orders_section",
+   "fieldtype": "Section Break",
+   "label": "Work Orders"
+  },
+  {
+   "description": "Scan each work order you find, then enter its gross weight in the table.",
+   "fieldname": "scan_work_order",
+   "fieldtype": "Data",
+   "label": "Scan Work Order",
+   "no_copy": 1,
+   "options": "Barcode",
+   "print_hide": 1
+  },
+  {
+   "allow_bulk_edit": 1,
+   "description": "Enter the gross weight in Physical (g) here, or choose a Physical Stock Reconciliation above. A work order nobody found stays unticked.",
+   "fieldname": "work_orders",
+   "fieldtype": "Table",
+   "label": "Work Orders",
+   "no_copy": 1,
+   "options": "Daily Stock Work Order"
+  },
+  {
    "fieldname": "comparison_table_section",
-   "fieldtype": "Section Break"
+   "fieldtype": "Section Break",
+   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\""
   },
   {
    "allow_bulk_edit": 1,
@@ -272,14 +316,15 @@
   {
    "fieldname": "items_not_counted",
    "fieldtype": "Int",
-   "label": "Items Not Counted",
+   "label": "Not Counted",
    "no_copy": 1,
    "read_only": 1
   },
   {
    "fieldname": "purity_difference_section",
    "fieldtype": "Section Break",
-   "label": "Purity-wise Difference"
+   "label": "Purity-wise Difference",
+   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\""
   },
   {
    "allow_bulk_edit": 1,
@@ -381,7 +426,7 @@
  "grid_page_length": 50,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-29 13:00:00.000000",
+ "modified": "2026-12-29 16:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Reconciliation",
@@ -412,10 +457,9 @@
   }
  ],
  "row_format": "Dynamic",
- "search_fields": "posting_date,warehouse",
+ "search_fields": "posting_date,warehouse,check_type",
  "sort_field": "modified",
  "sort_order": "DESC",
  "states": [],
- "title_field": "warehouse",
  "track_changes": 1
 }

@@ -32,7 +32,7 @@ FIELDS = [
 		# Beside the rate Tolerance section, not after it: there Frappe would move it into the next tab.
 		"insert_after": "custom_freeze_entries",
 		"description": (
-			"The biggest difference per item that needs no approval in a Daily Stock Reconciliation. "
+			"The biggest difference per item, or per work order, that needs no approval in a Daily Stock Reconciliation. "
 			"0 means every difference needs approval. This is a quantity, not the rate percentage of the Tolerance section."
 		),
 		"module": "Jewellery Erpnext",
@@ -62,6 +62,11 @@ FIELDS = [
 		"custom_daily_stock_other_tolerance",
 		"Other Items (in the item's UOM)",
 		"custom_daily_stock_diamond_tolerance",
+	),
+	_tolerance(
+		"custom_daily_stock_work_order_tolerance",
+		"Work Order Gross Weight (Gram)",
+		"custom_daily_stock_other_tolerance",
 	),
 ]
 
