@@ -20,11 +20,17 @@ from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation impo
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
 	mismatch_trail as mt,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
+	work_orders as wo,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation import (
 	physical_stock_reconciliation as psr,
 )
 from jewellery_erpnext.patches.add_daily_stock_tolerance_fields import (
 	FIELDS as TOLERANCE_CUSTOM_FIELDS,
+)
+from jewellery_erpnext.patches.add_department_daily_stock_options import (
+	FIELDS as DEPARTMENT_CUSTOM_FIELDS,
 )
 
 METAL, FINDING, DIAMOND = "Metal - V", "Finding - V", "Diamond - V"
@@ -133,7 +139,11 @@ class TestComparison(_Base):
 
 	def test_the_rate_tolerance_of_sales_documents_is_never_used(self):
 		"""quotation.validate_rate reads these as a percentage of the rate: 5 (%) is not 5 gram."""
-		used = {*dsr.TOLERANCE_FIELDS.values(), dsr.OTHER_TOLERANCE}
+		used = {
+			*dsr.TOLERANCE_FIELDS.values(),
+			dsr.OTHER_TOLERANCE,
+			dsr.WORK_ORDER_TOLERANCE,
+		}
 		rate_fields = {
 			f"custom_{kind}_tolerance" for kind in ("metal", "diamond", "gemstone")
 		}
@@ -1129,7 +1139,9 @@ class TestCountedHere(_Base):
 		)
 		with (
 			patch.object(new, "get_doc_before_save", return_value=None),
+			patch.object(new, "set_department"),
 			patch.object(new, "validate_header"),
+			patch.object(new, "check_allowed"),
 			patch.object(new, "validate_chosen_count"),
 			patch.object(new, "set_system_stock"),
 			patch.object(new, "set_summaries"),
@@ -1336,7 +1348,9 @@ class TestChosenItems(_Base):
 		def action():
 			with (
 				patch.object(doc, "check_permission"),
+				patch.object(doc, "set_department"),
 				patch.object(doc, "validate_header"),
+				patch.object(doc, "check_allowed"),
 				patch.object(doc, "_saved", return_value=None),
 				patch.object(doc, "tolerances", return_value={}),
 				patch.object(doc, "set_summaries"),
@@ -1502,6 +1516,577 @@ class TestSystemStock(unittest.TestCase):
 		)
 
 
+class TestDepartment(_Base):
+	"""Whose department a check is of, and what that department may fetch."""
+
+	def set_department(self, department=None, own="Own", roles=(), old=None):
+		doc = frappe.new_doc(dsr.DAILY)
+		doc.department = department
+		with (
+			patch.object(frappe, "get_roles", return_value=list(roles)),
+			patch.object(
+				dsr, "my_department", return_value={"department": own, "company": "C"}
+			),
+			patch.object(doc, "department_of_warehouse", return_value="Of Warehouse"),
+		):
+			doc.set_department(old)
+		return doc.department
+
+	def test_a_user_checks_only_the_department_of_the_employee_record(self):
+		self.assertEqual(self.set_department(), "Own")
+		self.assertEqual(self.set_department("Own"), "Own")
+		self.assertRaises(frappe.ValidationError, self.set_department, "Other")
+		self.assertRaises(frappe.ValidationError, self.set_department, own=None)
+
+	def test_a_system_manager_chooses(self):
+		roles = ["System Manager"]
+		self.assertEqual(self.set_department("Other", roles=roles, own=None), "Other")
+		self.assertEqual(self.set_department(roles=roles), "Of Warehouse")
+
+	def test_someone_else_may_save_a_check_but_not_move_it(self):
+		old = frappe._dict(department="Other")
+		self.assertEqual(self.set_department("Other", old=old), "Other")
+		self.assertRaises(frappe.ValidationError, self.set_department, "Third", old=old)
+
+	def options(self, *ticked):
+		fields = [f["fieldname"] for f in DEPARTMENT_CUSTOM_FIELDS]
+		self.assertLessEqual(set(ticked), set(fields))
+		with patch.object(
+			frappe.db, "get_value", return_value=frappe._dict.fromkeys(ticked, 1)
+		) as get_value:
+			found = dsr.department_options("Dept")
+		self.assertLessEqual(set(get_value.call_args.args[2]), set(fields))
+		return found
+
+	def test_nothing_is_allowed_until_it_is_ticked(self):
+		nothing = {
+			"warehouse_types": [],
+			"work_order_types": [],
+			"employee_warehouses": 0,
+		}
+		self.assertEqual(self.options(), nothing)
+		self.assertEqual(dsr.department_options(None), nothing)
+		for field in DEPARTMENT_CUSTOM_FIELDS:
+			if field["fieldtype"] == "Check":
+				self.assertEqual(field["default"], "0", field["fieldname"])
+		self.assertEqual(
+			self.options("custom_daily_stock_raw_material", dsr.FROM_WORK_ORDERS),
+			nothing,
+			"a type without its button, a button without a type",
+		)
+
+	def test_only_the_ticked_types_are_offered(self):
+		found = self.options(
+			dsr.FROM_WAREHOUSE,
+			"custom_daily_stock_raw_material",
+			"custom_daily_stock_scrap",
+			dsr.FROM_WORK_ORDERS,
+			"custom_daily_stock_department_work_order",
+		)
+		self.assertEqual(
+			(found["warehouse_types"], found["work_order_types"]),
+			(["Raw Material", "Scrap"], [wo.DEPARTMENT_WORK_ORDER]),
+		)
+
+	def test_the_server_refuses_what_the_form_hides(self):
+		options = {
+			"warehouse_types": ["Raw Material"],
+			"work_order_types": [wo.DEPARTMENT_WORK_ORDER],
+			"employee_warehouses": 0,
+		}
+		group = {"is_group": 1, "warehouse_type": None}
+		for check_type, warehouse, more, allowed in (
+			(wo.ITEMS, {"is_group": 0, "warehouse_type": "Raw Material"}, {}, True),
+			(wo.ITEMS, {"is_group": 0, "warehouse_type": "Scrap"}, {}, False),
+			(wo.ITEMS, {"is_group": 0, "warehouse_type": None}, {}, False),
+			(wo.ITEMS, group, {}, False),
+			(wo.ITEMS, group, {"employee_warehouses": 1}, True),
+			(wo.DEPARTMENT_WORK_ORDER, None, {}, True),
+			(wo.EMPLOYEE_WORK_ORDER, None, {}, False),
+		):
+			doc = frappe.new_doc(dsr.DAILY)
+			doc.update(
+				{"department": "D", "warehouse": WAREHOUSE, "check_type": check_type}
+			)
+			with (
+				patch.object(
+					dsr, "department_options", return_value={**options, **more}
+				),
+				patch.object(
+					frappe.db, "get_value", return_value=frappe._dict(warehouse or {})
+				),
+			):
+				if allowed:
+					doc.check_allowed()
+				else:
+					self.assertRaises(frappe.ValidationError, doc.check_allowed)
+
+
+def _job(name, weight=10, **values):
+	return frappe._dict(
+		{
+			"manufacturing_work_order": name,
+			"docstatus": 1,
+			"item_code": "RI-1",
+			"manufacturing_operation": f"MOP-{name}",
+			"operation": "Polish",
+			"operation_status": "Not Started",
+			"department": "Dept",
+			"department_ir_status": "Received",
+			"employee": None,
+			"with_whom": None,
+			"system_weight": weight,
+			**values,
+		}
+	)
+
+
+class TestWorkOrders(_Base):
+	"""Department Work Order / Employee Work Order: no warehouse, compared by gross weight."""
+
+	TODAY = "2026-12-29"
+	FETCHED = "2026-12-29 10:00:00"
+
+	def check(self, *found, **values):
+		doc = frappe.new_doc(dsr.DAILY)
+		doc.update(
+			{
+				"name": "DSR-1",
+				"company": "C",
+				"department": "Dept",
+				"check_type": wo.DEPARTMENT_WORK_ORDER,
+				"posting_date": self.TODAY,
+				"stock_fetched_on": self.FETCHED,
+				**values,
+			}
+		)
+		for name, weight, counted in found:
+			doc.append(
+				"work_orders",
+				{
+					"manufacturing_work_order": name,
+					"physical_weight": weight,
+					"counted": counted,
+				},
+			)
+		return doc
+
+	def save(
+		self,
+		doc,
+		jobs,
+		old=None,
+		places=None,
+		drafts=None,
+		moves=None,
+		linked=(),
+		known=(),
+	):
+		with (
+			patch.object(dsr, "nowdate", return_value=self.TODAY),
+			patch.object(dsr, "now_datetime", return_value="2026-12-29 11:00:00"),
+			patch.object(wo, "jobs_of", return_value=jobs) as self.read,
+			patch.object(wo, "places_of", return_value=places or {}),
+			patch.object(wo, "draft_irs", return_value=drafts or {}),
+			patch.object(wo, "same_weight_moves", return_value=moves or {}),
+			patch.object(frappe, "get_all", return_value=list(known)),
+			patch.object(
+				doc, "tolerances", return_value={dsr.WORK_ORDER_TOLERANCE: 0.05}
+			),
+			patch.object(doc, "physical_documents", return_value=list(linked)),
+			patch.object(frappe, "msgprint") as msgprint,
+		):
+			doc.set_work_orders(old)
+			doc.set_summaries()
+		self.messages = " ".join(call.args[0] for call in msgprint.call_args_list)
+		return {row.manufacturing_work_order: row for row in doc.work_orders}
+
+	def test_every_case(self):
+		jobs = [
+			_job(name, weight)
+			for name, weight in (
+				("SAME", 10),
+				("NEAR", 10),
+				("LESS", 10),
+				("MORE", 10),
+				("LOST", 10),
+				("TICK", 10),
+				("WAX", 0),
+			)
+		]
+		doc = self.check(
+			("SAME", 10, 1),
+			("NEAR", 9.95, 1),
+			("LESS", 9, 1),
+			("MORE", 10.051, 0),
+			("LOST", 0, 0),
+			("TICK", 0, 1),
+			("WAX", 0, 1),
+			("EXTRA", 4, 1),
+		)
+		rows = self.save(doc, jobs, places={"EXTRA": _job("EXTRA", 4)})
+		self.assertEqual(
+			{name: (row.status, row.difference_weight) for name, row in rows.items()},
+			{
+				"SAME": (dsr.MATCHED, 0),
+				"NEAR": (dsr.WITHIN, -0.05),
+				"LESS": (dsr.SHORTAGE, -1),
+				"MORE": (dsr.EXCESS, 0.051),
+				"LOST": (dsr.NOT_COUNTED, 0),
+				"TICK": (wo.NOT_WEIGHED, 0),
+				"WAX": (dsr.MATCHED, 0),
+				"EXTRA": (wo.NOT_IN_LIST, 4),
+			},
+		)
+		self.assertEqual(
+			(doc.approval_required, doc.items_not_counted, doc.shortage_weight),
+			(1, 1, 1.05),
+		)
+		message = doc.mismatch_message
+		self.assertIn("LESS: short 1.000 g", message)
+		self.assertIn("EXTRA: found, but not in ERPNext's list (4.000 g)", message)
+		self.assertIn("Found but not weighed (1): TICK", message)
+		self.assertIn("Not found (1): LOST", message)
+
+	def test_which_cases_need_the_chief(self):
+		for found, place, needed in (
+			(("A", 10, 1), None, 0),
+			(("A", 9.96, 1), None, 0),
+			(("A", 0, 1), None, 0),
+			(("A", 9, 1), None, 1),
+			(("B", 0, 1), _job("B", 0), 1),
+		):
+			doc = self.check(found)
+			self.save(doc, [_job("A"), _job("C")], places={"B": place} if place else {})
+			self.assertEqual(doc.approval_required, needed, found)
+
+	def test_the_list_never_comes_from_the_browser(self):
+		doc = self.check(("A", 10, 1))
+		doc.work_orders[0].update({"system_weight": 10, "in_list": 1})
+		rows = self.save(doc, [_job("A", 12), _job("B")])
+		self.assertEqual(
+			(rows["A"].system_weight, rows["A"].difference_weight), (12, -2)
+		)
+		self.assertEqual(
+			rows["B"].status, dsr.NOT_COUNTED, "a row left out of a file comes back"
+		)
+
+	def test_a_save_keeps_the_list_until_it_is_fetched_again(self):
+		old = self.check()
+		self.save(old, [_job("A", 10)])
+		old.stock_fetched_on = self.FETCHED
+		new = self.check(("A", 10, 1))
+		rows = self.save(new, [_job("A", 12)], old=old)
+		self.assertEqual((rows["A"].system_weight, rows["A"].status), (10, dsr.MATCHED))
+		self.read.assert_not_called()
+		new = self.check(("A", 10, 1), stock_fetched_on="2026-12-29 10:30:00")
+		rows = self.save(new, [_job("A", 12)], old=old)
+		self.assertEqual(rows["A"].system_weight, 12)
+
+	def test_only_today(self):
+		doc = self.check(("A", 10, 1), posting_date="2026-12-28")
+		self.assertRaises(frappe.ValidationError, self.save, doc, [_job("A")])
+
+	def test_a_wrong_table_is_refused(self):
+		for rows in (
+			[("A", 1, 1), ("A", 2, 1)],
+			[("A", -1, 1)],
+			[("NO SUCH", 1, 1)],
+		):
+			doc = self.check(*rows)
+			self.assertRaises(frappe.ValidationError, self.save, doc, [_job("A")])
+
+	def test_another_department_or_type_drops_what_was_found(self):
+		for change in (
+			{"department": "Other"},
+			{"check_type": wo.EMPLOYEE_WORK_ORDER},
+		):
+			old = self.check()
+			old.append(
+				"work_orders",
+				{"manufacturing_work_order": "A", "counted": 1, "physical_weight": 10},
+			)
+			new = self.check(("A", 9, 1), counted_for=old.header_key(), **change)
+			rows = self.save(new, [_job("A")], old=old)
+			self.assertEqual(rows["A"].status, dsr.NOT_COUNTED, change)
+			self.assertIn("were not saved", self.messages)
+
+	def test_changing_the_type_clears_the_other_side(self):
+		doc = self.check(("A", 10, 1), check_type=wo.ITEMS, warehouse=WAREHOUSE)
+		doc.append("items", {"item_code": "M-22", "qty": 1})
+		doc.switch_to(wo.EMPLOYEE_WORK_ORDER)
+		self.assertEqual(
+			(doc.items, doc.warehouse, doc.stock_fetched_on), ([], None, None)
+		)
+		doc.warehouse = WAREHOUSE
+		doc.append("work_orders", {"manufacturing_work_order": "A"})
+		doc.switch_to(wo.ITEMS)
+		self.assertEqual((doc.work_orders, doc.check_type), ([], wo.ITEMS))
+
+	def test_the_key_of_an_items_check_stays_as_it_was(self):
+		"""``counted_for`` of the drafts in use holds it: another text would drop their counts."""
+		for check_type in (None, wo.ITEMS):
+			doc = self.check(check_type=check_type, warehouse=WAREHOUSE)
+			self.assertEqual(doc.header_key(), f"C | {self.TODAY} | {WAREHOUSE}")
+
+	def test_get_work_orders_keeps_what_was_scanned(self):
+		doc = self.check(("A", 9, 1))
+		with (
+			patch.object(doc, "check_permission"),
+			patch.object(doc, "_saved", return_value=None),
+			patch.object(doc, "set_department"),
+			patch.object(doc, "validate_header"),
+			patch.object(doc, "check_allowed") as allowed,
+			patch.object(doc, "tolerances", return_value={}),
+			patch.object(dsr, "nowdate", return_value=self.TODAY),
+			patch.object(wo, "jobs_of", return_value=[_job("A"), _job("B")]),
+			patch.object(wo, "places_of", return_value={}),
+		):
+			self.assertRaises(frappe.ValidationError, doc.get_work_orders, "Items")
+			self.assertEqual(
+				doc.get_work_orders(wo.DEPARTMENT_WORK_ORDER), {"found": 2}
+			)
+			allowed.assert_called_once()
+			self.assertEqual(
+				[row.status for row in doc.work_orders], [dsr.SHORTAGE, dsr.NOT_COUNTED]
+			)
+			doc.get_work_orders(wo.EMPLOYEE_WORK_ORDER)
+		self.assertEqual({row.counted for row in doc.work_orders}, {0})
+
+	# --- a Physical Stock Reconciliation made by scanning -----------------------------------------
+
+	def test_a_scan_in_two_boxes_is_one_job(self):
+		def scan(name, weight):
+			return {"manufacturing_work_order": name, "gross_weight": weight}
+
+		found = wo.scanned_work_orders(
+			[
+				scan("A", 10),
+				scan("A", 0),
+				scan("A", 10),
+				scan("B", 0),
+				{"item_code": "X"},
+			]
+		)
+		self.assertEqual(
+			{name: row["physical_weight"] for name, row in found.items()},
+			{"A": 10, "B": 0},
+		)
+		with self.assertRaises(frappe.ValidationError):
+			wo.scanned_work_orders([scan("A", 10), scan("A", 12)])
+
+	def test_only_a_count_of_the_same_kind_can_be_chosen(self):
+		job = {"manufacturing_work_order": "A"}
+		item = {"item_code": "M-22", "warehouse": WAREHOUSE}
+		for check_type, department, row, date, allowed in (
+			(wo.DEPARTMENT_WORK_ORDER, "Dept", job, self.TODAY, True),
+			(wo.DEPARTMENT_WORK_ORDER, "Other", job, self.TODAY, False),
+			(wo.DEPARTMENT_WORK_ORDER, "Dept", item, self.TODAY, False),
+			(wo.DEPARTMENT_WORK_ORDER, "Dept", job, "2026-12-28", False),
+			(wo.ITEMS, "Dept", item, self.TODAY, True),
+			(wo.ITEMS, "Dept", {**job, "warehouse": WAREHOUSE}, self.TODAY, False),
+		):
+			doc = self.check(
+				check_type=check_type,
+				warehouse=WAREHOUSE if check_type == wo.ITEMS else None,
+				physical_stock_reconciliation="P-1",
+			)
+			count = frappe.get_doc(
+				{
+					"doctype": dsr.PHYSICAL,
+					"company": "C",
+					"department": department,
+					"posting_date": date,
+					"items": [row],
+				}
+			)
+			with (
+				patch.object(frappe, "get_doc", return_value=count),
+				patch.object(count, "check_permission"),
+				patch.object(dsr, "warehouses_of", return_value=[WAREHOUSE]),
+			):
+				if allowed:
+					doc.validate_chosen_count()
+				else:
+					self.assertRaises(frappe.ValidationError, doc.validate_chosen_count)
+
+	def test_what_the_count_scanned_was_found(self):
+		count = frappe.get_doc(
+			{
+				"doctype": dsr.PHYSICAL,
+				"daily_stock_reconciliation": "DSR-1",
+				"items": [{"manufacturing_work_order": "A"}],
+			}
+		)
+		daily = frappe._dict(
+			company="C",
+			department="Dept",
+			posting_date=self.TODAY,
+			check_type=wo.EMPLOYEE_WORK_ORDER,
+		)
+		with patch.object(frappe.db, "get_value", return_value=daily):
+			count.set_daily_header()
+		count.set_daily_counts()
+		self.assertEqual((count.department, count.items[0].counted), ("Dept", 1))
+		count.append("items", {"item_code": "M-22"})
+		self.assertRaises(frappe.ValidationError, count.set_daily_counts)
+
+	def test_changing_a_scan_is_counting(self):
+		rows = [
+			frappe._dict(items=[frappe._dict(manufacturing_work_order=name, qty=0)])
+			for name in ("A", "B")
+		]
+		self.assertNotEqual(*(psr._quantities(doc) for doc in rows))
+		self.assertNotEqual(*(psr._counted_rows(doc) for doc in rows))
+
+	# --- reasons and approval ---------------------------------------------------------------------
+
+	def reason(self, found, place, **sources):
+		doc = self.check(found)
+		rows = self.save(doc, [_job("A")], places={found[0]: place}, **sources)
+		self.trail = doc.mismatch_trail
+		return rows[found[0]].likely_reason
+
+	def test_the_reason_says_where_the_job_is_now(self):
+		wip = {
+			"operation_status": "WIP",
+			"department": "Setting",
+			"with_whom": "Karigar 1",
+		}
+		self.assertEqual(
+			self.reason(("B", 4, 1), _job("B", 4, **wip)),
+			"ERPNext has it in Setting, WIP with Karigar 1.",
+		)
+		self.assertIn(
+			"as cancelled", self.reason(("B", 4, 1), _job("B", 4, docstatus=2))
+		)
+		self.assertIn("without a current operation", self.reason(("A", 9, 1), None))
+		self.assertIn(
+			"Moved after the list was taken: now in Dept, In-Transit",
+			self.reason(("A", 9, 1), _job("A", department_ir_status="In-Transit")),
+		)
+		self.assertIn("now 9.000 g", self.reason(("A", 9, 1), _job("A", 9)))
+		self.assertIn("Weigh it again", self.reason(("A", 9, 1), _job("A")))
+		self.assertIsNone(self.reason(("A", 10, 1), _job("A")))
+
+	def test_a_job_nobody_found_that_moved_says_so(self):
+		doc = self.check(("B", 10, 1), ("A", 0, 0))
+		rows = self.save(
+			doc,
+			[_job("A"), _job("B")],
+			places={"A": _job("A", operation_status="WIP"), "B": _job("B")},
+		)
+		self.assertIn("Moved after", rows["A"].likely_reason)
+
+	def test_the_documents_behind_it_are_listed(self):
+		line = {
+			"source": wo.DRAFT_IR,
+			"voucher_type": "Employee IR",
+			"voucher_no": "IR-1",
+			"explanation": "Employee IR IR-1 (Issue) is still in Draft.",
+		}
+		text = self.reason(("A", 9, 1), _job("A"), drafts={"A": [line]})
+		self.assertEqual(text, line["explanation"])
+		self.assertEqual(
+			[(row.work_order, row.voucher_no) for row in self.trail], [("A", "IR-1")]
+		)
+
+	def test_nothing_changes_while_it_waits(self):
+		for change in (
+			{"found": ("A", 10, 1)},
+			{"check_type": wo.EMPLOYEE_WORK_ORDER},
+			{},
+		):
+			old = self.check(("A", 9, 1), workflow_state=dsr.PENDING_CHIEF)
+			new = self.check(
+				change.pop("found", ("A", 9, 1)),
+				**{"workflow_state": dsr.PENDING_CHIEF, **change},
+			)
+			same = new.work_orders[0].physical_weight == 9 and not change
+			with patch.object(new, "get_doc_before_save", return_value=old):
+				if same:
+					new.validate()
+				else:
+					self.assertRaises(frappe.ValidationError, new.validate)
+
+	def test_a_check_with_nothing_found_can_not_be_submitted(self):
+		self.assertRaises(frappe.ValidationError, self.check().check_ready)
+		self.assertRaises(frappe.ValidationError, self.check(("A", 0, 0)).check_ready)
+		doc = self.check(("A", 0, 1), count_source=dsr.TYPED)
+		with patch.object(doc, "physical_documents", return_value=[]):
+			doc.check_ready()
+
+
+class TestJobsOfADepartment(unittest.TestCase):
+	"""Rows of its own, taken back at the end."""
+
+	DEPARTMENT = "_Test Daily Jobs"
+
+	def setUp(self):
+		frappe.db.savepoint("daily_jobs")
+		self.addCleanup(lambda: frappe.db.rollback(save_point="daily_jobs"))
+
+	def job(
+		self, name, status, transit="", weight=5, docstatus=1, current=True, **values
+	):
+		for doctype, fields in (
+			(
+				"Manufacturing Operation",
+				{
+					"name": f"_T-MOP-{name}",
+					"status": status,
+					"department": self.DEPARTMENT,
+					"department_ir_status": transit,
+					"gross_wt": weight,
+					"manufacturing_work_order": f"_T-{name}",
+					**values,
+				},
+			),
+			(
+				"Manufacturing Work Order",
+				{
+					"name": f"_T-{name}",
+					"docstatus": docstatus,
+					"gross_wt": 99,
+					"manufacturing_operation": f"_T-MOP-{name}"
+					if current
+					else "_T-NEXT",
+				},
+			),
+		):
+			table = frappe.qb.DocType(doctype)
+			frappe.qb.into(table).columns(*fields).insert(*fields.values()).run()
+
+	def found(self, check_type):
+		return {
+			row.manufacturing_work_order: row.system_weight
+			for row in wo.jobs_of(self.DEPARTMENT, check_type)
+		}
+
+	def test_the_operation_decides(self):
+		self.job("WAITS", "Not Started")
+		self.job("CAME", "Not Started", "Received", 6)
+		self.job("NULL", "Not Started", None, 7)
+		self.job("TRANSIT", "Not Started", "In-Transit")
+		self.job("CANCELLED", "Not Started", docstatus=2)
+		self.job("OLD", "Not Started", current=False)
+		self.job("ELSEWHERE", "Not Started", department="_Other")
+		self.job("WIP", "WIP", weight=8, subcontractor="_Sub")
+		self.job("DONE", "Finished")
+		self.assertEqual(
+			self.found(wo.DEPARTMENT_WORK_ORDER),
+			{"_T-WAITS": 5, "_T-CAME": 6, "_T-NULL": 7},
+		)
+		self.assertEqual(self.found(wo.EMPLOYEE_WORK_ORDER), {"_T-WIP": 8})
+		self.assertEqual(wo.places_of(["_T-WIP"])["_T-WIP"].with_whom, "_Sub")
+
+	def test_the_reads_for_the_reasons_run(self):
+		self.assertEqual(wo.draft_irs(["_T-NONE"]), {})
+		self.assertEqual(wo.same_weight_moves({"_T-NONE": 1.0}), {})
+		self.assertEqual(wo.same_weight_moves({"_T-NONE": 0}), {})
+		self.assertEqual(wo.places_of([]), {})
+
+
 class TestRecordOnly(unittest.TestCase):
 	def test_the_trail_never_holds_back_the_entry_it_names(self):
 		"""A Link to a Stock Entry or a work order would refuse its cancellation (LinkExistsError)."""
@@ -1512,6 +2097,11 @@ class TestRecordOnly(unittest.TestCase):
 				.fieldtype,
 				"Data",
 			)
+		for field in ("manufacturing_work_order", "manufacturing_operation"):
+			self.assertEqual(
+				frappe.get_meta("Daily Stock Work Order").get_field(field).fieldtype,
+				"Data",
+			)
 
 	def test_every_row_of_a_table_is_shown(self):
 		"""Frappe shows 50 rows a page unless the table's DocType says otherwise."""
@@ -1520,6 +2110,7 @@ class TestRecordOnly(unittest.TestCase):
 			"stock_comparison",
 			"purity_difference",
 			"mismatch_trail",
+			"work_orders",
 		):
 			doctype = frappe.get_meta(dsr.DAILY).get_field(table).options
 			self.assertGreaterEqual(
