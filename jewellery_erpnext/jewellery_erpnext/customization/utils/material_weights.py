@@ -3,17 +3,22 @@
 
 """Raw-material totals for the Stock Entry header.
 
-Fills six header fields from the item rows, bucketed by the MATERIAL FAMILY each row
+Fills seven header fields from the item rows, bucketed by the MATERIAL FAMILY each row
 belongs to rather than by the item itself::
 
     custom_total_metal_weight     <- M, ML      row qty, GRAMS
+    custom_total_alloy_weight     <- item group Alloy, row qty, GRAMS
     custom_total_finding_weight   <- F, FL      row qty, GRAMS
     custom_total_diamond_weight   <- D          row qty, CARATS
     custom_total_gemstone_weight  <- G          row qty, CARATS
     custom_total_diamond_pcs      <- D          row pcs
     custom_total_gemstone_pcs     <- G          row pcs
 
-**Each total carries the unit of the rows it sums, and nothing is converted.** Metal and
+**Alloy is told apart by its item group.** Every alloy item is a variant of ``M``, exactly like
+the gold it is melted with, so ``custom_variant_of`` cannot separate them. The item group is
+therefore looked at first, and an alloy row never counts as metal.
+
+**Each total carries the unit of the rows it sums, and nothing is converted.** Metal, alloy and
 finding rows are Gram, so those totals are grams; diamond and gemstone rows are Carat, so
 those totals are carats. A header field is always the plain sum of the grid column above it
 -- add the qty column up by hand and the header number comes back. Reporting 0.564 ct of
@@ -79,9 +84,12 @@ VARIANT_BUCKETS = {
 	"G": "gemstone",
 }
 
+# Looked at before VARIANT_BUCKETS -- see the module docstring.
+ALLOY_ITEM_GROUP = "Alloy"
+
 # The families measured in carats rather than grams, and therefore the only ones that carry a
 # pcs count. One tuple for both facts because they have one cause: stones are counted as well
-# as weighed, metal and findings are only weighed.
+# as weighed, metal, alloy and findings are only weighed.
 STONE_BUCKETS = ("diamond", "gemstone")
 
 # 3 dp for grams and carats alike: Stock Entry Detail.qty displays at 3, and the four weight
@@ -89,18 +97,29 @@ STONE_BUCKETS = ("diamond", "gemstone")
 # pinned to 3 by patches/ensure_float_precision_three.
 WEIGHT_PRECISION = 3
 
-# NEVER sum these four together. Metal and finding are grams, diamond and gemstone are
-# carats, so `metal + finding + diamond + gemstone` is meaningless. A gross weight is
-# `metal + finding + carat_to_gram(diamond) + carat_to_gram(gemstone)` -- the identity
+# NEVER sum these together. Metal, alloy and finding are grams, diamond and gemstone are
+# carats, so a plain sum of all of them is meaningless. A gross weight is
+# `metal + alloy + finding + carat_to_gram(diamond + gemstone)` -- the identity
 # `mop_log.update_wt_detail` and `manufacturing_operation.get_material_wt` both build from
 # the `*_wt_in_gram` twins rather than from the carat figures.
 TARGET_FIELDS = {
 	"metal": "custom_total_metal_weight",
+	"alloy": "custom_total_alloy_weight",
 	"finding": "custom_total_finding_weight",
 	"diamond": "custom_total_diamond_weight",
 	"gemstone": "custom_total_gemstone_weight",
 	"diamond_pcs": "custom_total_diamond_pcs",
 	"gemstone_pcs": "custom_total_gemstone_pcs",
+}
+
+# Each side of a Repack on its own, per material bucket; 0 on any other purpose. In form
+# order: a material's source, then its target.
+SIDES = {"source": "s_warehouse", "target": "t_warehouse"}
+SIDE_MATERIALS = ("metal", "alloy", "diamond", "finding", "gemstone")
+SOURCE_TARGET_FIELDS = {
+	f"{side}_{material}": f"custom_total_{side}_{material}_qty"
+	for material in SIDE_MATERIALS
+	for side in SIDES
 }
 
 
@@ -113,6 +132,8 @@ def _get(row, fieldname):
 
 def _bucket(row):
 	"""The material family this row belongs to, or ``None`` to ignore it."""
+	if _get(row, "item_group") == ALLOY_ITEM_GROUP:
+		return "alloy"
 	variant = _get(row, "custom_variant_of")
 	if not variant:
 		return None
@@ -120,14 +141,14 @@ def _bucket(row):
 
 
 def material_totals(rows):
-	"""``{metal, finding, diamond, gemstone, diamond_pcs, gemstone_pcs}`` for ``rows``.
+	"""``{metal, alloy, finding, diamond, gemstone, diamond_pcs, gemstone_pcs}`` for ``rows``.
 
-	Metal and finding are GRAMS, diamond and gemstone are CARATS -- each bucket in the unit
-	its own rows are keyed in, never converted. Weights are at precision 3; pcs are integers.
+	Metal, alloy and finding are GRAMS, diamond and gemstone are CARATS -- each bucket in the
+	unit its own rows are keyed in, never converted. Weights are at precision 3; pcs are integers.
 	Pure -- no document, no DB read beyond the rounding mode ``flt`` consults -- so the
 	arithmetic can be tested directly.
 	"""
-	weights = {"metal": 0.0, "finding": 0.0, "diamond": 0.0, "gemstone": 0.0}
+	weights = {"metal": 0.0, "alloy": 0.0, "finding": 0.0, "diamond": 0.0, "gemstone": 0.0}
 	pcs = {"diamond": 0, "gemstone": 0}
 
 	for row in rows or []:
@@ -153,18 +174,39 @@ def material_totals(rows):
 	return totals
 
 
+def source_target_qty(rows):
+	""":func:`material_totals` of each side's rows, keyed as ``SOURCE_TARGET_FIELDS``."""
+	totals = {}
+	for side, warehouse in SIDES.items():
+		materials = material_totals([row for row in rows or [] if _get(row, warehouse)])
+		for material in SIDE_MATERIALS:
+			totals[f"{side}_{material}"] = materials[material]
+	return totals
+
+
 def set_material_totals(doc, method=None):
-	"""Stamp the six header totals. Wired to Stock Entry ``validate``.
+	"""Stamp the material totals, then the Repack source and target ones. Wired to ``validate``.
 
 	``validate`` and not ``before_validate`` for three independent reasons: the earlier hook
 	runs ``CustomStockEntry.update_batches``, which REPLACES ``self.items`` wholesale when it
 	splits rows per batch, so anything summed before it is summed over rows that no longer
-	exist; the six fields are ``allow_on_submit = 0``, so the write has to land at or before
-	validate; and ``custom_variant_of`` is only trustworthy from ``before_validate`` onward,
-	where ``doc_events/stock_entry`` re-derives it from the Item in one bulk query rather
-	than trusting the posted value.
+	exist; the fields are ``allow_on_submit = 0``, so the write has to land at or before
+	validate; and ``custom_variant_of`` and ``item_group`` are only trustworthy from
+	``before_validate`` onward, where ``doc_events/stock_entry`` re-derives them from the Item
+	in one bulk query rather than trusting the posted values.
 	"""
 	totals = material_totals(doc.get("items"))
 	for key, fieldname in TARGET_FIELDS.items():
+		if hasattr(doc, fieldname) or doc.meta.has_field(fieldname):
+			doc.set(fieldname, totals[key])
+
+	set_source_target_qty(doc)
+
+
+def set_source_target_qty(doc):
+	"""Stamp the source and target totals: Repack only, 0 on every other purpose."""
+	rows = doc.get("items") if doc.get("purpose") == "Repack" else []
+	totals = source_target_qty(rows)
+	for key, fieldname in SOURCE_TARGET_FIELDS.items():
 		if hasattr(doc, fieldname) or doc.meta.has_field(fieldname):
 			doc.set(fieldname, totals[key])
