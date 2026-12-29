@@ -5,6 +5,7 @@ test rolls back. DB-stored Server Scripts are switched off (see setUp). They are
 browser, concurrency or remote-sync tests.
 """
 
+import json
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -381,6 +382,40 @@ class TestBOMItemLifecycle(IntegrationTestCase):
 		after = variant_state()
 		self.assertTrue(all(state[2] == 3 for state in after.values()))
 		self.assertTrue(all(after[name][0] != before[name][0] for name in names))
+
+	def test_desk_save_of_a_template_skips_variants_unless_a_copied_field_changed(self):
+		template, attribute = self.template_with_numeric_attribute()
+		settings = frappe.get_single("Item Variant Settings")
+		if "end_of_life" not in {row.field_name for row in settings.fields}:
+			settings.append("fields", {"field_name": "end_of_life"})
+			settings.save()
+		variant = create_variant(template.name, {attribute.name: 1})
+		variant.insert()
+		modified = frappe.db.get_value("Item", variant.name, "modified")
+
+		def desk_save():
+			# The form sends JSON, so dates reach the server as text.
+			doc = frappe.get_doc(
+				json.loads(frappe.get_doc("Item", template.name).as_json())
+			)
+			self.assertIsInstance(doc.end_of_life, str)
+			return doc
+
+		doc = desk_save()
+		doc.description = "Changed on the form"
+		doc.save()
+		self.assertTrue(doc.flags.dont_update_variants)
+		self.assertEqual(
+			frappe.db.get_value("Item", variant.name, "modified"), modified
+		)
+
+		doc = desk_save()
+		doc.end_of_life = "2098-01-01"
+		doc.save()
+		self.assertFalse(doc.flags.dont_update_variants)
+		self.assertEqual(
+			str(frappe.db.get_value("Item", variant.name, "end_of_life")), "2098-01-01"
+		)
 
 	def test_template_zero_variants_preserves_initialized_attributes_on_save(self):
 		self.assert_variant_propagation(0)
