@@ -31,7 +31,7 @@ from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.pare
 	check_pmo_material_request_role,
 	create_material_request_for_raw_material_type,
 	create_pmo_material_request,
-	tracking_bom_is_draft,
+	pmo_piece_not_made,
 	validate_raw_material_type,
 )
 
@@ -126,7 +126,7 @@ class TestTypedRequestBuilder(UnitTestCase):
 				f"{PMO_MODULE}.refuse_while_blocked", side_effect=refuse_error
 			) as refuse,
 			patch(
-				f"{PMO_MODULE}.check_tracking_bom_is_draft", side_effect=draft_error
+				f"{PMO_MODULE}.check_pmo_piece_not_made", side_effect=draft_error
 			) as draft,
 		):
 			# Kept on the instance so a test can look at them after an exception.
@@ -265,7 +265,7 @@ class TestTypedRequestBuilder(UnitTestCase):
 		self.refuse.assert_called_once_with(PMO_NAME, ANY)
 		doc.make_material_requests.assert_not_called()
 
-	def test_submitted_tracking_bom_is_refused(self):
+	def test_made_piece_is_refused(self):
 		doc = _fake_pmo()
 
 		with self.assertRaises(frappe.ValidationError):
@@ -580,7 +580,7 @@ class TestTypedMaterialRequestDocument(UnitTestCase):
 			with (
 				patch(f"{PMO_MODULE}.frappe.get_precision", return_value=3),
 				patch(f"{PMO_MODULE}.refuse_while_blocked"),
-				patch(f"{PMO_MODULE}.check_tracking_bom_is_draft"),
+				patch(f"{PMO_MODULE}.check_pmo_piece_not_made"),
 			):
 				return create_material_request_for_raw_material_type(doc, "Metal")
 
@@ -614,7 +614,7 @@ class TestTypedMaterialRequestDocument(UnitTestCase):
 			with (
 				patch(f"{PMO_MODULE}.frappe.get_precision", return_value=3),
 				patch(f"{PMO_MODULE}.refuse_while_blocked"),
-				patch(f"{PMO_MODULE}.check_tracking_bom_is_draft"),
+				patch(f"{PMO_MODULE}.check_pmo_piece_not_made"),
 			):
 				return create_material_request_for_raw_material_type(doc, "Gemstone")
 
@@ -670,10 +670,8 @@ class TestTypedRequestOnSite(IntegrationTestCase):
 		super().setUp()
 		frappe.set_user("Administrator")
 		frappe.db.savepoint(self.SAVEPOINT)
-		if not tracking_bom_is_draft(self.pmo()):
-			self.skipTest(
-				"the PMO's Tracking BOM is submitted; the feature leaves it alone"
-			)
+		if not pmo_piece_not_made(self.pmo()):
+			self.skipTest("the PMO's piece is made; the feature leaves it alone")
 
 	def tearDown(self):
 		frappe.set_user("Administrator")
