@@ -38,7 +38,7 @@ def people_of(count):
 def _quantities(doc):
 	return [
 		(
-			cstr(row.item_code),
+			cstr(row.item_code) or cstr(row.get("manufacturing_work_order")),
 			flt(row.qty),
 			flt(row.gross_weight),
 			bool(flt(row.qty) or flt(row.gross_weight) or cint(row.counted)),
@@ -49,7 +49,12 @@ def _quantities(doc):
 
 def _counted_rows(doc):
 	return doc.get("daily_stock_reconciliation"), [
-		(row.item_code, flt(row.qty), flt(row.gross_weight), cint(row.counted))
+		(
+			row.item_code or row.get("manufacturing_work_order"),
+			flt(row.qty),
+			flt(row.gross_weight),
+			cint(row.counted),
+		)
 		for row in doc.get("items") or []
 	]
 
@@ -270,14 +275,18 @@ class PhysicalStockReconciliation(Document):
 		daily = frappe.db.get_value(
 			DAILY,
 			self.daily_stock_reconciliation,
-			["company", "warehouse", "department", "posting_date"],
+			["company", "warehouse", "department", "posting_date", "check_type"],
 			as_dict=True,
 		)
 		if not daily:
 			return
-		self.company, self.set_warehouse = daily.company, daily.warehouse
+		self.company = daily.company
 		self.department, self.posting_date = daily.department, daily.posting_date
 		self.purpose = self.purpose or "Stock Reconciliation"
+		self.flags.counts_work_orders = daily.check_type not in (None, "", "Items")
+		if self.flags.counts_work_orders:
+			return  # work orders are counted by department, whatever the warehouse
+		self.set_warehouse = daily.warehouse
 		covered = warehouses_of(daily.warehouse)
 		for row in self.get("items") or []:
 			# Of a parent, the row says which employee's warehouse was counted.
@@ -333,8 +342,19 @@ class PhysicalStockReconciliation(Document):
 			frappe.db.set_value(DAILY, daily, "physical_stock_reconciliation", None)
 
 	def set_daily_counts(self):
-		"""A row is counted when it has a quantity or a weight, or is ticked Counted (really zero)."""
+		"""A row is counted when it has a quantity or a weight, or is ticked Counted (really zero). A
+		work order in the count of a work order check was scanned, so it was found."""
 		if not self.get("daily_stock_reconciliation"):
+			return
+		if self.flags.counts_work_orders:
+			for row in self.items:
+				if row.item_code or flt(row.gross_weight) < 0:
+					frappe.throw(
+						_(
+							"Row #{0}: {1} checks work orders. Scan a work order, and enter its gross weight."
+						).format(row.idx, frappe.bold(self.daily_stock_reconciliation))
+					)
+				row.counted = 1
 			return
 		units = bulk_map("Item", [row.item_code for row in self.items], ["stock_uom"])
 		old = self.get_doc_before_save()
@@ -385,6 +405,11 @@ class PhysicalStockReconciliation(Document):
 		daily = frappe.get_doc(DAILY, self.daily_stock_reconciliation)
 		daily.check_permission("read")
 		self.set_daily_header()
+		if (
+			self.flags.counts_work_orders
+		):  # only what is scanned; what was scanned already stays
+			self.set("items", [r for r in self.items if r.manufacturing_work_order])
+			return
 		self.set("items", [])
 		for item_code in dict.fromkeys(row.item_code for row in daily.items):
 			self.append("items", {"item_code": item_code, "warehouse": daily.warehouse})
