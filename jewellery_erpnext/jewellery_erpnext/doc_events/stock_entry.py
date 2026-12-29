@@ -217,7 +217,9 @@ def before_validate(self, method):
 	# receipt. Link validation does not help -- it checks the target exists, not that the
 	# value was re-derived.
 	item_map = bulk_map(
-		"Item", [row.item_code for row in self.items], ["has_batch_no", "variant_of"]
+		"Item",
+		[row.item_code for row in self.items],
+		["has_batch_no", "variant_of", "item_group"],
 	)
 	has_batch_map = item_map
 
@@ -258,7 +260,11 @@ def before_validate(self, method):
 					)
 				)
 		# Re-derive from the Item rather than trusting the posted row -- see item_map above.
-		row.custom_variant_of = (item_map.get(row.item_code) or {}).get("variant_of")
+		item_details = item_map.get(row.item_code) or {}
+		row.custom_variant_of = item_details.get("variant_of")
+		# Same for the item group: material_weights tells alloy from gold by it.
+		if item_details.get("item_group"):
+			row.item_group = item_details["item_group"]
 
 		if (
 			row.custom_variant_of in ["M", "F"]
