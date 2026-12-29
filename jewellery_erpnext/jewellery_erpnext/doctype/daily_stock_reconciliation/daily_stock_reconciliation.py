@@ -13,7 +13,7 @@ department may fetch is set in its master (``department_options``).
     Fetch Items from Warehouse   the system stock, batch-wise (``items``), of all or some items, as on
                                  the Stock Reconciliation
     Stock Comparison             item-wise. The physical side is typed or uploaded here, or comes from
-                                 an existing Physical Stock Reconciliation with Get Physical Recon
+                                 an existing Physical Stock Reconciliation with Get Physical Reconciliation
     Get Work Orders              the department's work orders and their gross weight (``work_orders``),
                                  counted in the same two ways
     mismatch_trail             why an item differs: work orders, entries, reservations, MOP Logs
@@ -58,6 +58,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stoc
 	pure_weight,
 	pure_weight_exact,
 	purity_items,
+	refuse_pending_transit,
 	truncate_pure_weight,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
@@ -72,6 +73,9 @@ from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation.p
 	match_qty_and_weight,
 	people_of,
 	people_text,
+)
+from jewellery_erpnext.jewellery_erpnext.stock_recon_window import (
+	validate_daily_check_within_window,
 )
 from jewellery_erpnext.utils import bulk_map
 
@@ -132,6 +136,7 @@ APPROVAL_FIELDS = (
 	"chief_approved_on",
 )
 MAX_MESSAGE_ITEMS = 20
+ANSWER_FIELDS = ("certainty", "reason", "explanation", "what_to_do")
 
 
 # ------------------------------------------------------------------------------------------------
@@ -487,6 +492,48 @@ def build_comparison(system_rows, physical, items, tolerances):
 	return out
 
 
+def summary_rows(rows, answers=None):
+	"""What does not match, for reading: above tolerance first, the biggest difference first. A work
+	order nobody found is listed when ERPNext says something about it. ``answers``: per item or work order,
+	the columns of ``mismatch_trail.answer``."""
+	out, answers = [], answers or {}
+	for row in rows:
+		work_order = row.get("manufacturing_work_order")
+		difference = flt(
+			row.get("difference_weight" if work_order else "difference_qty")
+		)
+		if (
+			difference
+			or row.get("status") == wo.NOT_IN_LIST
+			or (work_order and row.get("likely_reason"))
+		):
+			out.append(
+				{
+					"subject": work_order or row.item_code,
+					"difference": flt(difference, PRECISION),
+					"stock_uom": "Gram" if work_order else row.get("stock_uom"),
+					"status": row.status,
+					# A check saved before the columns existed has only the text.
+					**(
+						answers.get(work_order or row.item_code)
+						or {"explanation": row.get("likely_reason")}
+					),
+				}
+			)
+	return sorted(
+		out,
+		key=lambda r: (r["status"] not in NEEDS_APPROVAL, -abs(r["difference"])),
+	)
+
+
+def saved_answers(old):
+	"""The answers of the check as last saved, for a save that changes no difference."""
+	return {
+		row.subject: {field: row.get(field) for field in ANSWER_FIELDS}
+		for row in (old.get("mismatch_summary") if old else None) or []
+	}
+
+
 def tolerance_of(item_group, tolerances):
 	return abs(
 		flt(
@@ -588,6 +635,8 @@ class DailyStockReconciliation(Document):
 		self.set_department(saved)
 		self.validate_header()
 		self.check_allowed()
+		self.check_no_pending_transit()
+		validate_daily_check_within_window(self.department)
 		covered = warehouses_of(self.warehouse)
 		self.set("items", [row for row in self.items if row.warehouse in covered])
 		before = self.item_codes()
@@ -626,6 +675,8 @@ class DailyStockReconciliation(Document):
 		self.set_department(saved)
 		self.validate_header()
 		self.check_allowed()
+		self.check_no_pending_transit()
+		validate_daily_check_within_window(self.department)
 		self.drop_counts_of_another_header(saved)
 		self.set(
 			"work_orders",
@@ -710,6 +761,8 @@ class DailyStockReconciliation(Document):
 		if old and (self.docstatus == 1 or old.workflow_state not in (None, "", DRAFT)):
 			# Waiting for approval, or being submitted: only the state may change.
 			self.check_nothing_changed(old)
+			if self.docstatus == 1 or self.workflow_state not in (None, "", DRAFT):
+				self.check_no_pending_transit()  # Send Back stays possible
 			return
 		earlier = old or self.amended_original()
 		self.set_department(old)
@@ -717,6 +770,9 @@ class DailyStockReconciliation(Document):
 		self.validate_header()
 		if not earlier or self.header_changed(earlier):
 			self.check_allowed()
+		self.check_no_pending_transit()
+		if self.fetched_or_counted_since(old):
+			validate_daily_check_within_window(self.department)
 		self.validate_chosen_count()
 		for field in APPROVAL_FIELDS:
 			self.set(field, None)
@@ -747,11 +803,11 @@ class DailyStockReconciliation(Document):
 		if not any(row.counted for row in self.compared()):
 			frappe.throw(
 				_(
-					"Scan the work orders you find, or choose an existing Physical Stock Reconciliation and click Get Physical Recon."
+					"Scan the work orders you find, or choose an existing Physical Stock Reconciliation and click Get Physical Reconciliation."
 				)
 				if of_work_orders
 				else _(
-					"Enter Physical Qty in Stock Comparison, or choose an existing Physical Stock Reconciliation and click Get Physical Recon."
+					"Enter Physical Qty in Stock Comparison, or choose an existing Physical Stock Reconciliation and click Get Physical Reconciliation."
 				),
 				title=_("Nothing Counted"),
 			)
@@ -782,6 +838,25 @@ class DailyStockReconciliation(Document):
 	def on_update(self):
 		self.link_chosen_count()
 		self.notify_approvers()
+
+	def save_version(self):
+		"""Frappe sends the change history to everyone who may open the check, so the fields that need a
+		permission level (the reasons) are left out of it."""
+		docs = [doc for doc in (self, self._doc_before_save) if doc]
+		kept = [
+			(row, df, row.get(df.fieldname))
+			for doc in docs
+			for row in (doc, *doc.stock_comparison, *doc.work_orders)
+			for df in row.meta.get_high_permlevel_fields()
+			if row.get(df.fieldname)
+		]
+		try:
+			for row, df, _value in kept:
+				row.__dict__[df.fieldname] = [] if df.fieldtype == "Table" else None
+			super().save_version()
+		finally:
+			for row, df, value in kept:
+				row.__dict__[df.fieldname] = value
 
 	# --- header and system stock ----------------------------------------------------------------
 
@@ -911,10 +986,48 @@ class DailyStockReconciliation(Document):
 		if not allowed:
 			frappe.throw(
 				_(
-					"{0} is not allowed for {1}. It is allowed in the Department master, section Daily Stock Reconciliation."
+					"{0} is not allowed for {1}. It is allowed in the Department master, section Stock Reconciliation."
 				).format(frappe.bold(escape_html(what)), frappe.bold(self.department)),
 				title=_("Not Allowed for This Department"),
 			)
+
+	def check_no_pending_transit(self):
+		"""As on the Stock Reconciliation: neither the sender nor the receiver is checked while material
+		between them is not received."""
+		refuse_pending_transit(
+			{self.department} - {None, ""},
+			_(
+				"The daily stock check of {0} can't be done now: this material was sent to or from it and is not received yet. Receive it first."
+			).format(frappe.bold(self.department)),
+		)
+
+	def fetched_or_counted_since(self, old):
+		"""This save brings stock or a count, not only a remark or another state."""
+
+		def picture(doc):
+			return (
+				cstr(doc.department),
+				DailyStockReconciliation.header_values(doc),
+				_stock_key(doc.items),
+				cstr(doc.stock_fetched_on)[:19],
+				sorted(
+					(
+						cstr(r.get("item_code"))
+						or cstr(r.get("manufacturing_work_order")),
+						flt(r.get("physical_qty"), PRECISION),
+						flt(r.get("physical_weight"), PRECISION),
+						cint(r.get("counted")),
+					)
+					for r in [*doc.stock_comparison, *doc.work_orders]
+				),
+				cstr(doc.physical_stock_reconciliation),
+			)
+
+		return (
+			not old
+			or bool(self.flags.get_physical_recon)
+			or picture(self) != picture(old)
+		)
 
 	def header_changed(self, old):
 		return bool(
@@ -1163,7 +1276,7 @@ class DailyStockReconciliation(Document):
 			+ "<br><br>"
 			+ (
 				_(
-					"If one was not counted, untick Counted on its row there, then click Get Physical Recon."
+					"If one was not counted, untick Counted on its row there, then click Get Physical Reconciliation."
 				)
 				if count.docstatus == 0
 				else _("If one was not counted, choose another count.")
@@ -1240,7 +1353,7 @@ class DailyStockReconciliation(Document):
 
 	def physical_side(self, old):
 		"""``{item_code: totals}`` of what was counted. With a Physical Stock Reconciliation linked they
-		are read by Get Physical Recon only (``flags.get_physical_recon``) and any other save keeps the
+		are read by Get Physical Reconciliation only (``flags.get_physical_recon``) and any other save keeps the
 		figures already saved; without one they are what Stock Comparison says."""
 		if self.flags.get_physical_recon:
 			self.count_source = PHYSICAL
@@ -1270,7 +1383,7 @@ class DailyStockReconciliation(Document):
 			elif self.count_source == TYPED and kept:
 				frappe.msgprint(
 					_(
-						"Get Physical Recon will replace the figures entered in Stock Comparison with those of the count."
+						"Get Physical Reconciliation will replace the figures entered in Stock Comparison with those of the count."
 					),
 					indicator="orange",
 					alert=True,
@@ -1283,7 +1396,7 @@ class DailyStockReconciliation(Document):
 			if kept and old.name != self.name:
 				frappe.msgprint(
 					_(
-						"The figures of {0} came from a Physical Stock Reconciliation. Choose it again, then click Get Physical Recon."
+						"The figures of {0} came from a Physical Stock Reconciliation. Choose it again, then click Get Physical Reconciliation."
 					).format(frappe.bold(old.name)),
 					title=_("Choose the Count Again"),
 					indicator="orange",
@@ -1365,8 +1478,9 @@ class DailyStockReconciliation(Document):
 				r.manufacturing_work_order: r.likely_reason for r in old.work_orders
 			}
 			trail = old.mismatch_trail
+			self.flags.answers = saved_answers(old)
 		elif any(row.counted for row in rows):
-			reasons, trail = wo.find_reasons(self, rows)
+			reasons, trail, self.flags.answers = wo.find_reasons(self, rows)
 		else:
 			reasons, trail = {}, []
 		for row in rows:
@@ -1415,7 +1529,7 @@ class DailyStockReconciliation(Document):
 			or before
 			!= [(r.item_code, r.difference_qty) for r in rows if r.difference_qty]
 		):
-			reasons, trail = find_reasons(self, rows)
+			reasons, trail, self.flags.answers = find_reasons(self, rows)
 			self.set("mismatch_trail", trail)
 		else:
 			reasons = {
@@ -1423,6 +1537,7 @@ class DailyStockReconciliation(Document):
 				for row in (old.stock_comparison if old else [])
 			}
 			self.set("mismatch_trail", old.mismatch_trail if old else [])
+			self.flags.answers = saved_answers(old)
 		for row in rows:
 			row.likely_reason = (
 				reasons.get(row.item_code) if row.difference_qty else None
@@ -1481,20 +1596,23 @@ class DailyStockReconciliation(Document):
 		)
 
 	def tolerances(self):
-		fields = [
-			f
-			for f in {
-				*TOLERANCE_FIELDS.values(),
-				OTHER_TOLERANCE,
-				WORK_ORDER_TOLERANCE,
-			}
-			if frappe.db.has_column("Company", f)
-		]
-		return (
-			frappe.db.get_value("Company", self.company, fields, as_dict=True)
-			if fields
-			else None
-		) or {}
+		"""``{field: tolerance}``: the department's own, else (empty or 0) the Company's."""
+		names = {*TOLERANCE_FIELDS.values(), OTHER_TOLERANCE, WORK_ORDER_TOLERANCE}
+
+		def of(doctype, name):
+			fields = [f for f in names if frappe.db.has_column(doctype, f)]
+			found = (
+				name
+				and fields
+				and frappe.db.get_value(doctype, name, fields, as_dict=True)
+			)
+			return found or {}
+
+		own, company = of("Department", self.department), of("Company", self.company)
+		return {
+			field: flt(own.get(field), PRECISION) or flt(company.get(field), PRECISION)
+			for field in names
+		}
 
 	def check_count_is_current(self):
 		"""Refuse to submit figures that are not what the counts say now. Figures entered here have no
@@ -1514,7 +1632,7 @@ class DailyStockReconciliation(Document):
 		if rounded(self.saved_counts()) != rounded(self.counted_now()):
 			frappe.throw(
 				_(
-					"The Physical Stock Reconciliation changed after Get Physical Recon. Bring it back to Draft, click Get Physical Recon and check again."
+					"The Physical Stock Reconciliation changed after Get Physical Reconciliation. Bring it back to Draft, click Get Physical Reconciliation and check again."
 				),
 				title=_("Count Changed"),
 			)
@@ -1541,6 +1659,10 @@ class DailyStockReconciliation(Document):
 			counting_started and any(r.status in NEEDS_APPROVAL for r in rows)
 		)
 		self.mismatch_message = None
+		self.set(
+			"mismatch_summary",
+			summary_rows(rows, self.flags.answers) if counting_started else [],
+		)
 		if counting_started:
 			self.mismatch_message = (
 				self.build_work_order_message()
@@ -1830,10 +1952,4 @@ def get_physical_recon(name):
 		)
 	doc.flags.get_physical_recon = True
 	doc.save()
-	return {
-		"counts": counts,
-		"counted": any(row.counted for row in doc.compared()),
-		"message": doc.mismatch_message,
-		"approval_required": doc.approval_required,
-		"not_counted": doc.items_not_counted,
-	}
+	return {"counts": counts, "counted": any(row.counted for row in doc.compared())}

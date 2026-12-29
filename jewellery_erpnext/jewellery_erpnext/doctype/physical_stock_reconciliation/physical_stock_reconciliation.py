@@ -115,10 +115,11 @@ class PhysicalStockReconciliation(Document):
 			LOCKED_CHILD_TABLES,
 			self.get("stock_reconcillation"),
 		)
-		if self.get("daily_stock_reconciliation"):
-			self.set_daily_header()
 
 	def validate(self):
+		self.set_department()
+		if self.get("daily_stock_reconciliation"):
+			self.set_daily_header()
 		self.validate_daily_link()
 		self.validate_stock_reconciliation_link()
 		self.set_stock_reconciliation_status()
@@ -264,10 +265,51 @@ class PhysicalStockReconciliation(Document):
 				else 0.0
 			)
 
+	def set_department(self):
+		"""A System Manager chooses the department. Everybody else counts for the department of their own
+		Employee record; a draft saved before keeps the one it has, whoever saves it. A count submitted
+		with its Stock Reconciliation is left alone."""
+		from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.daily_stock_reconciliation import (
+			chooses_department,
+			my_department,
+		)
+
+		if (
+			self.docstatus != 0
+			or self.flags.ignore_permissions
+			or chooses_department()
+			or frappe.session.user == "Administrator"
+		):
+			return
+		saved = (
+			None
+			if self.is_new()
+			else frappe.db.get_value(self.doctype, self.name, "department")
+		)
+		if saved and saved == self.department:
+			return
+		own = my_department()["department"]
+		if not own:
+			frappe.throw(
+				_(
+					"Your user has no active Employee record with a department, so you can't make a count. Ask HR to set it."
+				),
+				title=_("Department Missing"),
+			)
+		if self.department and self.department != own:
+			frappe.throw(
+				_("You can count only for your own department, {0}.").format(
+					frappe.bold(own)
+				),
+				title=_("Different Department"),
+			)
+		self.department = own
+
 	# --- counts for a Daily Stock Reconciliation --------------------------------------------------
 
 	def set_daily_header(self):
-		"""Company and warehouse are the daily check's own, whatever the form sent."""
+		"""Company, warehouse and date are the daily check's own, whatever the form sent. Its department
+		must be this count's: chosen by mistake, another department's check would get these figures."""
 		from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.mismatch_trail import (
 			warehouses_of,
 		)
@@ -280,8 +322,18 @@ class PhysicalStockReconciliation(Document):
 		)
 		if not daily:
 			return
-		self.company = daily.company
-		self.department, self.posting_date = daily.department, daily.posting_date
+		if not self.department:
+			self.department = daily.department
+		elif daily.department and daily.department != self.department:
+			frappe.throw(
+				_("{0} is a daily check of {1}, not of {2}. Choose one of {2}.").format(
+					frappe.bold(self.daily_stock_reconciliation),
+					frappe.bold(daily.department),
+					frappe.bold(self.department),
+				),
+				title=_("Different Department"),
+			)
+		self.company, self.posting_date = daily.company, daily.posting_date
 		self.purpose = self.purpose or "Stock Reconciliation"
 		self.flags.counts_work_orders = daily.check_type not in (None, "", "Items")
 		if self.flags.counts_work_orders:
@@ -399,29 +451,14 @@ class PhysicalStockReconciliation(Document):
 		self.counted_by = people_text(people)
 
 	@frappe.whitelist()
-	def fetch_daily_stock_items(self):
-		"""One row per item of the linked Daily Stock Reconciliation, to be counted. The system
-		quantity is not shown, so the count is what the scale says."""
+	def fetch_daily_stock_header(self):
+		"""Company, warehouse and date of the linked Daily Stock Reconciliation. What is counted is added
+		or scanned by hand; rows already here stay."""
 		daily = frappe.get_doc(DAILY, self.daily_stock_reconciliation)
 		daily.check_permission("read")
 		self.set_daily_header()
-		if (
-			self.flags.counts_work_orders
-		):  # only what is scanned; what was scanned already stays
+		if self.flags.counts_work_orders:  # only what is scanned
 			self.set("items", [r for r in self.items if r.manufacturing_work_order])
-			return
-		self.set("items", [])
-		for item_code in dict.fromkeys(row.item_code for row in daily.items):
-			self.append("items", {"item_code": item_code, "warehouse": daily.warehouse})
-		details = bulk_map(
-			"Item", [row.item_code for row in self.items], ["item_name", "item_group"]
-		)
-		for row in self.items:
-			item = details.get(row.item_code) or {}
-			row.item_name, row.item_group = (
-				item.get("item_name"),
-				item.get("item_group"),
-			)
 
 	@frappe.whitelist()
 	def fetch_previous_child_stock_reconcilation(self):

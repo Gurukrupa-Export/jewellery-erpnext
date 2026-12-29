@@ -22,13 +22,39 @@ const DSR_STATUS_COLOURS = {
 	"Not Weighed": "orange",
 	"Not in List": "red",
 };
+const DSR_CERTAINTY_COLOURS = {
+	Likely: "green",
+	Possible: "blue",
+	"Partly Explained": "orange",
+	"Not Explained": "red",
+};
 
-// The grid gives every row one fixed height; here a row grows to show its whole Likely Reason.
-const DSR_ROW = `.frappe-control:is([data-fieldname="stock_comparison"], [data-fieldname="work_orders"]) .grid-body .grid-row:not(.grid-row-open) .data-row`;
+// "Why the Stock Does Not Match" (dsr_show_reasons).
 const DSR_STYLE = `
-	${DSR_ROW}, ${DSR_ROW} > .col { height: auto !important; min-height: 43px; max-height: none; }
-	${DSR_ROW} [data-fieldname="likely_reason"] .static-area { white-space: normal; }
+	.dsr-why { color: var(--text-color); font-size: var(--text-base); }
+	.dsr-why .dsr-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; }
+	.dsr-why .dsr-tile, .dsr-why .dsr-card { border: 1px solid var(--border-color); border-radius: var(--border-radius-md); }
+	.dsr-why .dsr-tile { padding: 8px 12px; }
+	.dsr-why .dsr-number { font-size: var(--text-xl); font-weight: 600; }
+	.dsr-why .dsr-small { color: var(--text-muted); font-size: var(--text-sm); }
+	.dsr-why .dsr-card { margin-top: 12px; }
+	.dsr-why .dsr-pager { display: flex; justify-content: center; align-items: center; gap: 8px; }
+	.dsr-why summary { cursor: pointer; }
+	.dsr-why .dsr-card > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 10px 14px; background: var(--subtle-fg); border-radius: inherit; }
+	.dsr-why .dsr-difference { margin-left: auto; font-weight: 600; white-space: nowrap; }
+	.dsr-why .dsr-body { padding: 4px 14px 12px; }
+	.dsr-why .dsr-part { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 12px; padding: 8px 0; }
+	.dsr-why .dsr-part + .dsr-part { border-top: 1px solid var(--border-color); }
+	.dsr-why .dsr-part > :last-child { overflow-wrap: anywhere; }
+	.dsr-why .dsr-evidence { border-left: 3px solid var(--border-color); padding: 2px 0 2px 10px; margin-bottom: 10px; }
+	.dsr-why .dsr-evidence.dsr-fits { border-left-color: var(--green-500); }
+	.dsr-why .dsr-fact { display: inline-block; margin-right: 12px; }
+	.dsr-why a { text-decoration: underline; }
+	.dsr-why .text-success, .dsr-why .text-danger { font-weight: 600; }
+	@media (max-width: 767px) { .dsr-why .dsr-part { grid-template-columns: 1fr; gap: 2px; } }
 `;
+// Items per page.
+const DSR_CARDS = 10;
 
 frappe.ui.form.on("Daily Stock Reconciliation", {
 	setup(frm) {
@@ -65,7 +91,11 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 	},
 
 	refresh(frm) {
-		dsr_set_formatters();
+		// A reload, a save or reopening from the list replaces the docfields: draw the colours again.
+		if (dsr_set_formatters()) {
+			frm.refresh_fields(["stock_comparison", "work_orders"]);
+		}
+		dsr_show_reasons(frm);
 		frm._dsr_department = frm.doc.department;
 		frm._dsr_weighed = new Set();
 		frm.set_df_property("physical_stock_reconciliation", "only_select", 1);
@@ -129,7 +159,7 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 			name: frm.doc.name,
 		});
 		await frm.reload_doc();
-		dsr_show_result(result);
+		dsr_say_result(result);
 	},
 });
 
@@ -191,6 +221,7 @@ async function dsr_scan_work_order(frm) {
 			return;
 		}
 		await frappe.model.set_value(row.doctype, row.name, "counted", 1);
+		dsr_go_to_row(frm, row);
 		frappe.show_alert({
 			message: __("{0} found. System gross weight {1} g.", [
 				name,
@@ -212,8 +243,16 @@ async function dsr_scan_work_order(frm) {
 		status: "Not in List",
 	});
 	frm.refresh_field("work_orders");
+	dsr_go_to_row(frm, row);
 	frm.dirty();
 	frappe.show_alert({ message: __("{0} is not in the list. It was added.", [name]), indicator: "orange" });
+}
+
+// Show the page of the table the work order is on, ready for its weight.
+function dsr_go_to_row(frm, row) {
+	const pages = frm.fields_dict.work_orders.grid.grid_pagination;
+	const page = Math.ceil(row.idx / pages.page_length);
+	if (page !== cint(pages.page_index)) pages.go_to_page(page);
 }
 
 function dsr_of_work_orders(frm) {
@@ -297,7 +336,7 @@ async function dsr_set_fetch_buttons(frm) {
 	if (nothing) {
 		frm.set_intro(
 			__(
-				"Nothing is set for {0}. What it may fetch is ticked in the Department master, section Daily Stock Reconciliation.",
+				"Nothing is set for {0}. What it may fetch is ticked in the Department master, section Stock Reconciliation.",
 				[department.bold()]
 			),
 			"orange"
@@ -574,39 +613,24 @@ function dsr_clear_stock(frm) {
 	dsr_set_tables(frm);
 }
 
-function dsr_show_result({ counted, message, approval_required, not_counted }) {
-	if (!counted) {
-		frappe.msgprint({
-			title: __("Nothing Counted Yet"),
-			message: __("The Physical Stock Reconciliation has no counted quantity."),
-			indicator: "orange",
-		});
-		return;
-	}
-	const lines = (message || "").split("\n").map((line) => `<p>${frappe.utils.escape_html(line)}</p>`);
-	if (approval_required) {
-		lines.push(
-			`<p><b>${__(
-				"This is above tolerance. Fill Explanation for Approval, then use Send For Approval: it goes to the Chief of Production."
-			)}</b></p>`
-		);
-	}
-	frappe.msgprint({
-		title: approval_required
-			? __("Stock Does Not Match")
-			: not_counted
-			? __("Some Were Not Counted")
-			: __("Within Tolerance"),
-		message: lines.join(""),
-		indicator: approval_required ? "red" : not_counted ? "orange" : "green",
-		wide: true,
+function dsr_say_result({ counts, counted }) {
+	frappe.show_alert({
+		message: counted
+			? __("Counts fetched from {0}.", [counts.join(", ")])
+			: __("Nothing is counted yet in {0}.", [counts.join(", ")]),
+		indicator: counted ? "green" : "orange",
 	});
 }
 
+// Returns whether anything was (re)attached.
 function dsr_set_formatters() {
+	let attached = false;
 	const set = (doctype, fieldname, formatter) => {
 		const df = frappe.meta.docfield_map?.[doctype]?.[fieldname];
-		if (df) df.formatter = formatter;
+		if (!df || df.dsr_formatter) return;
+		df.formatter = formatter;
+		df.dsr_formatter = 1;
+		attached = true;
 	};
 	// Kept as text, not as links: a link here would stop the entry it names from being cancelled.
 	const open_as = (doctype) => (value, df, options, doc) => {
@@ -616,13 +640,7 @@ function dsr_set_formatters() {
 			: frappe.utils.escape_html(value || "");
 	};
 	["Daily Stock Comparison", "Daily Stock Work Order"].forEach((table) =>
-		set(table, "status", (value) =>
-			value
-				? `<span class="indicator-pill no-indicator-dot ${DSR_STATUS_COLOURS[value] || "gray"}">${__(
-						value
-				  )}</span>`
-				: ""
-		)
+		set(table, "status", dsr_pill(DSR_STATUS_COLOURS))
 	);
 	set("Daily Stock Work Order", "difference_weight", dsr_signed);
 	set("Daily Stock Work Order", "physical_weight", dsr_blank_until_counted);
@@ -631,14 +649,8 @@ function dsr_set_formatters() {
 	["difference_qty", "difference_weight"].forEach((field) =>
 		set("Daily Stock Comparison", field, dsr_signed)
 	);
-	set(
-		"Daily Stock Mismatch Trail",
-		"voucher_no",
-		open_as((doc) => doc?.voucher_type)
-	);
-	set("Daily Stock Mismatch Trail", "work_order", open_as("Manufacturing Work Order"));
-	set("Daily Stock Mismatch Trail", "batch_no", open_as("Batch"));
 	set("Daily Stock Comparison", "physical_qty", dsr_blank_until_counted);
+	return attached;
 }
 
 // Not counted is not zero: leave the physical side blank.
@@ -648,9 +660,242 @@ function dsr_blank_until_counted(value, df, options, doc) {
 		: frappe.form.formatters.Float(value, df, options, doc);
 }
 
+function dsr_pill(colours) {
+	return (value) =>
+		value
+			? `<span class="indicator-pill no-indicator-dot ${colours[value] || "gray"}">${__(value)}</span>`
+			: "";
+}
+
 function dsr_signed(value, df, options, doc) {
-	if (doc && !cint(doc.counted)) return DSR_BLANK;
+	if (doc && "counted" in doc && !cint(doc.counted)) return DSR_BLANK;
 	const text = frappe.form.formatters.Float(value, df, options, doc);
 	if (!flt(value)) return text;
 	return `<div class="${flt(value) > 0 ? "text-success" : "text-danger"}">${text}</div>`;
+}
+
+// "Why the Stock Does Not Match": the totals, then one card per item or work order with its reason, what
+// happened, what to do and the records behind it. Drawn from the hidden tables mismatch_summary and
+// mismatch_trail, which the server sends only to those who may read them.
+function dsr_show_reasons(frm) {
+	const field = frm.fields_dict.mismatch_view;
+	if (!field) return;
+	const answers = frm.doc.mismatch_summary || [];
+	const by_work_order = dsr_of_work_orders(frm);
+	const rows = (by_work_order ? frm.doc.work_orders : frm.doc.stock_comparison) || [];
+	const key = by_work_order ? "manufacturing_work_order" : "item_code";
+	const row_of = Object.fromEntries(rows.map((row) => [row[key], row]));
+	const evidence = {};
+	(frm.doc.mismatch_trail || []).forEach((line) => {
+		const name = by_work_order ? line.work_order : line.item_code;
+		(evidence[name] = evidence[name] || []).push(line);
+	});
+	const cards = answers.map((answer) =>
+		dsr_reason_card(answer, row_of[answer.subject], evidence[answer.subject] || [], by_work_order)
+	);
+	const nothing = `<div class="dsr-small mt-3">${__("Everything counted matches.")}</div>`;
+	const download = `<div class="text-right mt-3"><button type="button" class="btn btn-default btn-xs dsr-download">${__(
+		"Download"
+	)}</button></div>`;
+	field.$wrapper.html(
+		`<div class="dsr-why">${dsr_reason_totals(frm, rows, answers)}${
+			cards.length ? `<div class="dsr-cards"></div>${download}` : nothing
+		}</div>`
+	);
+	field.$wrapper.find(".dsr-download").on("click", () => dsr_download_reasons(frm, answers, evidence));
+	if (cards.length) dsr_show_cards(field.$wrapper, cards, 1);
+}
+
+function dsr_show_cards($wrapper, cards, page) {
+	const pages = Math.ceil(cards.length / DSR_CARDS);
+	const button = (to, icon, label, off) =>
+		`<button type="button" class="btn btn-default btn-xs" data-page="${to}" title="${label}" ${
+			off ? "disabled" : ""
+		}>${icon}</button>`;
+	const pager =
+		pages > 1
+			? `<div class="dsr-pager mt-3">
+				${button(1, __("First"), __("First"), page === 1)}
+				${button(page - 1, "&lsaquo;", __("Previous page"), page === 1)}
+				<span>${__("{0} of {1}", [page, pages])}</span>
+				${button(page + 1, "&rsaquo;", __("Next page"), page === pages)}
+				${button(pages, __("Last"), __("Last"), page === pages)}
+			</div>`
+			: "";
+	const start = (page - 1) * DSR_CARDS;
+	$wrapper.find(".dsr-cards").html(cards.slice(start, start + DSR_CARDS).join("") + pager);
+	$wrapper.find(".dsr-pager button").on("click", (e) => {
+		dsr_show_cards($wrapper, cards, cint(e.currentTarget.dataset.page));
+		$wrapper.find(".dsr-cards")[0].scrollIntoView({ block: "center" });
+	});
+}
+
+function dsr_text(value) {
+	return frappe.utils.escape_html(cstr(value)).replace(/\n/g, "<br>");
+}
+
+function dsr_number(value) {
+	return format_number(flt(value), null, 3);
+}
+
+function dsr_reason_totals(frm, rows, answers) {
+	const count = (test) => rows.filter(test).length;
+	const tile = (label, number, note = "") =>
+		`<div class="dsr-tile"><div class="dsr-small">${label}</div><div class="dsr-number">${number}</div><div class="dsr-small">${
+			note || "&nbsp;"
+		}</div></div>`;
+	const grams = (value) => `${dsr_number(value)} ${__("Gram")}`;
+	const side = (row) => flt(row.difference_qty) || flt(row.difference_weight);
+	const sure = Object.keys(DSR_CERTAINTY_COLOURS)
+		.map((label) => [label, answers.filter((answer) => answer.certainty === label).length])
+		.filter(([, number]) => number)
+		.map(
+			([label, number]) =>
+				`<span class="indicator-pill no-indicator-dot ${DSR_CERTAINTY_COLOURS[label]}">${number} ${__(
+					label
+				)}</span>`
+		);
+	return `<div class="dsr-tiles">
+		${tile(
+			__("Checked"),
+			count((row) => cint(row.counted)),
+			__("of {0}", [rows.length])
+		)}
+		${tile(
+			__("Matched"),
+			count((row) => row.status === "Matched")
+		)}
+		${tile(
+			__("Short"),
+			count((row) => cint(row.counted) && side(row) < 0),
+			grams(frm.doc.shortage_weight)
+		)}
+		${tile(
+			__("Excess"),
+			count((row) => cint(row.counted) && side(row) > 0),
+			grams(frm.doc.excess_weight)
+		)}
+		${tile(
+			__("Not Counted"),
+			count((row) => !cint(row.counted))
+		)}
+	</div>${sure.length ? `<div class="mt-3">${__("Reasons")}: ${sure.join(" ")}</div>` : ""}`;
+}
+
+function dsr_reason_card(answer, row, lines, by_work_order) {
+	const uom = dsr_text(__(answer.stock_uom || ""));
+	const difference = flt(answer.difference);
+	const link = frappe.utils.get_form_link(
+		by_work_order ? "Manufacturing Work Order" : "Item",
+		answer.subject,
+		true
+	);
+	const system = by_work_order ? row?.system_weight : row?.system_qty;
+	const physical = by_work_order ? row?.physical_weight : row?.physical_qty;
+	const part = (label, html) =>
+		html ? `<div class="dsr-part"><div class="dsr-small">${label}</div><div>${html}</div></div>` : "";
+	const fits = lines.filter((line) => line.match !== "Related");
+	const others = lines.filter((line) => line.match === "Related");
+	const other_records = others.length
+		? `<details><summary class="dsr-small">${__("Other records to look at ({0})", [
+				others.length,
+		  ])}</summary><div class="mt-2">${others.map(dsr_evidence).join("")}</div></details>`
+		: "";
+	const amounts = [
+		`${__("System")} <b>${dsr_number(system)}</b> ${uom}`,
+		cint(row?.counted) ? `${__("Physical")} <b>${dsr_number(physical)}</b> ${uom}` : __("Not Counted"),
+	].join(" &nbsp;·&nbsp; ");
+	return `<details class="dsr-card" open>
+		<summary>
+			<span>${link}</span>
+			${dsr_pill(DSR_STATUS_COLOURS)(answer.status)}
+			<span class="dsr-difference ${difference > 0 ? "text-success" : difference < 0 ? "text-danger" : ""}">${
+		difference > 0 ? "+" : ""
+	}${dsr_number(difference)} ${uom}</span>
+		</summary>
+		<div class="dsr-body">
+			${part(__("Quantity"), row ? amounts : "")}
+			${part(
+				__("Reason"),
+				answer.reason
+					? `<b>${dsr_text(answer.reason)}</b> ${dsr_pill(DSR_CERTAINTY_COLOURS)(answer.certainty)}`
+					: ""
+			)}
+			${part(__("What happened"), dsr_text(answer.explanation))}
+			${part(__("What to do"), dsr_text(answer.what_to_do))}
+			${part(__("Evidence"), fits.map(dsr_evidence).join("") + other_records)}
+		</div>
+	</details>`;
+}
+
+// One ERPNext record: what it is, how well it fits, its document, and where, when and by whom.
+function dsr_evidence(line) {
+	const fits = {
+		"Same Quantity": __("Same quantity as the difference"),
+		Part: __("Explains a part"),
+	}[line.match];
+	const open = (doctype, name) => (doctype && name ? frappe.utils.get_form_link(doctype, name, true) : "");
+	const fact = (label, html) =>
+		html ? `<span class="dsr-fact"><span class="dsr-small">${label}:</span> ${html}</span>` : "";
+	const facts = [
+		fact(__(line.voucher_type || "Document"), open(line.voucher_type, line.voucher_no)),
+		fact(__("Work Order"), open("Manufacturing Work Order", line.work_order)),
+		fact(__("Batch"), open("Batch", line.batch_no)),
+		fact(__("From"), dsr_text(line.from_warehouse)),
+		fact(__("To"), dsr_text(line.to_warehouse)),
+		fact(__("With"), dsr_text(line.with_whom)),
+		fact(__("Entered by"), dsr_text(line.done_by && frappe.user.full_name(line.done_by))),
+		fact(__("On"), line.happened_on && frappe.datetime.str_to_user(line.happened_on)),
+	].filter(Boolean);
+	return `<div class="dsr-evidence ${fits ? "dsr-fits" : ""}">
+		<div><b>${dsr_text(__(line.source || ""))}</b> · ${dsr_number(line.qty)} ${dsr_text(
+		__(line.stock_uom || "")
+	)}${fits ? ` · <span class="text-success">${fits}</span>` : ""}</div>
+		<div>${facts.join(" ")}</div>
+	</div>`;
+}
+
+function dsr_download_reasons(frm, answers, evidence) {
+	const columns = [
+		["source", __("Evidence")],
+		["match", __("Match")],
+		["qty", __("Quantity")],
+		["voucher_type", __("Document Type")],
+		["voucher_no", __("Document")],
+		["work_order", __("Work Order")],
+		["batch_no", __("Batch")],
+		["from_warehouse", __("From")],
+		["to_warehouse", __("To")],
+		["with_whom", __("With")],
+		["done_by", __("Entered by")],
+		["happened_on", __("On")],
+	];
+	const fields = [
+		"subject",
+		"difference",
+		"stock_uom",
+		"status",
+		"certainty",
+		"reason",
+		"explanation",
+		"what_to_do",
+	];
+	const heads = [
+		"Item / Work Order",
+		"Difference",
+		"UOM",
+		"Status",
+		"How Sure",
+		"Reason",
+		"What Happened",
+		"What to Do",
+	];
+	const data = [[...heads.map((label) => __(label)), ...columns.map(([, label]) => label)]];
+	answers.forEach((answer) => {
+		const lines = evidence[answer.subject]?.length ? evidence[answer.subject] : [{}];
+		lines.forEach((line) =>
+			data.push([...fields.map((f) => answer[f] ?? ""), ...columns.map(([f]) => line[f] ?? "")])
+		);
+	});
+	frappe.tools.downloadify(data, null, `${frm.doc.name} ${__("Why the Stock Does Not Match")}`);
 }

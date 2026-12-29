@@ -15,10 +15,24 @@ figures are the gross weight in gram.
 
 import frappe
 from frappe import _
-from frappe.utils import add_to_date, cint, cstr, escape_html, flt, now_datetime
+from frappe.utils import (
+	add_to_date,
+	cint,
+	cstr,
+	escape_html,
+	flt,
+	format_datetime,
+	now_datetime,
+)
 
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
 	PRECISION,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.mismatch_trail import (
+	LIKELY_LABEL,
+	NOT_EXPLAINED_LABEL,
+	POSSIBLE_LABEL,
+	in_one_text,
 )
 from jewellery_erpnext.utils import bulk_map
 
@@ -259,18 +273,22 @@ def differs(row):
 
 
 def find_reasons(doc, rows):
-	"""``({work order: likely reason}, [trail rows])`` of the rows that do not match or were not found."""
+	"""``({work order: likely reason}, [trail rows], {work order: answer})`` of the rows that do not match
+	or were not found."""
 	rows = [row for row in rows if differs(row) or not row.counted]
 	names = [row.manufacturing_work_order for row in rows]
 	places, drafts = places_of(names), draft_irs(names)
 	moves = same_weight_moves(
 		{r.manufacturing_work_order: r.difference_weight for r in rows if r.in_list}
 	)
-	reasons, trail = {}, []
+	reasons, trail, answers = {}, [], {}
 	for row in rows:
 		name = row.manufacturing_work_order
-		place, lines = places.get(name), [*drafts.get(name, []), *moves.get(name, [])]
-		reasons[name] = " ".join(_reasons(doc, row, place, lines)) or None
+		lines = [*drafts.get(name, []), *moves.get(name, [])]
+		found = answer(doc, row, places.get(name), lines)
+		if found:
+			answers[name] = found
+			reasons[name] = in_one_text(found)
 		for line in lines:
 			trail.append(
 				{
@@ -280,29 +298,88 @@ def find_reasons(doc, rows):
 					"stock_uom": "Gram",
 				}
 			)
-	return reasons, trail
+	return reasons, trail, answers
 
 
-def _reasons(doc, row, place, lines):
-	out = []
+def answer(doc, row, place, lines):
+	"""Why one work order differs, in the columns of "Why the Stock Does Not Match" (see
+	``mismatch_trail.answer``). None when nobody found it and ERPNext has nothing to say about it."""
+	found = []  # (certainty, reason, explanation, what to do)
+
+	def weighs_as_found():
+		return bool(place and row.counted) and flt(
+			place.system_weight, PRECISION
+		) == flt(row.physical_weight, PRECISION)
+
 	if not row.in_list:
-		out.append(_("ERPNext has it {0}.").format(describe_place(place)))
+		found.append(
+			(
+				LIKELY_LABEL,
+				_("Not in this list"),
+				_("ERPNext has it {0}.").format(describe_place(place)),
+				_(
+					"Ask why it is lying here. If it is right, its Issue or Receive is missing."
+				),
+			)
+		)
 	elif left_the_list(doc, row, place):
-		out.append(
-			_("Moved after the list was taken: now {0}.").format(describe_place(place))
+		found.append(
+			(
+				LIKELY_LABEL
+				if weighs_as_found() or not row.counted
+				else POSSIBLE_LABEL,
+				_("Moved after the list was taken"),
+				_("Moved after the list was taken: now {0}.").format(
+					describe_place(place)
+				),
+				_("Get the work orders again."),
+			)
 		)
 	elif differs(row) and flt(place.system_weight, PRECISION) != flt(
 		row.system_weight, PRECISION
 	):
-		out.append(
-			_("Its ERPNext weight changed after the list was taken: now {0} g.").format(
-				f"{place.system_weight:.{PRECISION}f}"
+		found.append(
+			(
+				LIKELY_LABEL if weighs_as_found() else POSSIBLE_LABEL,
+				_("Weight changed after the list was taken"),
+				_(
+					"Its ERPNext weight changed after the list was taken: now {0} g, found {1} g."
+				).format(
+					f"{place.system_weight:.{PRECISION}f}",
+					f"{flt(row.physical_weight):.{PRECISION}f}",
+				),
+				_("Get the work orders again."),
 			)
 		)
-	out += [line["explanation"] for line in lines]
-	if not out and differs(row):
-		out.append(_("No ERPNext record explains this. Weigh it again."))
-	return out
+	for line in lines:
+		draft = line["source"] == DRAFT_IR
+		found.append(
+			(
+				POSSIBLE_LABEL,
+				_(line["source"]),
+				line["explanation"],
+				_("Submit this document if the job was handed over, or delete it.")
+				if draft
+				else _("Open the document and check the weight that was entered."),
+			)
+		)
+	if not found:
+		if not differs(row):
+			return None
+		found.append(
+			(
+				NOT_EXPLAINED_LABEL,
+				_("No record found"),
+				_("No ERPNext record explains this."),
+				_("Weigh it again."),
+			)
+		)
+	return {
+		"certainty": found[0][0],
+		"reason": ", ".join(dict.fromkeys(f[1] for f in found)),
+		"explanation": "\n".join(f[2] for f in found),
+		"what_to_do": " ".join(dict.fromkeys(f[3] for f in found)),
+	}
 
 
 def left_the_list(doc, row, place):
@@ -331,6 +408,10 @@ def describe_place(place):
 	return (
 		text + " " + _("with {0}").format(place.with_whom) if place.with_whom else text
 	)
+
+
+def _person(user):
+	return frappe.get_cached_value("User", user, "full_name") or user
 
 
 def draft_irs(work_orders):
@@ -368,8 +449,15 @@ def draft_irs(work_orders):
 					"voucher_no": draft.name,
 					"done_by": draft.owner,
 					"happened_on": draft.creation,
-					"explanation": _("{0} {1} ({2}) is still in Draft.").format(
-						_(doctype), draft.name, _(draft.type or "")
+					"explanation": _(
+						"{0} {1} ({2}) is still in Draft: made by {3} on {4}, {5} g."
+					).format(
+						_(doctype),
+						draft.name,
+						_(draft.type or ""),
+						_person(draft.owner),
+						format_datetime(draft.creation, "dd-MM-yyyy HH:mm"),
+						f"{flt(draft.gross_wt):.{PRECISION}f}",
 					),
 				}
 			)
@@ -424,8 +512,14 @@ def same_weight_moves(differences):
 				"to_warehouse": log.to_warehouse,
 				"done_by": log.owner,
 				"happened_on": log.creation,
-				"explanation": _("Possible: {0} {1} moved exactly {2} g.").format(
-					_(log.voucher_type or ""), log.voucher_no, f"{moved:.{PRECISION}f}"
+				"explanation": _(
+					"{0} {1} moved exactly {2} g: entered by {3} on {4}."
+				).format(
+					_(log.voucher_type or ""),
+					log.voucher_no,
+					f"{moved:.{PRECISION}f}",
+					_person(log.owner),
+					format_datetime(log.creation, "dd-MM-yyyy HH:mm"),
 				),
 			}
 		]

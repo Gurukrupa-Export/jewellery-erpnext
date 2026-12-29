@@ -45,6 +45,8 @@
   "purity_difference_section",
   "purity_difference",
   "mismatch_section",
+  "mismatch_view",
+  "mismatch_summary",
   "mismatch_message",
   "mismatch_trail",
   "approval_section",
@@ -168,7 +170,8 @@
    "fieldname": "items_section",
    "fieldtype": "Section Break",
    "label": "Items",
-   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\""
+   "depends_on": "eval:!doc.check_type || doc.check_type == \"Items\"",
+   "collapsible": 1
   },
   {
    "allow_bulk_edit": 1,
@@ -202,7 +205,7 @@
    "label": "Stock Comparison"
   },
   {
-   "description": "Optional: an existing count of this warehouse and date. Choose it, then click Get Physical Recon.",
+   "description": "Optional: an existing count of this warehouse and date. Choose it, then click Get Physical Reconciliation.",
    "fieldname": "physical_stock_reconciliation",
    "fieldtype": "Link",
    "label": "Physical Stock Reconciliation",
@@ -213,7 +216,7 @@
    "depends_on": "eval:doc.docstatus==0 && !doc.__islocal",
    "fieldname": "get_physical_recon",
    "fieldtype": "Button",
-   "label": "Get Physical Recon"
+   "label": "Get Physical Reconciliation"
   },
   {
    "fieldname": "column_break_count",
@@ -335,27 +338,47 @@
    "read_only": 1
   },
   {
-   "depends_on": "eval:doc.mismatch_message || doc.approval_required",
+   "depends_on": "eval:doc.mismatch_message || (doc.mismatch_summary || []).length",
    "fieldname": "mismatch_section",
    "fieldtype": "Section Break",
-   "label": "Why the Stock Does Not Match"
+   "label": "Why the Stock Does Not Match",
+   "permlevel": 1
+  },
+  {
+   "fieldname": "mismatch_view",
+   "fieldtype": "HTML",
+   "label": "Why the Stock Does Not Match",
+   "permlevel": 1
+  },
+  {
+   "fieldname": "mismatch_summary",
+   "fieldtype": "Table",
+   "label": "Summary",
+   "no_copy": 1,
+   "options": "Daily Stock Mismatch Summary",
+   "permlevel": 1,
+   "read_only": 1,
+   "hidden": 1
   },
   {
    "fieldname": "mismatch_message",
    "fieldtype": "Text",
    "label": "Summary",
    "no_copy": 1,
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1,
+   "depends_on": "eval:false"
   },
   {
    "allow_bulk_edit": 1,
-   "depends_on": "eval:(doc.mismatch_trail || []).length",
    "fieldname": "mismatch_trail",
    "fieldtype": "Table",
    "label": "Where It Went or Came From",
    "no_copy": 1,
    "options": "Daily Stock Mismatch Trail",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1,
+   "hidden": 1
   },
   {
    "depends_on": "eval:doc.approval_required",
@@ -426,7 +449,7 @@
  "grid_page_length": 50,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-29 16:00:00.000000",
+ "modified": "2026-12-29 20:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Reconciliation",
@@ -454,6 +477,24 @@
    "role": "Chief of Production",
    "submit": 1,
    "write": 1
+  },
+  {
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager"
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "System Manager"
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
+   "role": "Chief of Production"
   }
  ],
  "row_format": "Dynamic",
