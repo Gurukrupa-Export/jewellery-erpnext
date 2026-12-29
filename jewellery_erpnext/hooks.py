@@ -283,7 +283,10 @@ doc_events = {
 			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.on_cancel",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.serial_reference.clear_serial_reference",
 		],
-		"on_trash": "jewellery_erpnext.jewellery_erpnext.doc_events.serial_reference.clear_serial_reference",
+		"on_trash": [
+			"jewellery_erpnext.jewellery_erpnext.doc_events.serial_reference.clear_serial_reference",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.release_boms_on_delete",
+		],
 		"on_update_after_submit": "jewellery_erpnext.jewellery_erpnext.customization.sales_order.sales_order.on_update_after_submit",
 	},
 	"BOM": {
