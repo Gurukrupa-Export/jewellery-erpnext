@@ -232,7 +232,7 @@
   },
   {
    "depends_on": "eval:doc.counted_by",
-   "description": "They cannot approve this check.",
+   "description": "Everyone who entered or changed a quantity.",
    "fieldname": "counted_by",
    "fieldtype": "Small Text",
    "label": "Physical Qty Entered By",
@@ -294,7 +294,7 @@
    "fieldname": "excess_weight",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Total Excess (g)",
+   "label": "Total Positive (g)",
    "no_copy": 1,
    "precision": "3",
    "read_only": 1
@@ -307,7 +307,7 @@
    "fieldname": "shortage_weight",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Total Shortage (g)",
+   "label": "Total Negative (g)",
    "no_copy": 1,
    "precision": "3",
    "read_only": 1
@@ -449,7 +449,7 @@
  "grid_page_length": 50,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-29 20:00:00.000000",
+ "modified": "2026-12-29 22:30:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Reconciliation",
