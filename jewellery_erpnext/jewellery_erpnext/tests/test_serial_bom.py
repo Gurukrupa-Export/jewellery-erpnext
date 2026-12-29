@@ -7,6 +7,7 @@ BOM from the serial itself (``utils.get_serial_bom``) in ``after_insert``. DB-fr
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import frappe
 from frappe.tests import IntegrationTestCase
 
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order import (
@@ -29,9 +30,15 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 			db_set=lambda field, value: written.__setitem__(field, value),
 		)
 		mock_db = MagicMock()
-		mock_db.exists.return_value = tagged_bom
 		mock_db.get_value.return_value = serial_custom_bom
-		with patch(f"{PMO_MOD}.frappe.db", mock_db):
+		tagged = (
+			[frappe._dict(name=tagged_bom, custom_creation_doctype=None)]
+			if tagged_bom
+			else []
+		)
+		with patch(f"{PMO_MOD}.frappe.db", mock_db), patch(
+			f"{PMO_MOD}.frappe.get_all", return_value=tagged
+		):
 			ParentManufacturingOrder.after_insert(fake)
 		return written
 
@@ -67,26 +74,35 @@ class TestPMOAfterInsertSerialIdBom(IntegrationTestCase):
 class TestGetSerialBom(IntegrationTestCase):
 	"""utils.get_serial_bom: the serial's own BOM, never a Template that shares its tag."""
 
-	def _bom(self, custom_bom_no, tagged):
+	def _bom(self, custom_bom_no, *tagged):
 		mock_db = MagicMock()
 		mock_db.get_value.return_value = custom_bom_no
-		mock_db.exists.return_value = tagged
-		with patch("jewellery_erpnext.utils.frappe.db", mock_db):
-			return get_serial_bom("SN-1"), mock_db
+		rows = [frappe._dict(name=n, custom_creation_doctype=c) for n, c in tagged]
+		with patch("jewellery_erpnext.utils.frappe.db", mock_db), patch(
+			"jewellery_erpnext.utils.frappe.get_all", return_value=rows
+		) as get_all:
+			return get_serial_bom("SN-1"), get_all
 
 	def test_the_serials_own_bom_no_is_used(self):
-		self.assertEqual(self._bom("BOM-AS-BUILT", "BOM-TAGGED")[0], "BOM-AS-BUILT")
+		bom, _get_all = self._bom("BOM-AS-BUILT", ("BOM-TAGGED", None))
+		self.assertEqual(bom, "BOM-AS-BUILT")
 
 	def test_a_tagged_bom_is_the_fallback(self):
-		self.assertEqual(self._bom(None, "BOM-TAGGED")[0], "BOM-TAGGED")
+		self.assertEqual(self._bom(None, ("BOM-TAGGED", None))[0], "BOM-TAGGED")
+
+	def test_a_sales_orders_copy_is_skipped(self):
+		bom, _get_all = self._bom(
+			None, ("BOM-SO-COPY", "Sales Order"), ("BOM-TAGGED", "")
+		)
+		self.assertEqual(bom, "BOM-TAGGED")
 
 	def test_only_a_submitted_finish_goods_bom_counts_as_tagged(self):
-		_bom, db = self._bom(None, "BOM-TAGGED")
+		_bom, get_all = self._bom(None, ("BOM-TAGGED", None))
 		self.assertEqual(
-			db.exists.call_args[0],
-			("BOM", {"tag_no": "SN-1", "bom_type": "Finish Goods", "docstatus": 1}),
+			get_all.call_args.kwargs["filters"],
+			{"tag_no": "SN-1", "bom_type": "Finish Goods", "docstatus": 1},
 		)
 
 	def test_no_serial_or_no_bom_gives_none(self):
 		self.assertIsNone(get_serial_bom(None))
-		self.assertIsNone(self._bom(None, None)[0])
+		self.assertIsNone(self._bom(None)[0])
