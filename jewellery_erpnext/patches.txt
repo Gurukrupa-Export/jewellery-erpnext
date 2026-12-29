@@ -161,5 +161,5 @@ jewellery_erpnext.patches.copy_issue_remarks_to_department_ir_receive #2026-12-2
 jewellery_erpnext.patches.create_daily_stock_reconciliation_workflow #2026-12-28 Daily Stock Reconciliation: the Chief of Production approves a difference above tolerance
 jewellery_erpnext.patches.add_daily_stock_tolerance_fields #2026-12-29 Company: Daily Stock Reconciliation Tolerance, with one for the gross weight of work orders
 jewellery_erpnext.patches.set_daily_stock_scope #2026-12-29 Daily Stock Reconciliation: earlier checks marked All Items, warehouse on their rows
-jewellery_erpnext.patches.add_department_daily_stock_options #2026-12-29 Department: what it may fetch in a Daily Stock Reconciliation
+jewellery_erpnext.patches.add_department_daily_stock_options #2026-12-29 (2) Department: time window, daily check options and own tolerances under one heading
 jewellery_erpnext.patches.ensure_read_path_indexes

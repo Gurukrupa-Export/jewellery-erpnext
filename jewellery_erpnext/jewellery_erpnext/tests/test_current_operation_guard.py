@@ -69,9 +69,6 @@ from jewellery_erpnext.jewellery_erpnext.doc_events import (
 	current_operation_guard,
 	draft_stock_entry_guard,
 )
-from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
-	receive_naming,
-)
 from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard import (
 	EIR_OPERATION_MWO_COLUMN,
 	EIR_OPERATION_TABLE,
@@ -82,6 +79,9 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.current_operation_guard impo
 	OutstandingDraftError,
 	StaleOperationError,
 	is_open_operation,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.employee_ir.doc_events import (
+	receive_naming,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.mop_log.mop_log import (
 	resolve_employee_ir_issue_voucher_for_receive,
@@ -3088,8 +3088,7 @@ class TestStockFreezeRefusesBeforeLocks(_GuardHarness):
 	def test_an_open_reconciliation_window_is_refused_before_any_lock_too(self):
 		w = self.world
 		mwo, _ = fx.make_work_order(w, "MM")
-		fx.issue(w, mwo, employee="MM1")
-		draft = fx.receive(w, mwo, employee="MM1", submit=False)
+		draft = fx.insert_ir(fx.department_ir(w, "Issue", [mwo], current="MM", to="PP"))
 		self._frozen(
 			fx.submit_ir,
 			draft,

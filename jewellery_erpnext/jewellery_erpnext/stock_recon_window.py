@@ -5,18 +5,20 @@ Each Department carries a daily window on two custom Time fields:
 (installed by ``patches.add_department_stock_recon_window_fields``). While a
 department's window is OPEN:
 
-  * Stock Reconciliation for that department is ALLOWED -- and only then.
-  * every OTHER stock-movement transaction touching that department is BLOCKED.
+  * Stock Reconciliation for that department is ALLOWED -- and only then. The same for fetching and
+    counting in a Daily Stock Reconciliation (``validate_daily_check_within_window``).
+  * every stock movement between that department and ANOTHER one is BLOCKED (``_departments_crossed``).
+    Work inside the department goes on: Employee IR, issue to a work order, moves between its own
+    warehouses.
 
 Once ``to_time`` passes the window closes on its own (it is a pure clock check,
 so nothing has to be released), and stock movement is allowed again.
 
-Department scoping (strictest): a transaction is mapped to the departments it
-touches -- direct Department link fields plus the departments of every source /
-target warehouse on the header and item rows (``Warehouse.department``). If ANY
-touched department's window is open, movement is blocked; a reconciliation is
-allowed only if it is inside the window of every touched department that has one.
-A department with no window configured is unrestricted (feature inert for it).
+Department scoping: a reconciliation is mapped to every department it touches -- direct
+Department link fields plus the departments of every warehouse on the header and item rows
+(``Warehouse.department``) -- and is allowed only inside the window of each that has one.
+A department with no window configured (a time empty, or both the same, e.g. 00:00 and 00:00)
+is unrestricted (feature inert for it).
 
 GATED, default OFF: fires only when ``MOP Settings.enforce_stock_recon_window`` is
 checked, so it can be enabled / rolled back WITHOUT a code change and soaked on a
@@ -110,6 +112,57 @@ def _departments_touched(doc):
 	return departments
 
 
+def _departments_crossed(doc):
+	"""The Departments whose border a stock movement crosses; empty for work inside one department.
+
+	* Employee IR, and the Stock Entry / MOP Log it writes: inside the department.
+	* Department IR: a handover, so every department on it.
+	* Stock Entry, MOP Log: per row, two different departments, or a Transit warehouse (receiving from
+	  the department's own Transit is receiving what another one sent). Rows with one side only
+	  (a repack's inputs and outputs) are looked at together. A warehouse without a department is not
+	  another department.
+	"""
+	doctype = getattr(doc, "doctype", None)
+	if (
+		doctype == "Employee IR"
+		or getattr(doc, "employee_ir", None)
+		or (
+			doctype == "MOP Log" and getattr(doc, "voucher_type", None) == "Employee IR"
+		)
+	):
+		return set()
+	if doctype == "Department IR":
+		return _departments_touched(doc)
+
+	moves = [
+		(getattr(row, "s_warehouse", None), getattr(row, "t_warehouse", None))
+		for row in getattr(doc, "items", None) or []
+	] or [(getattr(doc, "from_warehouse", None), getattr(doc, "to_warehouse", None))]
+	names = {name for move in moves for name in move if name}
+	if not names:
+		return set()
+	warehouses = {
+		row["name"]: row
+		for row in frappe.db.get_all(
+			"Warehouse",
+			filters={"name": ["in", list(names)]},
+			fields=["name", "department", "warehouse_type"],
+		)
+	}
+
+	pairs = {move for move in moves if all(move)}
+	one_sided = {name for move in moves if not all(move) for name in move if name}
+	crossed = set()
+	for group in (*pairs, one_sided):
+		found = [warehouses[name] for name in group if name in warehouses]
+		departments = {row["department"] for row in found if row.get("department")}
+		if len(departments) > 1 or any(
+			row.get("warehouse_type") == "Transit" for row in found
+		):
+			crossed |= departments
+	return crossed
+
+
 def _time_in_window(now_t, from_t, to_t):
 	"""True when ``now_t`` falls inside [from_t, to_t], handling a window that
 	wraps past midnight (from_t > to_t, e.g. 22:00 -> 06:00)."""
@@ -130,29 +183,33 @@ def _department_window_status(department, now_t=None):
 	if not row:
 		return "no_window"
 	from_value, to_value = row.get(_FROM_FIELD), row.get(_TO_FIELD)
-	if not from_value or not to_value:
+	# 00:00 is a time (and a zero timedelta is falsy): only None and "" mean not set.
+	if from_value in (None, "") or to_value in (None, ""):
+		return "no_window"
+	from_t, to_t = get_time(from_value), get_time(to_value)
+	if from_t == to_t:
 		return "no_window"
 
 	now_t = now_t or now_datetime().time()
-	if _time_in_window(now_t, get_time(from_value), get_time(to_value)):
+	if _time_in_window(now_t, from_t, to_t):
 		return "open"
 	return "closed"
 
 
 def validate_stock_movement_allowed(doc, method=None):
 	"""doc-event hook -- block save/submit/cancel of a stock-movement transaction
-	while ANY department it touches is inside its reconciliation window."""
+	between departments while one of them is inside its reconciliation window."""
 	if not _enabled() or _bypassed():
 		return
 
 	open_departments = sorted(
-		d for d in _departments_touched(doc) if _department_window_status(d) == "open"
+		d for d in _departments_crossed(doc) if _department_window_status(d) == "open"
 	)
 	if open_departments:
 		frappe.throw(
 			_(
-				"Stock transactions are temporarily blocked for department(s) {0} "
-				"because a Stock Reconciliation window is currently in progress. "
+				"Stock transactions are temporarily blocked between department(s) {0} and other "
+				"departments because a Stock Reconciliation window is currently in progress. "
 				"Please try again once the reconciliation window has closed."
 			).format(", ".join(open_departments)),
 			title=_("Stock Reconciliation In Progress"),
@@ -175,5 +232,20 @@ def validate_reconciliation_within_window(doc, method=None):
 				"within the configured reconciliation time window. It is currently "
 				"outside that window."
 			).format(", ".join(blocked_departments)),
+			title=_("Outside Reconciliation Window"),
+		)
+
+
+def validate_daily_check_within_window(department):
+	"""Fetching and counting in a Daily Stock Reconciliation only while the department's window is open
+	(or none is set). Sending, approving and submitting it later is not held back."""
+	if not _enabled() or _bypassed():
+		return
+	if _department_window_status(department) == "closed":
+		frappe.throw(
+			_(
+				"The daily stock check of {0} can be fetched and counted only within its "
+				"reconciliation time, set in the Department master."
+			).format(frappe.bold(department)),
 			title=_("Outside Reconciliation Window"),
 		)

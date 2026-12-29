@@ -32,7 +32,8 @@
    "in_list_view": 1,
    "label": "Item Code",
    "options": "Item",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "columns": 3,
@@ -40,7 +41,8 @@
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "What Happened",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "columns": 2,
@@ -49,7 +51,8 @@
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Match",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "columns": 1,
@@ -58,14 +61,16 @@
    "in_list_view": 1,
    "label": "Quantity",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "fieldname": "stock_uom",
    "fieldtype": "Link",
    "label": "UOM",
    "options": "UOM",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "columns": 2,
@@ -73,7 +78,8 @@
    "fieldtype": "Datetime",
    "in_list_view": 1,
    "label": "When",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "fieldname": "column_break_where",
@@ -85,21 +91,24 @@
    "fieldtype": "Link",
    "label": "From Warehouse",
    "options": "Warehouse",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "fieldname": "to_warehouse",
    "fieldtype": "Link",
    "label": "To Warehouse",
    "options": "Warehouse",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "description": "The employee or supplier of the other warehouse.",
    "fieldname": "with_whom",
    "fieldtype": "Data",
    "label": "With Whom",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "columns": 2,
@@ -108,7 +117,8 @@
    "in_list_view": 1,
    "label": "Entered By",
    "options": "User",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "fieldname": "column_break_document",
@@ -119,7 +129,8 @@
    "fieldname": "voucher_type",
    "fieldtype": "Data",
    "label": "Document Type",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "columns": 2,
@@ -127,19 +138,22 @@
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Document",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "fieldname": "work_order",
    "fieldtype": "Data",
    "label": "Manufacturing Work Order",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "fieldname": "batch_no",
    "fieldtype": "Data",
    "label": "Batch No",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   },
   {
    "fieldname": "explanation_section",
@@ -150,13 +164,14 @@
    "fieldname": "explanation",
    "fieldtype": "Small Text",
    "label": "Explanation",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   }
  ],
- "grid_page_length": 100000,
+ "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-12-29 14:00:00.000000",
+ "modified": "2026-12-29 21:30:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Mismatch Trail",

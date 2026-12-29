@@ -122,7 +122,7 @@
    "fieldname": "difference_weight",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Diff. (g)",
+   "label": "Difference (g)",
    "precision": "3",
    "read_only": 1,
    "width": "75"
@@ -142,19 +142,18 @@
    "fieldtype": "Section Break"
   },
   {
-   "columns": 8,
    "description": "What the ERPNext records say about it. A lead to check, not a proof.",
    "fieldname": "likely_reason",
    "fieldtype": "Small Text",
-   "in_list_view": 1,
    "label": "Likely Reason",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   }
  ],
- "grid_page_length": 100000,
+ "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-12-29 16:00:00.000000",
+ "modified": "2026-12-29 21:30:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Work Order",
