@@ -631,13 +631,13 @@ class ParentManufacturingOrder(Document):
 	def onload(self):
 		# Jewellery Settings is readable by System Manager only, so the form cannot work
 		# out the Create Material Request role itself. A PMO on Hold or Closed, or one whose
-		# Tracking BOM is submitted, is refused by the server anyway, so the button is not
-		# offered for it.
+		# own piece is made (see pmo_piece_not_made), is refused by the server anyway, so
+		# the button is not offered for it.
 		self.set_onload(
 			"can_create_material_request",
 			self.docstatus == 1
 			and not pmo_blocking_state(self.name)
-			and tracking_bom_is_draft(self)
+			and pmo_piece_not_made(self)
 			and can_create_pmo_material_request(),
 		)
 
@@ -2002,24 +2002,55 @@ def check_pmo_material_request_role():
 		)
 
 
-def tracking_bom_is_draft(doc):
-	"""A submitted Tracking BOM means the finished item has been manufactured, so there is
-	nothing left to request; only a draft one can still change."""
-	return (
-		frappe.db.get_value("Tracking Bom", doc.custom_tracking_bom, "docstatus") == 0
-		if doc.custom_tracking_bom
-		else False
+def pmo_piece_not_made(doc):
+	"""True while Material Requests can still be raised for this PMO: it has a Tracking BOM
+	that is not cancelled, and its own piece has not been made.
+
+	One Tracking BOM serves every sibling PMO of a Manufacturing Plan row, and the first
+	sibling's Serial Number Creator submits it. So a submitted Tracking BOM only says that
+	some sibling's piece is made; whether this PMO's piece is made is told by a submitted
+	Serial Number Creator of its own. While the Tracking BOM is a draft no sibling has one,
+	so that lookup runs only once the Tracking BOM is submitted."""
+	if not doc.custom_tracking_bom:
+		return False
+	docstatus = frappe.db.get_value(
+		"Tracking Bom", doc.custom_tracking_bom, "docstatus"
+	)
+	if docstatus == 0:
+		return True
+	if docstatus != 1:
+		return False
+	return not submitted_serial_number_creator(doc)
+
+
+def submitted_serial_number_creator(doc):
+	"""The submitted Serial Number Creator that made this PMO's piece, or None."""
+	return frappe.db.get_value(
+		"Serial Number Creator",
+		{"parent_manufacturing_order": doc.name, "docstatus": 1},
+		"name",
 	)
 
 
-def check_tracking_bom_is_draft(doc):
-	if not tracking_bom_is_draft(doc):
+def check_pmo_piece_not_made(doc):
+	if pmo_piece_not_made(doc):
+		return
+	serial_number_creator = (
+		submitted_serial_number_creator(doc) if doc.custom_tracking_bom else None
+	)
+	if serial_number_creator:
 		frappe.throw(
 			_(
-				"Material Request can be created only while the PMO's Tracking BOM is in draft. "
-				"A submitted Tracking BOM means the item is already manufactured."
-			)
+				"Material Request can be created only until this PMO's piece is made. "
+				"Serial Number Creator {0} is already submitted for it."
+			).format(serial_number_creator)
 		)
+	frappe.throw(
+		_(
+			"Material Request can be created only for a PMO whose Tracking BOM is set "
+			"and not cancelled."
+		)
+	)
 
 
 @frappe.whitelist()
@@ -2244,7 +2275,7 @@ def validate_material_request_items(doc, items):
 	if doc.docstatus != 1:
 		frappe.throw(_("Material Request can be created only for a submitted PMO."))
 	refuse_while_blocked(doc.name, _("No Material Request can be created for it."))
-	check_tracking_bom_is_draft(doc)
+	check_pmo_piece_not_made(doc)
 
 	pending_by_item = {}
 	# Locking read: a request committed by a concurrent creation is seen and not repeated.
