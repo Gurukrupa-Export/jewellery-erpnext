@@ -226,6 +226,39 @@ def set_repair_serial_bom(self):
 
 def on_submit(self, method):
 	validate_snc(self)
+	submit_order_boms(self)
+
+
+def submit_order_boms(self):
+	"""Lock the BOMs made for this order, without making any the item's default."""
+	row_boms = [row.bom for row in self.items if row.bom]
+	if not row_boms:
+		return
+	# One query, so rows whose BOM is not to be submitted are never loaded.
+	names = frappe.get_all(
+		"BOM",
+		filters={
+			"name": ["in", row_boms],
+			"docstatus": 0,
+			"custom_creation_doctype": self.doctype,
+			"custom_creation_docname": self.name,
+		},
+		pluck="name",
+		order_by="name",
+	)
+	for name in names:
+		bom = frappe.get_doc("BOM", name)
+		default_bom = frappe.db.get_value("Item", bom.item, "default_bom")
+		bom.is_default = 0
+		bom.flags.ignore_permissions = True
+		try:
+			bom.submit()
+		except frappe.ValidationError as e:
+			frappe.throw(_("BOM {0} could not be submitted: {1}").format(name, e))
+		# ERPNext still makes it the default when the item has no submitted default.
+		if bom.is_default:
+			bom.db_set("is_default", 0)
+			frappe.db.set_value("Item", bom.item, "default_bom", default_bom)
 
 
 def before_submit(self, method):
@@ -233,7 +266,24 @@ def before_submit(self, method):
 		frappe.throw(_("Invoice Item table is mandatory for submission."))
 
 
+def release_boms_on_delete(self, method):
+	"""A BOM naming this order as its creator must not stop the draft being deleted."""
+	for bom in frappe.get_all(
+		"BOM",
+		filters={
+			"custom_creation_doctype": self.doctype,
+			"custom_creation_docname": self.name,
+		},
+		pluck="name",
+	):
+		frappe.db.set_value(
+			"BOM", bom, "custom_creation_docname", None, update_modified=False
+		)
+
+
 def on_cancel(self, method):
+	# The order's BOMs keep naming it; that must not block the cancel.
+	self.ignore_linked_doctypes = [*(self.get("ignore_linked_doctypes") or []), "BOM"]
 	for row in self.items:
 		# Cancel tracking BOM if present
 		if row.custom_tracking_bom:
@@ -2785,6 +2835,10 @@ def create_serial_no_bom(self, row, ctx=None):
 			"Customer", self.customer, "custom_ignore_po_creation_for_certification"
 		)
 	doc = frappe.copy_doc(bom_doc)
+	# The copy carries the source BOM's creator (Serial Number Creator). The order's name
+	# is set after the save: a new order is not in the database yet.
+	doc.custom_creation_doctype = self.doctype
+	doc.custom_creation_docname = None
 	doc.customer = self.customer
 	if product_certification:
 		doc.hallmarking_amount = 0
@@ -2995,6 +3049,7 @@ def _process_single_row(self, row, ctx):
 		# _update_bom_totals already set this row's customer weights.
 		doc.flags.skip_customer_weight_sync = True
 		doc.save(ignore_permissions=True)
+		doc.db_set("custom_creation_docname", self.name)
 		row.bom = doc.name
 		row.bom_no = doc.name
 
