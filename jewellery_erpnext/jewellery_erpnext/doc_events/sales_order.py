@@ -2327,10 +2327,12 @@ def _process_diamond_detail(self, doc, ctx, row, cctx):
 			work_pct = latest.get("outwork_handling_charges_in_percentage", 0)
 			is_cust = getattr(d, "is_customer_item", False)
 
+			# Only the charge itself: the Amount below adds the diamond's Rate to it.
 			d.handling_rate = (
 				work_rate or (base_rate * (work_pct / 100))
 				if is_cust
-				else out_rate or (base_rate + base_rate * (out_pct / 100))
+				else out_rate
+				or (flt(latest.get("supplier_fg_purchase_rate")) * (out_pct / 100))
 				if out_pct
 				else 0
 			)
