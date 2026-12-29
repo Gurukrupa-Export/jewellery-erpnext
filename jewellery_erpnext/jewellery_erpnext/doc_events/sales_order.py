@@ -243,6 +243,39 @@ def set_repair_serial_bom(self):
 
 def on_submit(self, method):
 	validate_snc(self)
+	submit_order_boms(self)
+
+
+def submit_order_boms(self):
+	"""Lock the BOMs made for this order, without making any the item's default."""
+	row_boms = [row.bom for row in self.items if row.bom]
+	if not row_boms:
+		return
+	# One query, so rows whose BOM is not to be submitted are never loaded.
+	names = frappe.get_all(
+		"BOM",
+		filters={
+			"name": ["in", row_boms],
+			"docstatus": 0,
+			"custom_creation_doctype": self.doctype,
+			"custom_creation_docname": self.name,
+		},
+		pluck="name",
+		order_by="name",
+	)
+	for name in names:
+		bom = frappe.get_doc("BOM", name)
+		default_bom = frappe.db.get_value("Item", bom.item, "default_bom")
+		bom.is_default = 0
+		bom.flags.ignore_permissions = True
+		try:
+			bom.submit()
+		except frappe.ValidationError as e:
+			frappe.throw(_("BOM {0} could not be submitted: {1}").format(name, e))
+		# ERPNext still makes it the default when the item has no submitted default.
+		if bom.is_default:
+			bom.db_set("is_default", 0)
+			frappe.db.set_value("Item", bom.item, "default_bom", default_bom)
 
 
 def before_submit(self, method):
