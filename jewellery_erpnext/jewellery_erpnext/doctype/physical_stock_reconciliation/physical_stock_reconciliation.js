@@ -137,6 +137,8 @@ frappe.ui.form.on("Physical Stock Reconciliation", {
 		if (frm.is_new() && frm.doc.daily_stock_reconciliation && !frm.doc.set_warehouse) {
 			daily_fetch_header(frm);
 		}
+		daily_lock_while_waiting(frm);
+		daily_say_submitted_together(frm);
 	},
 
 	// A daily check of the department chosen before does not belong to this count.
@@ -175,6 +177,62 @@ frappe.ui.form.on("Child Stock Reconcilation Item", {
 		daily_mark_counted(frm, cdt, cdn);
 	},
 });
+
+// While its daily check waits for approval nothing here can change (the server refuses every save:
+// PhysicalStockReconciliation.validate_daily_link).
+function daily_lock_while_waiting(frm) {
+	const state = frm.doc.stock_reconciliation_status;
+	const waiting = Boolean(
+		frm.doc.docstatus === 0 && frm.doc.daily_stock_reconciliation && state && state !== "Draft"
+	);
+	if (!waiting && !frm._daily_locked) return;
+	frm._daily_locked = waiting;
+	frm.fields.forEach(({ df }) => {
+		if (!df.fieldname || frappe.model.layout_fields.includes(df.fieldtype)) return;
+		// The department has its own rule, set on every refresh.
+		if (!waiting && df.fieldname === "department") return;
+		const base = frappe.meta.get_docfield(frm.doctype, df.fieldname);
+		frm.set_df_property(df.fieldname, "read_only", waiting ? 1 : cint(base?.read_only));
+	});
+	if (!waiting) return;
+	frm.disable_save();
+	frm.dashboard.clear_headline(); // Frappe's "Submit this document to confirm"
+	frm.set_intro(
+		__("Nothing can be changed here: {0} is {1}.", [
+			frappe.utils.get_form_link(
+				"Daily Stock Reconciliation",
+				frm.doc.daily_stock_reconciliation,
+				true
+			),
+			__(state),
+		]),
+		"orange"
+	);
+}
+
+// It is submitted with its daily check (the server refuses it alone), so no Submit button until then.
+function daily_say_submitted_together(frm) {
+	if (
+		frm.is_new() ||
+		frm.doc.docstatus !== 0 ||
+		!frm.doc.daily_stock_reconciliation ||
+		frm.doc.stock_reconciliation_status !== "Draft"
+	) {
+		return;
+	}
+	if (!frm.is_dirty()) frm.page.clear_primary_action();
+	frm.dashboard.clear_headline();
+	frm.set_intro(
+		__("This count is submitted together with {0}.", [
+			frappe.utils.get_form_link(
+				"Daily Stock Reconciliation",
+				frm.doc.daily_stock_reconciliation,
+				true
+			),
+		]),
+		"blue"
+	);
+}
 
 // Not counted yet is not zero: show it empty.
 function daily_set_formatter() {
