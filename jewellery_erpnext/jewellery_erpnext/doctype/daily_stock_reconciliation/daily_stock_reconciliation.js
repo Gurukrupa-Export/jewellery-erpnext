@@ -17,8 +17,8 @@ const DSR_STATUS_COLOURS = {
 	"Not Counted": "orange",
 	Matched: "green",
 	"Within Tolerance": "blue",
-	Excess: "purple",
-	Shortage: "red",
+	Positive: "green",
+	Negative: "red",
 	"Not Weighed": "orange",
 	"Not in List": "red",
 };
@@ -62,7 +62,7 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 		frm.set_query("department", () => ({
 			filters: { company: frm.doc.company, is_group: 0, disabled: 0 },
 		}));
-		// The counts are never cancelled with their check; the server only frees them.
+		// The server cancels the counts with their check.
 		frm.ignore_doctypes_on_cancel_all = ["Physical Stock Reconciliation"];
 		// An existing count is chosen here, never created: no "+" in Connections or in the field.
 		frm.set_query("physical_stock_reconciliation", () => ({
@@ -285,7 +285,9 @@ function dsr_mark_counted(frm, cdt, cdn) {
 function dsr_show_difference(frm, row) {
 	const known = cint(row.counted) && (flt(row.physical_qty) || !flt(row.physical_weight));
 	row.difference_qty = known ? flt(flt(row.physical_qty) - flt(row.system_qty), 3) : 0;
-	frm.fields_dict.stock_comparison.grid.grid_rows_by_docname[row.name]?.refresh_field("difference_qty");
+	row.pure_weight = null; // of the difference before: blank until the save works it out
+	const grid_row = frm.fields_dict.stock_comparison.grid.grid_rows_by_docname[row.name];
+	["difference_qty", "pure_weight"].forEach((field) => grid_row?.refresh_field(field));
 }
 
 function dsr_editable(frm) {
@@ -646,7 +648,7 @@ function dsr_set_formatters() {
 	set("Daily Stock Work Order", "physical_weight", dsr_blank_until_counted);
 	set("Daily Stock Work Order", "manufacturing_work_order", open_as("Manufacturing Work Order"));
 	set("Daily Stock Work Order", "manufacturing_operation", open_as("Manufacturing Operation"));
-	["difference_qty", "difference_weight"].forEach((field) =>
+	["difference_qty", "difference_weight", "pure_weight"].forEach((field) =>
 		set("Daily Stock Comparison", field, dsr_signed)
 	);
 	set("Daily Stock Comparison", "physical_qty", dsr_blank_until_counted);
@@ -766,12 +768,12 @@ function dsr_reason_totals(frm, rows, answers) {
 			count((row) => row.status === "Matched")
 		)}
 		${tile(
-			__("Short"),
+			__("Negative"),
 			count((row) => cint(row.counted) && side(row) < 0),
 			grams(frm.doc.shortage_weight)
 		)}
 		${tile(
-			__("Excess"),
+			__("Positive"),
 			count((row) => cint(row.counted) && side(row) > 0),
 			grams(frm.doc.excess_weight)
 		)}

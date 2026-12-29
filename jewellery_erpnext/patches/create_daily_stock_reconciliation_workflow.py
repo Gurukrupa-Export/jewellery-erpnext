@@ -1,14 +1,15 @@
 """Daily Stock Reconciliation workflow.
 
-    Draft                       -- Submit            --> Submitted      nothing counted above tolerance
-    Draft                       -- Send For Approval --> Pending Chief of Production
-    Pending Chief of Production -- Approve           --> Submitted
-    Pending Chief of Production -- Send Back         --> Draft
-    Submitted                   -- Cancel            --> Cancelled
+    Draft             -- Submit            --> Submitted      nothing counted above tolerance
+    Draft             -- Send For Approval --> Send For Approval
+    Send For Approval -- Approve           --> Submitted      by the Chief of Production
+    Send For Approval -- Send Back         --> Draft
+    Submitted         -- Cancel            --> Cancelled
 
-Nobody approves a check they raised or counted: that is checked by the document itself
-(DailyStockReconciliation.validate_approval), which also refuses a submit above tolerance without the
-approval. So the role here can be changed on the Workflow form, but the step cannot be skipped by it.
+The states have the names of the Stock Reconciliation workflow.
+
+The document itself refuses a submit above tolerance without the approval of a Chief of Production
+(DailyStockReconciliation.validate_approval), who may also have made or counted the check. So the role here can be changed on the Workflow form, but the step cannot be skipped by it.
 
 Created once: an existing workflow is left as it is configured.
 """
@@ -21,7 +22,7 @@ STORE, CHIEF = "Stock Manager", "Chief of Production"
 # (state, doc_status, allow_edit, style)
 STATES = (
 	("Draft", "0", STORE, "Primary"),
-	("Pending Chief of Production", "0", CHIEF, "Warning"),
+	("Send For Approval", "0", CHIEF, "Warning"),
 	("Submitted", "1", STORE, "Success"),
 	("Cancelled", "2", STORE, "Danger"),
 )
@@ -31,13 +32,13 @@ TRANSITIONS = (
 	(
 		"Draft",
 		"Send For Approval",
-		"Pending Chief of Production",
+		"Send For Approval",
 		STORE,
 		1,
 		"doc.approval_required",
 	),
-	("Pending Chief of Production", "Approve", "Submitted", CHIEF, 0, None),
-	("Pending Chief of Production", "Send Back", "Draft", CHIEF, 1, None),
+	("Send For Approval", "Approve", "Submitted", CHIEF, 1, None),
+	("Send For Approval", "Send Back", "Draft", CHIEF, 1, None),
 	("Submitted", "Cancel", "Cancelled", STORE, 1, None),
 )
 
