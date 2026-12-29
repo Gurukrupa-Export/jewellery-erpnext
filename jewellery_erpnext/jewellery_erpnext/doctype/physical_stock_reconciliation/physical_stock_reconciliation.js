@@ -109,29 +109,48 @@ async function set_child_pure_weight(frm, cdt, cdn) {
 
 // },
 
-// Counting for a Daily Stock Reconciliation: one row per item, quantity left empty until counted.
+// Counting for a Daily Stock Reconciliation: the items are added or scanned by hand.
 // "Counted" ticks itself when a quantity or weight is entered and unticks itself when both are cleared;
 // tick it by hand for a real zero.
 frappe.ui.form.on("Physical Stock Reconciliation", {
 	setup(frm) {
 		frm.set_query("daily_stock_reconciliation", () => ({
-			filters: { docstatus: 0, workflow_state: ["in", ["", "Draft"]] },
+			filters: {
+				department: frm.doc.department || "",
+				docstatus: 0,
+				workflow_state: ["in", ["", "Draft"]],
+			},
 		}));
+	},
+
+	onload(frm) {
+		daily_set_department(frm);
 	},
 
 	refresh(frm) {
 		frm._daily_weighed = new Set();
+		// Everybody but a System Manager counts for the department of their own Employee record.
+		frm.set_df_property("department", "read_only", frappe.user.has_role("System Manager") ? 0 : 1);
 		daily_set_formatter();
 		daily_count_grid(frm);
 		// Opened from the Daily Stock Reconciliation: the link is already set, no change event fires.
-		if (frm.is_new() && frm.doc.daily_stock_reconciliation && !daily_items(frm).length) {
-			daily_fetch_items(frm);
+		if (frm.is_new() && frm.doc.daily_stock_reconciliation && !frm.doc.set_warehouse) {
+			daily_fetch_header(frm);
+		}
+	},
+
+	// A daily check of the department chosen before does not belong to this count.
+	department(frm) {
+		const before = frm._daily_department;
+		frm._daily_department = frm.doc.department;
+		if (before && before !== frm.doc.department && frm.doc.daily_stock_reconciliation) {
+			frm.set_value("daily_stock_reconciliation", null);
 		}
 	},
 
 	daily_stock_reconciliation(frm) {
 		daily_count_grid(frm);
-		if (frm.doc.daily_stock_reconciliation) daily_fetch_items(frm);
+		if (frm.doc.daily_stock_reconciliation) daily_fetch_header(frm);
 	},
 });
 
@@ -169,15 +188,31 @@ function daily_set_formatter() {
 	});
 }
 
-function daily_items(frm) {
-	return (frm.doc.items || []).filter((row) => row.item_code);
+async function daily_set_department(frm) {
+	if (!frm.is_new() || frm.doc.amended_from) return;
+	const chooses = frappe.user.has_role("System Manager");
+	if (chooses && frm.doc.department) return;
+	const { department } = await frappe.xcall(
+		"jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.daily_stock_reconciliation.my_department"
+	);
+	if (department) {
+		if (!(chooses && frm.doc.department)) await frm.set_value("department", department);
+	} else if (!chooses) {
+		frappe.msgprint({
+			title: __("Department Missing"),
+			message: __(
+				"Your user has no active Employee record with a department, so you can't make a count. Ask HR to set it."
+			),
+			indicator: "orange",
+		});
+	}
 }
 
-async function daily_fetch_items(frm) {
+async function daily_fetch_header(frm) {
 	if (frm._daily_fetching) return;
 	frm._daily_fetching = true;
 	try {
-		await frm.call({ doc: frm.doc, method: "fetch_daily_stock_items", freeze: true });
+		await frm.call({ doc: frm.doc, method: "fetch_daily_stock_header", freeze: true });
 		frm.refresh_fields();
 		daily_count_grid(frm);
 	} finally {

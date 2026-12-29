@@ -105,8 +105,8 @@ doctype_list_js = {
 _EOD_LOCK_VALIDATOR = "jewellery_erpnext.jewellery_erpnext.doctype.mop_settings.eod_lock.validate_not_eod_sync_locked"
 
 # Stock Reconciliation Time Window (MOP Settings "enforce_stock_recon_window", default OFF).
-# While a department's recon window is open: block every stock-movement transaction that
-# touches it, and allow a Stock Reconciliation only inside the window. See stock_recon_window.py.
+# While a department's recon window is open: block every stock movement between it and another
+# department, and allow a Stock Reconciliation only inside the window. See stock_recon_window.py.
 _RECON_WINDOW_MOVEMENT_VALIDATOR = "jewellery_erpnext.jewellery_erpnext.stock_recon_window.validate_stock_movement_allowed"
 _RECON_WINDOW_RECON_VALIDATOR = "jewellery_erpnext.jewellery_erpnext.stock_recon_window.validate_reconciliation_within_window"
 
@@ -729,6 +729,9 @@ permission_query_conditions = {
 	"Department IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.department_ir_query_conditions",
 	"Employee IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.employee_ir_query_conditions",
 	"Stock Entry": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.stock_entry_query_conditions",
+	# Each user the reconciliations of their own department (System Manager, Chief of Production: all).
+	"Daily Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.query_conditions",
+	"Physical Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.query_conditions",
 }
 
 # Same rule for a single document (form, API, print). Frappe hooks can only deny, so this
@@ -737,6 +740,8 @@ has_permission = {
 	"Department IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.has_permission",
 	"Employee IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.has_permission",
 	"Stock Entry": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.has_permission",
+	"Daily Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.has_permission",
+	"Physical Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.has_permission",
 }
 
 override_whitelisted_methods = {
