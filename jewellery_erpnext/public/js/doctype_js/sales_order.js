@@ -2508,7 +2508,19 @@ function ask_to_close_sales_orders(holds) {
 					fieldtype: "HTML",
 					options: `${lines.join("")}<p>${__("Close and create a new one?")}</p>`,
 				},
-				{ fieldtype: "Small Text", fieldname: "reason", label: __("Reason"), reqd: 1 },
+				{
+					fieldtype: "Select",
+					fieldname: "reason",
+					label: __("Reason"),
+					options: [
+						"",
+						"Order Requirement Changed",
+						"Duplicate Sales Order",
+						"Wrong Order Entry",
+						"Customer Order Cancelled",
+					],
+					reqd: 1,
+				},
 			],
 			primary_action_label: __("Yes"),
 			primary_action(values) {

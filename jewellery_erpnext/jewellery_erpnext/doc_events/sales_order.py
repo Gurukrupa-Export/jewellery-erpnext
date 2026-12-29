@@ -250,7 +250,24 @@ def before_submit(self, method):
 		frappe.throw(_("Invoice Item table is mandatory for submission."))
 
 
+def release_boms_on_delete(self, method):
+	"""A BOM naming this order as its creator must not stop the draft being deleted."""
+	for bom in frappe.get_all(
+		"BOM",
+		filters={
+			"custom_creation_doctype": self.doctype,
+			"custom_creation_docname": self.name,
+		},
+		pluck="name",
+	):
+		frappe.db.set_value(
+			"BOM", bom, "custom_creation_docname", None, update_modified=False
+		)
+
+
 def on_cancel(self, method):
+	# The order's BOMs keep naming it; that must not block the cancel.
+	self.ignore_linked_doctypes = [*(self.get("ignore_linked_doctypes") or []), "BOM"]
 	for row in self.items:
 		# Cancel tracking BOM if present
 		if row.custom_tracking_bom:
@@ -2021,6 +2038,10 @@ def create_serial_no_bom(self, row, ctx=None):
 			"Customer", self.customer, "custom_ignore_po_creation_for_certification"
 		)
 	doc = frappe.copy_doc(bom_doc)
+	# The copy carries the source BOM's creator (Serial Number Creator). The order's name
+	# is set after the save: a new order is not in the database yet.
+	doc.custom_creation_doctype = self.doctype
+	doc.custom_creation_docname = None
 	clear_kggk_source(doc)
 	set_self_item_do_not_explode(doc)
 	doc.customer = self.customer
@@ -2179,6 +2200,7 @@ def _process_single_row(self, row, ctx):
 		_update_bom_totals(self, doc, row, ctx, item_code, serial_no, cctx=cctx)
 
 		doc.save(ignore_permissions=True)
+		doc.db_set("custom_creation_docname", self.name)
 		row.bom = doc.name
 		row.bom_no = doc.name
 
