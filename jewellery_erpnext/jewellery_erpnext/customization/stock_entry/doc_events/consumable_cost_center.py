@@ -10,12 +10,11 @@ MANUFACTURING_CONSUMABLE_GROUPS = [
     "Machinery",
     "Electric Accessories",
     "Electrical Accessories",
-]
-GENERAL_CONSUMABLE_GROUPS = [
     "Office Supplies",
     "Medical Supplies",
     "Peripherals",
 ]
+GENERAL_CONSUMABLE_GROUPS = []
  
 # Store issue entries (purpose = Material Issue) where this rule applies.
 CONSUMABLE_ISSUE_TYPES = [
