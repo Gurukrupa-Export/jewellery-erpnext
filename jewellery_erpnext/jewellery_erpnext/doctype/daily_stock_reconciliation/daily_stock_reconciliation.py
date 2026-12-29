@@ -18,8 +18,9 @@ department may fetch is set in its master (``department_options``).
                                  counted in the same two ways
     mismatch_trail             why an item differs: work orders, entries, reservations, MOP Logs
 
-The counts are never created, submitted or cancelled from here: the user chooses an existing Physical
-Stock Reconciliation, and submits it by hand, before or after its daily check.
+A count is never created from here: the user chooses an existing Physical Stock Reconciliation. From
+then on it follows this check, as a count follows its Stock Reconciliation: it shows the same state, is
+fixed while the check waits for approval, and is submitted and cancelled together with it.
 
 Everything the user reviews is worked out on the server: the system stock is read again when the
 rows sent differ from the saved ones (they only say which items to check), and once a Physical Stock
@@ -49,6 +50,8 @@ from frappe.utils import (
 from frappe.utils.user import get_users_with_role
 
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
+	APPROVAL_STATE,
+	CHILD_STATUS_FIELD,
 	GRAM_FACTORS,
 	NO_PURE_WEIGHT_GROUPS,
 	PRECISION,
@@ -58,6 +61,7 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stoc
 	pure_weight,
 	pure_weight_exact,
 	purity_items,
+	reconciliation_status,
 	refuse_pending_transit,
 	truncate_pure_weight,
 )
@@ -84,7 +88,6 @@ PHYSICAL = "Physical Stock Reconciliation"
 
 # Workflow states (patches.create_daily_stock_reconciliation_workflow).
 DRAFT = "Draft"
-PENDING_CHIEF = "Pending Chief of Production"
 SUBMITTED = "Submitted"
 
 CHIEF_ROLE = "Chief of Production"
@@ -92,12 +95,12 @@ CHIEF_ROLE = "Chief of Production"
 # ``count_source``: where the physical figures come from.
 TYPED = "Stock Comparison"
 
-NOT_COUNTED, MATCHED, WITHIN, EXCESS, SHORTAGE = (
+NOT_COUNTED, MATCHED, WITHIN, POSITIVE, NEGATIVE = (
 	"Not Counted",
 	"Matched",
 	"Within Tolerance",
-	"Excess",
-	"Shortage",
+	"Positive",
+	"Negative",
 )
 
 # Company tolerance field per item group, in the item's own unit; every other group uses OTHER_TOLERANCE.
@@ -128,7 +131,7 @@ FROM_EMPLOYEES = "custom_daily_stock_from_employees"
 
 HEADER_FIELDS = ("company", "posting_date", "warehouse")
 WORK_ORDER_HEADER_FIELDS = ("company", "posting_date", "department", "check_type")
-NEEDS_APPROVAL = (EXCESS, SHORTAGE, wo.NOT_IN_LIST)
+NEEDS_APPROVAL = (POSITIVE, NEGATIVE, wo.NOT_IN_LIST)
 APPROVAL_FIELDS = (
 	"sent_for_approval_by",
 	"sent_for_approval_on",
@@ -418,16 +421,23 @@ def typed_counts(rows, saved, items):
 	return {code: total for code, total in totals.items() if total["counted"]}
 
 
-def link_count(name, daily):
-	"""Write (or clear) a check's ID on a count. The time moves, so a form of the count opened earlier
-	can't save over the link; who last changed the count stays: linking is not counting."""
+def write_on_count(name, values):
+	"""The time moves, so a form of the count opened earlier can't save over them; who last changed the
+	count stays: this is not counting."""
 	frappe.db.set_value(
 		PHYSICAL,
 		name,
-		"daily_stock_reconciliation",
-		daily,
+		values,
 		modified_by=frappe.db.get_value(PHYSICAL, name, "modified_by"),
 	)
+
+
+def link_count(name, daily):
+	"""Write a check's ID on a count, or clear it with the state the count showed."""
+	values = {"daily_stock_reconciliation": daily}
+	if not daily:
+		values[CHILD_STATUS_FIELD] = None
+	write_on_count(name, values)
 
 
 def _physical_of(rows):
@@ -554,12 +564,12 @@ def difference_status(difference, tolerance):
 		return MATCHED
 	if abs(flt(difference, PRECISION)) <= flt(tolerance, PRECISION):
 		return WITHIN
-	return EXCESS if difference > 0 else SHORTAGE
+	return POSITIVE if difference > 0 else NEGATIVE
 
 
 def purity_difference(rows, touch, purities):
-	"""The differences per Item Group and purity (Metal Touch: 22KT, 24KT, ...) and UOM, excess and
-	shortage apart, with their pure (24KT) weight. Items without a purity have an empty one."""
+	"""The differences per Item Group and purity (Metal Touch: 22KT, 24KT, ...) and UOM, positive
+	and negative apart, with their pure (24KT) weight. Items without a purity have an empty one."""
 	totals = {}
 	for row in rows:
 		difference = flt(row.get("difference_qty"), PRECISION)
@@ -813,17 +823,57 @@ class DailyStockReconciliation(Document):
 			)
 		self.check_count_is_current()
 
+	def insert(self, *args, **kwargs):
+		"""An amended check starts without the count of the cancelled one: that is cancelled too, and
+		Frappe refuses a link to it."""
+		count = self.amended_from and self.physical_stock_reconciliation
+		if count and frappe.db.get_value(PHYSICAL, count, "docstatus") == 2:
+			self.physical_stock_reconciliation = None
+		return super().insert(*args, **kwargs)
+
+	def on_submit(self):
+		"""Submit the draft counts of this check. One that fails stops the submit (same transaction)."""
+		self.with_counts(
+			0,
+			"submit",
+			_("Physical Stock Reconciliation {0} could not be submitted: {1}"),
+			_("Physical Stock Reconciliation Not Submitted"),
+		)
+
 	def on_cancel(self):
-		"""The counts keep their status. They are only freed (before Frappe's back-link check), so that
-		a new daily check can use them; the comment keeps which ones belonged here, and ``counted_by``
-		who counted, for the check that amends this one."""
-		counts = self.physical_documents()
-		if counts:
+		"""Cancel the submitted counts with the check (before Frappe's back-link check); one that fails
+		stops the cancel. A count left in Draft by a check submitted before counts followed it is only
+		freed. ``counted_by`` keeps who counted, for the check that amends this one."""
+		self.keep_count_people()
+		self.free_counts(self.physical_documents(docstatus=0))
+		self.with_counts(
+			1,
+			"cancel",
+			_("Physical Stock Reconciliation {0} could not be cancelled: {1}"),
+			_("Physical Stock Reconciliation Not Cancelled"),
+		)
+
+	def with_counts(self, docstatus, action, message, title):
+		"""Submit or cancel the counts in ``docstatus``. The Chief of Production who approves may only
+		read them, so the right to do it comes from this check."""
+		for name in self.physical_documents(docstatus=docstatus):
+			count = frappe.get_doc(PHYSICAL, name)
+			count.flags.ignore_permissions = True
+			try:
+				getattr(count, action)()
+			except frappe.ValidationError as e:
+				frappe.throw(message.format(frappe.bold(name), cstr(e)), title=title)
+
+	def keep_count_people(self):
+		if self.physical_documents():
 			self.db_set(
 				"counted_by",
 				people_text([*cstr(self.counted_by).split("\n"), *self.count_people()]),
 				update_modified=False,
 			)
+
+	def free_counts(self, counts):
+		"""Take this check's ID off its counts, whose status stays. The comment keeps which they were."""
 		for name in counts:
 			link_count(name, None)
 		if counts:
@@ -833,11 +883,25 @@ class DailyStockReconciliation(Document):
 			)
 
 	def on_discard(self):
-		self.on_cancel()  # Frappe's Discard cancels a draft without it: the count must be freed too
+		"""Only a draft is discarded: its counts are free for another check."""
+		self.keep_count_people()
+		self.free_counts(self.physical_documents())
 
 	def on_update(self):
 		self.link_chosen_count()
+		self.show_state_on_counts()
 		self.notify_approvers()
+
+	def show_state_on_counts(self):
+		"""The linked counts show the state of this check (Draft, Send For Approval, ...)."""
+		state = reconciliation_status(self.workflow_state, self.docstatus)
+		for count in frappe.get_all(
+			PHYSICAL,
+			filters={"daily_stock_reconciliation": self.name, "docstatus": ["!=", 2]},
+			fields=["name", CHILD_STATUS_FIELD],
+		):
+			if count.get(CHILD_STATUS_FIELD) != state:
+				write_on_count(count.name, {CHILD_STATUS_FIELD: state})
 
 	def save_version(self):
 		"""Frappe sends the change history to everyone who may open the check, so the fields that need a
@@ -1207,8 +1271,7 @@ class DailyStockReconciliation(Document):
 			)
 
 	def link_chosen_count(self):
-		"""Write this check's ID on the chosen count (and take it off the one chosen before). The count
-		itself is never created, saved or submitted from here."""
+		"""Write this check's ID on the chosen count (and take it off the one chosen before)."""
 		old = self.get_doc_before_save()
 		chosen = self.physical_stock_reconciliation
 		before = old.physical_stock_reconciliation if old else None
@@ -1396,7 +1459,7 @@ class DailyStockReconciliation(Document):
 			if kept and old.name != self.name:
 				frappe.msgprint(
 					_(
-						"The figures of {0} came from a Physical Stock Reconciliation. Choose it again, then click Get Physical Reconciliation."
+						"The figures of {0} came from a Physical Stock Reconciliation. If it was cancelled too, open it and click Amend. Choose the count here, then click Get Physical Reconciliation."
 					).format(frappe.bold(old.name)),
 					title=_("Choose the Count Again"),
 					indicator="orange",
@@ -1491,7 +1554,7 @@ class DailyStockReconciliation(Document):
 	def set_physical_side(self, old):
 		"""Compare the system stock with what was counted. Figures of another warehouse, date or company
 		are dropped. An item counted but not chosen is added with its own stock: beside a system
-		quantity of 0 it would look like an excess. ``old``: the check as last saved, or the cancelled
+		quantity of 0 it would look like a positive difference. ``old``: the check as last saved, or the cancelled
 		one it amends."""
 		if entered_for := self.drop_counts_of_another_header(old):
 			self.say_counts_dropped(entered_for, _("Fetch Items from Warehouse"))
@@ -1680,6 +1743,14 @@ class DailyStockReconciliation(Document):
 				if row.item_code in purities
 				else 0.0
 			)
+		for row in (
+			rows
+		):  # of the difference, as in the Stock Comparison of a Stock Reconciliation
+			row.pure_weight = (
+				pure_weight(row.difference_qty, purities[row.item_code])
+				if row.item_code in purities
+				else 0.0
+			)
 		summary, self.grand_total_gram = build_item_group_summary(self.items, purities)
 		self.set("item_group_summary", summary)
 		self.set(
@@ -1698,7 +1769,7 @@ class DailyStockReconciliation(Document):
 			if row.status == wo.NOT_IN_LIST:
 				what = _("found, but not in ERPNext's list ({0})").format(weight)
 			else:
-				what = f"{_('excess') if row.difference_weight > 0 else _('short')} {weight}"
+				what = f"{_('positive') if row.difference_weight > 0 else _('negative')} {weight}"
 				if row.status == WITHIN:
 					what += f" ({_('within tolerance')})"
 			lines.append(
@@ -1734,7 +1805,7 @@ class DailyStockReconciliation(Document):
 		for row in sorted(
 			rows, key=lambda r: (r.status == WITHIN, -abs(flt(r.difference_qty)))
 		)[:MAX_MESSAGE_ITEMS]:
-			side = _("excess") if row.difference_qty > 0 else _("short")
+			side = _("positive") if row.difference_qty > 0 else _("negative")
 			quantity = (
 				f"{abs(row.difference_qty):.{PRECISION}f} {row.stock_uom or ''}".strip()
 			)
@@ -1833,7 +1904,7 @@ class DailyStockReconciliation(Document):
 		old = self.get_doc_before_save()
 		before = (old.workflow_state if old else None) or DRAFT
 		after = self.workflow_state or DRAFT
-		if before == DRAFT and after == PENDING_CHIEF:
+		if before == DRAFT and after == APPROVAL_STATE:
 			self.check_ready()
 			if not self.approval_required:
 				frappe.throw(
@@ -1852,7 +1923,7 @@ class DailyStockReconciliation(Document):
 				frappe.session.user,
 				now_datetime(),
 			)
-		elif before == PENDING_CHIEF and self.docstatus == 1:
+		elif before == APPROVAL_STATE and self.docstatus == 1:
 			self.check_approver()
 			self.chief_approved_by, self.chief_approved_on = (
 				frappe.session.user,
@@ -1875,7 +1946,7 @@ class DailyStockReconciliation(Document):
 			)
 
 	def check_approver(self):
-		"""The approver is a Chief of Production who did not raise or count this check."""
+		"""The approver is a Chief of Production, also of a check they made or counted."""
 		user = frappe.session.user
 		if user == "Administrator":
 			return
@@ -1884,16 +1955,6 @@ class DailyStockReconciliation(Document):
 				_("Only a {0} can approve this.").format(_(CHIEF_ROLE)),
 				frappe.PermissionError,
 			)
-		if user in {
-			self.owner,
-			self.sent_for_approval_by,
-			*cstr(self.counted_by).split("\n"),
-			*self.count_people(),
-		}:
-			frappe.throw(
-				_("You counted or raised this check, so someone else must approve it."),
-				title=_("Own Check"),
-			)
 
 	def notify_approvers(self):
 		"""Tell the Chief of Production (bell notification) that a check waits for approval."""
@@ -1901,12 +1962,12 @@ class DailyStockReconciliation(Document):
 		state = self.workflow_state
 		if (
 			self.docstatus != 0
-			or state != PENDING_CHIEF
+			or state != APPROVAL_STATE
 			or (old and old.workflow_state == state)
 		):
 			return
-		users = [u for u in get_users_with_role(CHIEF_ROLE) if u != frappe.session.user]
-		if not users:
+		chiefs = get_users_with_role(CHIEF_ROLE)
+		if not chiefs:
 			frappe.msgprint(
 				_(
 					"No user has the role {0}, so nobody was notified. Ask the System Manager to give it."
@@ -1914,6 +1975,9 @@ class DailyStockReconciliation(Document):
 				indicator="orange",
 			)
 			return
+		users = [user for user in chiefs if user != frappe.session.user]
+		if not users:
+			return  # the only one sent it, and may approve it
 		enqueue_create_notification(
 			users,
 			{
@@ -1922,7 +1986,7 @@ class DailyStockReconciliation(Document):
 				"document_name": self.name,
 				"from_user": frappe.session.user,
 				"subject": _(
-					"Daily stock check {0} of {1} needs your approval: excess {2} g, shortage {3} g"
+					"Daily stock check {0} of {1} needs your approval: positive {2} g, negative {3} g"
 				).format(
 					self.name,
 					self.warehouse or f"{self.department} ({_(self.check_type)})",

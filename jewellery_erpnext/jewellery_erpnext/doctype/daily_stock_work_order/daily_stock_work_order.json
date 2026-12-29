@@ -118,7 +118,7 @@
   },
   {
    "columns": 2,
-   "description": "Physical - System. Positive = excess, negative = shortage.",
+   "description": "Physical - System. Positive: more was found than ERPNext has. Negative: less.",
    "fieldname": "difference_weight",
    "fieldtype": "Float",
    "in_list_view": 1,
@@ -129,7 +129,7 @@
   },
   {
    "columns": 2,
-   "description": "Not Counted, Matched, Within Tolerance, Excess, Shortage, Not Weighed or Not in List.",
+   "description": "Not Counted, Matched, Within Tolerance, Positive, Negative, Not Weighed or Not in List.",
    "fieldname": "status",
    "fieldtype": "Data",
    "in_list_view": 1,
@@ -153,7 +153,7 @@
  "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-12-29 21:30:00.000000",
+ "modified": "2026-12-29 22:30:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Work Order",
