@@ -12,7 +12,7 @@ Every line has an ``effect``: what it would do to *physical - system* if it is t
     Shop floor movement not posted yet   MOP Logs with is_synced = 0. The gold moved, the stock
                                          ledger follows at the end-of-day sync.
     Stock Entry still in Draft           Handed over, but the entry is not submitted.
-    Moved after the system stock was     Ledger entries made after "Get Warehouse Wise Stock", or
+    Moved after the system stock was     Ledger entries made after "Fetch Items from Warehouse", or
     taken                                dated after the Reconciliation Date.
     Waiting in transit                   On its way to this department, not received yet.
     Entry cancelled                      The system took the quantity back; did the metal come back?
@@ -42,7 +42,7 @@ from jewellery_erpnext.utils import bulk_map
 
 # Two quantities are "the same" within this (stock quantities have 3 decimals).
 SAME_QTY = 0.0015
-# How far back to look when the warehouse has no earlier Daily Stock Reconciliation, and at most.
+# How far back to look when an item is in no earlier Daily Stock Reconciliation, and at most.
 DEFAULT_DAYS = 7
 MAX_DAYS = 31
 # Lines kept per item: all that match, then the most recent of the others.
@@ -160,11 +160,17 @@ def choose_lines(difference, lines):
 	return kept, explained_by, len(useful) - len(kept)
 
 
+def _inside(warehouses):
+	"""The counted warehouses as a set; a check covers one, or several employee warehouses."""
+	return {warehouses} if isinstance(warehouses, str) else set(warehouses)
+
+
 def _where(line, warehouse):
-	""" "to Karigar 1 (Ravi)" / "from Central" seen from the counted warehouse."""
-	if line.from_warehouse == warehouse and line.to_warehouse:
+	""" "to Karigar 1 (Ravi)" / "from Central" seen from the counted warehouses."""
+	inside = _inside(warehouse)
+	if line.from_warehouse in inside and line.to_warehouse:
 		text = _("to {0}").format(line.to_warehouse)
-	elif line.to_warehouse == warehouse and line.from_warehouse:
+	elif line.to_warehouse in inside and line.from_warehouse:
 		text = _("from {0}").format(line.from_warehouse)
 	else:
 		return ""
@@ -317,15 +323,17 @@ def unposted_moves(ctx):
 		.orderby(log.name)
 		.run(as_dict=True)
 	)
-	return shop_floor_journeys(rows, ctx.warehouse)
+	return shop_floor_journeys(rows, ctx.warehouses)
 
 
 def shop_floor_journeys(logs, warehouse):
-	"""Lines for the work orders whose metal left or reached ``warehouse``. ``logs`` oldest first.
+	"""Lines for the work orders whose metal left or reached ``warehouse`` (one, or several counted
+	together: a move between them is no difference). ``logs`` oldest first.
 
 	Each log carries the work order's whole balance forward, so the logs of one (work order, item,
 	batch) are one journey: it left where the first log starts and is where the last log ends. Passing
 	through, or out and back, is no difference."""
+	inside = _inside(warehouse)
 	journeys = defaultdict(list)
 	for log in logs:
 		journeys[(log.manufacturing_work_order, log.item_code, log.batch_no)].append(
@@ -336,9 +344,9 @@ def shop_floor_journeys(logs, warehouse):
 	for (work_order, item_code, batch_no), steps in journeys.items():
 		first, last = steps[0], steps[-1]
 		start, end = first.from_warehouse, last.to_warehouse
-		if start == end or warehouse not in (start, end):
+		left = start in inside
+		if left == (end in inside):
 			continue
-		left = start == warehouse
 		# What left is the first balance; what arrived is the last one (after any loss on the way).
 		qty = flt(first.qty if left else last.qty)
 		if qty <= 0:
@@ -382,7 +390,9 @@ def draft_stock_entries(ctx):
 			se.creation,
 		)
 		.where((se.docstatus == 0) & row.item_code.isin(ctx.codes))
-		.where((row.s_warehouse == ctx.warehouse) | (row.t_warehouse == ctx.warehouse))
+		.where(
+			row.s_warehouse.isin(ctx.warehouses) | row.t_warehouse.isin(ctx.warehouses)
+		)
 	)
 	if frappe.db.has_column("Stock Entry", "custom_is_eod_sync_stock_entry"):
 		query = query.where(se.custom_is_eod_sync_stock_entry == 0)
@@ -393,7 +403,7 @@ def draft_stock_entries(ctx):
 			DRAFT_ENTRY,
 			r.item_code,
 			r.transfer_qty,
-			-r.transfer_qty if r.s_warehouse == ctx.warehouse else r.transfer_qty,
+			-r.transfer_qty if r.s_warehouse in ctx.warehouses else r.transfer_qty,
 			from_warehouse=r.s_warehouse,
 			to_warehouse=r.t_warehouse,
 			voucher_type="Stock Entry",
@@ -404,7 +414,8 @@ def draft_stock_entries(ctx):
 			happened_on=r.creation,
 		)
 		for r in query.run(as_dict=True)
-		if r.s_warehouse != r.t_warehouse and flt(r.transfer_qty)
+		if (r.s_warehouse in ctx.warehouses) != (r.t_warehouse in ctx.warehouses)
+		and flt(r.transfer_qty)
 	]
 
 
@@ -415,6 +426,7 @@ def _ledger(ctx, *conditions):
 		frappe.qb.from_(sle)
 		.select(
 			sle.item_code,
+			sle.warehouse,
 			sle.voucher_type,
 			sle.voucher_no,
 			sle.voucher_detail_no,
@@ -425,7 +437,7 @@ def _ledger(ctx, *conditions):
 			sle.owner,
 			sle.modified_by,
 		)
-		.where(sle.item_code.isin(ctx.codes) & (sle.warehouse == ctx.warehouse))
+		.where(sle.item_code.isin(ctx.codes) & sle.warehouse.isin(ctx.warehouses))
 		.orderby(sle.creation, order=frappe.qb.desc)
 		.limit(MAX_LEDGER_ROWS)
 	)
@@ -494,7 +506,8 @@ def moved_after_fetch(ctx):
 
 
 def waiting_in_transit(ctx):
-	if not ctx.department:
+	# Transit goes to the department's own warehouse, never straight to its employees.
+	if not ctx.department or ctx.warehouse not in ctx.stock_warehouses:
 		return []
 	legs = defaultdict(float)
 	for leg in get_pending_transit_legs():
@@ -527,7 +540,11 @@ def cancelled_entries(ctx):
 	)
 	originals = {}
 	for row in rows:  # newest first: the last one kept per row is the original
-		originals[(row.voucher_no, row.voucher_detail_no, row.item_code)] = row
+		if row.modified < ctx.since_of[row.item_code]:
+			continue
+		originals[
+			(row.voucher_no, row.voucher_detail_no, row.item_code, row.warehouse)
+		] = row
 	documents = _by_document(originals.values())
 	details = _stock_entry_rows(documents)
 	return [
@@ -561,6 +578,8 @@ def posted_entries(ctx):
 	details = _stock_entry_rows(rows)
 	lines, recent = [], defaultdict(int)
 	for row in rows:
+		if row.posting_datetime < ctx.since_of[row.item_code]:
+			continue
 		effect = -row.actual_qty
 		if row.voucher_type == "Stock Reconciliation":
 			lines.append(_ledger_line(CORRECTED, row, effect, details))
@@ -580,6 +599,7 @@ def reservations(ctx):
 		.select(
 			sre.item_code,
 			sre.name,
+			sre.warehouse,
 			sre.reserved_qty,
 			sre.delivered_qty,
 			sre.owner,
@@ -587,7 +607,7 @@ def reservations(ctx):
 		)
 		.where(
 			(sre.docstatus == 1)
-			& (sre.warehouse == ctx.warehouse)
+			& sre.warehouse.isin(ctx.warehouses)
 			& sre.item_code.isin(ctx.codes)
 		)
 		.where(sre.status.notin(["Delivered", "Cancelled", "Closed"]))
@@ -614,7 +634,7 @@ def reservations(ctx):
 				r.item_code,
 				0,
 				0,
-				from_warehouse=ctx.warehouse,
+				from_warehouse=r.warehouse,
 				voucher_type="Stock Reservation Entry",
 				voucher_no=r.name,
 				work_order=r.get("work_order"),
@@ -628,30 +648,20 @@ def reservations(ctx):
 
 
 def earlier_check(ctx):
-	"""The same item's difference in the warehouse's last submitted daily check."""
-	if not ctx.last_check:
-		return []
+	"""The item's difference in the last submitted daily check that counted it."""
 	return [
 		_line(
 			EARLIER,
-			r.item_code,
-			r.difference_qty,
-			r.difference_qty,
+			item_code,
+			last.difference_qty,
+			last.difference_qty,
 			voucher_type="Daily Stock Reconciliation",
-			voucher_no=ctx.last_check.name,
-			done_by=ctx.last_check.owner,
-			happened_on=ctx.last_check.creation,
+			voucher_no=last.name,
+			done_by=last.owner,
+			happened_on=last.creation,
 		)
-		for r in frappe.get_all(
-			"Daily Stock Comparison",
-			filters={
-				"parent": ctx.last_check.name,
-				"item_code": ["in", ctx.codes],
-				"counted": 1,
-				"difference_qty": ["!=", 0],
-			},
-			fields=["item_code", "difference_qty"],
-		)
+		for item_code, last in ctx.last_checks.items()
+		if flt(last.difference_qty)
 	]
 
 
@@ -692,7 +702,7 @@ def found_elsewhere(ctx):
 		.where(
 			(daily.docstatus < 2)
 			& (daily.company == ctx.company)
-			& (daily.warehouse != ctx.warehouse)
+			& daily.warehouse.notin(ctx.warehouses)
 		)
 		.where(
 			(daily.posting_date >= add_days(ctx.posting_date, -1))
@@ -761,21 +771,53 @@ def _add_people(lines):
 		line.done_by_name = (users.get(line.done_by) or {}).get("full_name")
 
 
-def last_daily_check(warehouse, posting_date, exclude=None):
-	"""The warehouse's last submitted Daily Stock Reconciliation up to that day."""
-	found = frappe.get_all(
-		"Daily Stock Reconciliation",
-		filters={
-			"warehouse": warehouse,
-			"docstatus": 1,
-			"posting_date": ["<=", posting_date],
-			"name": ["!=", cstr(exclude)],
-		},
-		fields=["name", "owner", "creation", "posting_date", "stock_fetched_on"],
-		order_by="posting_date desc, creation desc",
-		limit=1,
+def warehouses_of(warehouse):
+	"""The warehouses a check covers: the warehouse itself or, for a parent of employee warehouses,
+	the enabled ones under it (as ``child_warehouses`` of the Stock Reconciliation, but the same for
+	every user, so that a save by someone else never drops one)."""
+	if not frappe.get_cached_value("Warehouse", warehouse, "is_group"):
+		return [warehouse]
+	return frappe.get_all(
+		"Warehouse",
+		filters={"disabled": 0, "is_group": 0, "parent_warehouse": warehouse},
+		pluck="name",
+		order_by="name asc",
 	)
-	return found[0] if found else None
+
+
+def last_daily_checks(doc, item_codes):
+	"""``{item_code: check}``: the last submitted Daily Stock Reconciliation of the warehouse up to that
+	day that counted the item, with its difference. Per item, because a check may cover only some."""
+	daily, row = (
+		frappe.qb.DocType("Daily Stock Reconciliation"),
+		frappe.qb.DocType("Daily Stock Comparison"),
+	)
+	checks = (
+		frappe.qb.from_(daily)
+		.join(row)
+		.on(row.parent == daily.name)
+		.select(
+			row.item_code,
+			row.difference_qty,
+			daily.name,
+			daily.owner,
+			daily.creation,
+			daily.stock_fetched_on,
+		)
+		.where((daily.warehouse == doc.warehouse) & (daily.docstatus == 1))
+		.where(daily.posting_date <= doc.posting_date)
+		.where(
+			(daily.name != cstr(doc.name))
+			& (row.counted == 1)
+			& row.item_code.isin(item_codes)
+		)
+		.orderby(daily.posting_date)
+		.orderby(daily.creation)
+		.run(as_dict=True)
+	)
+	return {
+		check.item_code: check for check in checks
+	}  # oldest first: the last one stays
 
 
 def find_reasons(doc, items):
@@ -784,22 +826,35 @@ def find_reasons(doc, items):
 	items = [row for row in items if flt(row.get("difference_qty"))]
 	if not items:
 		return {}, []
-	last = last_daily_check(doc.warehouse, doc.posting_date, doc.name)
-	since = get_datetime(add_days(getdate(doc.posting_date), -DEFAULT_DAYS))
-	if last:
-		since = max(
-			get_datetime(last.stock_fetched_on or last.creation),
-			get_datetime(add_days(getdate(doc.posting_date), -MAX_DAYS)),
+	codes = [row.item_code for row in items]
+	last_checks = last_daily_checks(doc, codes)
+	default = get_datetime(add_days(getdate(doc.posting_date), -DEFAULT_DAYS))
+	oldest = get_datetime(add_days(getdate(doc.posting_date), -MAX_DAYS))
+	since_of = {
+		code: max(
+			get_datetime(
+				last_checks[code].stock_fetched_on or last_checks[code].creation
+			),
+			oldest,
 		)
+		if code in last_checks
+		else default
+		for code in codes
+	}
+	stock_warehouses = warehouses_of(doc.warehouse)
+	warehouses = {doc.warehouse, *stock_warehouses}
 	ctx = frappe._dict(
 		company=doc.company,
 		warehouse=doc.warehouse,
 		department=doc.get("department"),
 		posting_date=doc.posting_date,
 		fetched_on=doc.get("stock_fetched_on"),
-		since=since,
-		last_check=last,
-		codes=[row.item_code for row in items],
+		warehouses=warehouses,
+		stock_warehouses=stock_warehouses,
+		since=min(since_of.values()),
+		since_of=since_of,
+		last_checks=last_checks,
+		codes=codes,
 		uoms={row.item_code: row.get("stock_uom") for row in items},
 		differences={row.item_code: flt(row.get("difference_qty")) for row in items},
 	)
@@ -814,7 +869,7 @@ def find_reasons(doc, items):
 		kept, explained_by, left_out = choose_lines(
 			flt(row.get("difference_qty")), by_item[row.item_code]
 		)
-		reasons[row.item_code] = verdict(row, kept, explained_by, doc.warehouse)
+		reasons[row.item_code] = verdict(row, kept, explained_by, warehouses)
 		if left_out:
 			reasons[row.item_code] += " " + _(
 				"{0} more records are not listed; see View > Stock Ledger."
@@ -841,7 +896,7 @@ def find_reasons(doc, items):
 						)
 					},
 					"stock_uom": row.get("stock_uom"),
-					"explanation": explain(line, doc.warehouse, row.get("stock_uom")),
+					"explanation": explain(line, warehouses, row.get("stock_uom")),
 				}
 			)
 	return reasons, trail

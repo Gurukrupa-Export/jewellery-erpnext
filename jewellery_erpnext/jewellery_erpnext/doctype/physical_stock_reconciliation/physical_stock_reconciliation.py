@@ -30,6 +30,33 @@ def _counted_rows(doc):
 	]
 
 
+def match_qty_and_weight(row_name, typed, saved, factor):
+	"""``(qty, weight)`` of a gram or carat item, saying the same. ``typed`` and ``saved`` are such pairs.
+	The one changed since the last save sets the other, so a corrected weight reaches the quantity,
+	which is what the daily check compares. Used by the count and by a daily check counted in place."""
+	qty, weight = (flt(value, PRECISION) for value in typed)
+	from_weight = flt(weight / factor, PRECISION)
+	if not weight or qty == from_weight or flt(qty * factor, PRECISION) == weight:
+		return typed
+	qty_changed = not saved or flt(saved[0], PRECISION) != qty
+	weight_changed = not saved or flt(saved[1], PRECISION) != weight
+	if weight_changed and (not qty or not qty_changed):
+		return from_weight, typed[1]
+	if weight_changed:
+		frappe.throw(
+			_(
+				"{0} has quantity {1} but weight {2} g, which is quantity {3}. Correct one of them, or clear one and it is worked out."
+			).format(
+				row_name,
+				f"{qty:.{PRECISION}f}",
+				f"{weight:.{PRECISION}f}",
+				f"{from_weight:.{PRECISION}f}",
+			),
+			title=_("Quantity and Weight Differ"),
+		)
+	return typed[0], flt(qty * factor, PRECISION) if qty_changed else typed[1]
+
+
 class PhysicalStockReconciliation(Document):
 	def before_validate(self):
 		"""Its rows can't change while its Stock Reconciliation is in Send For Approval (the state
@@ -259,38 +286,16 @@ class PhysicalStockReconciliation(Document):
 				)
 			factor = GRAM_FACTORS.get((units.get(row.item_code) or {}).get("stock_uom"))
 			if factor:
-				self.match_qty_and_weight(row, saved.get(row.name), factor)
+				before = saved.get(row.name)
+				row.qty, row.gross_weight = match_qty_and_weight(
+					_("Row #{0}: {1}").format(row.idx, frappe.bold(row.item_code)),
+					(row.qty, row.gross_weight),
+					(before.qty, before.gross_weight) if before else None,
+					factor,
+				)
 			row.counted = int(
 				bool(flt(row.qty) or flt(row.gross_weight) or cint(row.counted))
 			)
-
-	def match_qty_and_weight(self, row, saved, factor):
-		"""The quantity and the weight of a gram or carat item say the same. The one changed since the
-		last save sets the other, so a corrected weight reaches the quantity, which is what the daily
-		check compares."""
-		qty, weight = flt(row.qty, PRECISION), flt(row.gross_weight, PRECISION)
-		from_weight = flt(weight / factor, PRECISION)
-		if not weight or qty == from_weight or flt(qty * factor, PRECISION) == weight:
-			return
-		qty_changed = not saved or flt(saved.qty, PRECISION) != qty
-		weight_changed = not saved or flt(saved.gross_weight, PRECISION) != weight
-		if weight_changed and (not qty or not qty_changed):
-			row.qty = from_weight
-		elif weight_changed:
-			frappe.throw(
-				_(
-					"Row #{0}: {1} has quantity {2} but weight {3} g, which is quantity {4}. Correct one of them, or clear one and it is worked out."
-				).format(
-					row.idx,
-					frappe.bold(row.item_code),
-					f"{qty:.{PRECISION}f}",
-					f"{weight:.{PRECISION}f}",
-					f"{from_weight:.{PRECISION}f}",
-				),
-				title=_("Quantity and Weight Differ"),
-			)
-		elif qty_changed:
-			row.gross_weight = flt(qty * factor, PRECISION)
 
 	@frappe.whitelist()
 	def fetch_daily_stock_items(self):
