@@ -58,6 +58,7 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 	refresh(frm) {
 		dsr_set_formatters();
 		frm._dsr_department = frm.doc.department;
+		frm._dsr_weighed = new Set();
 		frm.set_df_property("physical_stock_reconciliation", "only_select", 1);
 		const editable = dsr_editable(frm);
 		frm.toggle_display("get_physical_recon", editable && !frm.is_new());
@@ -122,8 +123,20 @@ frappe.ui.form.on("Daily Stock Reconciliation", {
 });
 
 frappe.ui.form.on("Daily Stock Comparison", {
-	physical_qty: dsr_mark_counted,
-	physical_weight: dsr_mark_counted,
+	// Clearing the quantity clears the count, so its weight goes too: left behind, it would keep
+	// Counted ticked and make a zero. A weight entered just now stays: the quantity comes from it.
+	async physical_qty(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		if (!flt(row.physical_qty) && flt(row.physical_weight) && !frm._dsr_weighed?.has(cdn)) {
+			await frappe.model.set_value(cdt, cdn, "physical_weight", 0);
+		}
+		dsr_mark_counted(frm, cdt, cdn);
+	},
+	physical_weight(frm, cdt, cdn) {
+		if (flt(locals[cdt][cdn].physical_weight)) frm._dsr_weighed?.add(cdn);
+		else frm._dsr_weighed?.delete(cdn);
+		dsr_mark_counted(frm, cdt, cdn);
+	},
 	counted(frm, cdt, cdn) {
 		dsr_show_difference(frm, locals[cdt][cdn]);
 	},
@@ -134,7 +147,15 @@ frappe.ui.form.on("Daily Stock Comparison", {
 function dsr_mark_counted(frm, cdt, cdn) {
 	const row = locals[cdt][cdn];
 	const counted = flt(row.physical_qty) || flt(row.physical_weight) ? 1 : 0;
-	if (cint(row.counted) !== counted) frappe.model.set_value(cdt, cdn, "counted", counted);
+	if (cint(row.counted) !== counted) {
+		frappe.model.set_value(cdt, cdn, "counted", counted);
+		if (!counted) {
+			frappe.show_alert({
+				message: __("Row {0} is not counted now. Tick Counted if it is really zero.", [row.idx]),
+				indicator: "orange",
+			});
+		}
+	}
 	dsr_show_difference(frm, row);
 }
 
@@ -349,7 +370,7 @@ function dsr_clear_stock(frm) {
 		(table) => frm.clear_table(table)
 	);
 	frm.doc.physical_stock_reconciliation = null;
-	frm.doc.count_source = frm.doc.counted_by = null;
+	frm.doc.count_source = frm.doc.counted_by = frm.doc.counted_for = null;
 	frm.doc.all_items = frm.doc.items_left_out = 0;
 	frm.doc.stock_fetched_on = null;
 	frm.doc.grand_total_gram = 0;

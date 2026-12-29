@@ -120,6 +120,7 @@ frappe.ui.form.on("Physical Stock Reconciliation", {
 	},
 
 	refresh(frm) {
+		frm._daily_weighed = new Set();
 		daily_set_formatter();
 		daily_count_grid(frm);
 		// Opened from the Daily Stock Reconciliation: the link is already set, no change event fires.
@@ -135,8 +136,25 @@ frappe.ui.form.on("Physical Stock Reconciliation", {
 });
 
 frappe.ui.form.on("Child Stock Reconcilation Item", {
-	qty: daily_mark_counted,
-	gross_weight: daily_mark_counted,
+	// Clearing the quantity clears the count, so its weight goes too: left behind, it would keep
+	// Counted ticked and make a zero. A weight entered just now stays: the quantity comes from it.
+	async qty(frm, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		if (
+			frm.doc.daily_stock_reconciliation &&
+			!flt(row.qty) &&
+			flt(row.gross_weight) &&
+			!frm._daily_weighed?.has(cdn)
+		) {
+			await frappe.model.set_value(cdt, cdn, "gross_weight", 0);
+		}
+		daily_mark_counted(frm, cdt, cdn);
+	},
+	gross_weight(frm, cdt, cdn) {
+		if (flt(locals[cdt][cdn].gross_weight)) frm._daily_weighed?.add(cdn);
+		else frm._daily_weighed?.delete(cdn);
+		daily_mark_counted(frm, cdt, cdn);
+	},
 });
 
 // Not counted yet is not zero: show it empty.
