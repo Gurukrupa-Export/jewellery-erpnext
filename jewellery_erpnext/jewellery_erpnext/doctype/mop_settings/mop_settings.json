@@ -170,7 +170,7 @@
    "fieldname": "stock_recon_window_help",
    "fieldtype": "HTML",
    "label": "Stock Reconciliation Window Help",
-   "options": "<div class='alert alert-info' style='font-size:13px;'><b>How the Stock Reconciliation Window works:</b><ul style='margin:6px 0 0 16px;'><li>Set <b>From Time</b> / <b>To Time</b> on each <b>Department</b>.</li><li>While a department's window is <b>open</b>: Stock Reconciliation for it is allowed, and all other stock movement touching it is <b>blocked</b>.</li><li>Outside the window: stock movement is allowed and Stock Reconciliation is <b>blocked</b>.</li><li>A department with <b>no</b> From/To Time set is never restricted.</li><li>Unchecking the box below disables the whole feature immediately.</li></ul></div>"
+   "options": "<div class='alert alert-info' style='font-size:13px;'><b>How the Stock Reconciliation Window works:</b><ul style='margin:6px 0 0 16px;'><li>Set <b>From Time</b> / <b>To Time</b> on each <b>Department</b>.</li><li>While a department's window is <b>open</b>: Stock Reconciliation for it is allowed, and stock movement between it and another department is <b>blocked</b>. Work inside the department goes on.</li><li>Outside the window: stock movement is allowed and Stock Reconciliation is <b>blocked</b>, and a Daily Stock Reconciliation can't be fetched or counted.</li><li>A department with <b>no</b> From/To Time set is never restricted.</li><li>Unchecking the box below disables the whole feature immediately.</li></ul></div>"
   },
   {
    "default": "0",
@@ -363,7 +363,7 @@
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2026-12-02 12:00:00.000000",
+ "modified": "2026-12-29 20:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "MOP Settings",

@@ -4654,14 +4654,15 @@ class TestCurrentOperationGuardMovementFreeze(IntegrationTestCase):
 					self._check_if_latest(values, 0)
 				self.assertEqual(self.calls, [])
 
-	def test_an_open_reconciliation_window_is_refused_before_any_lock_too(self):
-		with self.assertRaisesRegex(
-			frappe.ValidationError, "Stock transactions are temporarily blocked"
-		):
+	def test_an_open_reconciliation_window_does_not_stop_work_inside_the_department(
+		self,
+	):
+		self.assertEqual(
 			self._check_if_latest(
 				{"type": "Receive", "docstatus": 1}, 0, eod=False, window=True
-			)
-		self.assertEqual(self.calls, [])
+			),
+			["receive pre-locks", "block", "own rows (Frappe)"],
+		)
 
 	def test_cancels_updates_after_submit_and_discards_are_not_refused_here(self):
 		"""Exactly what the doc_events gate: a cancel is refused by before_cancel before

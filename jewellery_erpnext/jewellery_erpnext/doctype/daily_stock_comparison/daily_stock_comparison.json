@@ -32,7 +32,8 @@
    "label": "Item Code",
    "options": "Item",
    "read_only": 1,
-   "sticky": 1
+   "sticky": 1,
+   "width": "130"
   },
   {
    "fieldname": "item_name",
@@ -69,7 +70,7 @@
    "label": "System Qty",
    "precision": "3",
    "read_only": 1,
-   "width": "85"
+   "width": "95"
   },
   {
    "columns": 2,
@@ -78,7 +79,7 @@
    "in_list_view": 1,
    "label": "Physical Qty",
    "precision": "3",
-   "width": "90"
+   "width": "98"
   },
   {
    "default": "0",
@@ -87,7 +88,8 @@
    "label": "Counted",
    "columns": 1,
    "in_list_view": 1,
-   "description": "Ticks itself with a quantity or weight. Tick it by hand for a real zero."
+   "description": "Ticks itself with a quantity or weight. Tick it by hand for a real zero.",
+   "width": "72"
   },
   {
    "columns": 2,
@@ -95,10 +97,10 @@
    "fieldname": "difference_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Diff. Qty",
+   "label": "Difference",
    "precision": "3",
    "read_only": 1,
-   "width": "75"
+   "width": "94"
   },
   {
    "fieldname": "column_break_weight",
@@ -121,25 +123,23 @@
    "precision": "3"
   },
   {
-   "columns": 2,
    "description": "Physical Weight - System Weight. 0 for units without a weight, such as Nos.",
    "fieldname": "difference_weight",
    "fieldtype": "Float",
-   "in_list_view": 1,
-   "label": "Diff. (g)",
+   "label": "Difference (g)",
    "precision": "3",
    "read_only": 1,
    "width": "85"
   },
   {
-   "columns": 3,
+   "columns": 2,
    "description": "Not Counted, Matched, Within Tolerance, Excess or Shortage.",
    "fieldname": "status",
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Status",
    "read_only": 1,
-   "width": "120"
+   "width": "112"
   },
   {
    "description": "From Company, section Daily Stock Reconciliation Tolerance, by item group. A bigger difference needs approval.",
@@ -155,19 +155,18 @@
    "read_only": 1
   },
   {
-   "columns": 8,
    "description": "What the ERPNext records say about this difference. A lead to check, not a proof.",
    "fieldname": "likely_reason",
    "fieldtype": "Small Text",
-   "in_list_view": 1,
    "label": "Likely Reason",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   }
  ],
- "grid_page_length": 100000,
+ "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-12-29 14:00:00.000000",
+ "modified": "2026-12-29 21:30:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Comparison",

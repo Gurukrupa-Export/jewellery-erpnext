@@ -49,6 +49,8 @@ MAX_DAYS = 31
 MAX_LINES_PER_ITEM = 20
 MAX_RECENT_MOVEMENTS = 5
 MAX_LEDGER_ROWS = 5000
+# A record that explains less than this share of a difference is not given as its reason.
+MIN_PART = 0.1
 
 SAME, PART, RELATED = "Same Quantity", "Part", "Related"
 
@@ -87,6 +89,10 @@ ADDITIVE = (AFTER_FETCH, UNPOSTED, DRAFT_ENTRY, IN_TRANSIT)
 # of the difference. The other sources only have the same quantity by the look of it ("possible"); a
 # smaller reservation, correction or entry is normal business and says nothing.
 LIKELY = (*ADDITIVE, EARLIER, CANCELLED)
+
+# How sure an answer is.
+LIKELY_LABEL, POSSIBLE_LABEL = "Likely", "Possible"
+PARTLY_LABEL, NOT_EXPLAINED_LABEL = "Partly Explained", "Not Explained"
 
 
 def _same(a, b):
@@ -192,7 +198,7 @@ def _document(line):
 	return ", ".join(parts)
 
 
-def explain(line, warehouse, uom=None):
+def explain(line, warehouse, uom=None, documents=True):
 	"""One plain sentence: what happened, where, who, when, and why it makes a difference."""
 	qty, where, document = _qty(line.qty, uom), _where(line, warehouse), _document(line)
 	out = line.effect < 0
@@ -253,29 +259,143 @@ def explain(line, warehouse, uom=None):
 	text = " ".join(
 		texts[line.source].format(qty=qty, where=where, other=line.other or "").split()
 	).replace(" .", ".")
-	return f"{text} ({document})" if document else text
+	return f"{text} ({document})" if document and documents else text
 
 
-def verdict(item, lines, explained_by, warehouse):
-	"""The Likely Reason of one item."""
-	uom, difference = item.get("stock_uom"), flt(item.get("difference_qty"))
-	if len(explained_by) == 1:
-		label = (
-			_("Likely: {0}") if explained_by[0].source in LIKELY else _("Possible: {0}")
-		)
-		return label.format(explain(explained_by[0], warehouse, uom))
-	if explained_by:
-		documents = ", ".join(
-			dict.fromkeys(cstr(x.voucher_no) for x in explained_by if x.voucher_no)
-		)
-		return _("Likely: {0} open movements together make {1}: {2}.").format(
-			len(explained_by), _qty(difference, uom), documents
-		)
+def what_to_do(line):
+	"""The next step for a person. Nothing here is done by the check itself."""
+	short = line.effect < 0
+	texts = {
+		UNPOSTED: _(
+			"Let the end-of-day sync post it, then fetch the stock and compare again."
+		),
+		DRAFT_ENTRY: _(
+			"Did the material really move? Yes: submit this entry. No: delete it. Then fetch the stock again."
+		),
+		AFTER_FETCH: _("Fetch the stock again and count this item again."),
+		IN_TRANSIT: _("If the material has arrived, receive this entry in ERPNext."),
+		CANCELLED: (
+			_(
+				"Look for the material. If it did not come back, the entry has to be made again."
+			)
+			if short
+			else _(
+				"Ask why it was cancelled. If the material is still here, the entry has to be made again."
+			)
+		),
+		EARLIER: _("Settle the old difference first: open that check and its reason."),
+		SWAPPED: _("Weigh both items again and look at their labels."),
+		ELSEWHERE: (
+			_("Look for it in {0}.").format(line.other)
+			if short
+			else _("Ask {0} whether this material is theirs.").format(line.other)
+		),
+		CORRECTED: _(
+			"Open the Stock Reconciliation and check this item's quantity with the person who entered it."
+		),
+		RESERVED: _(
+			"Look at the material kept for this work order. If it was handed over, its entry is missing."
+		),
+		SAME_QTY_ENTRY: (
+			_("Ask the person who entered it whether the material really arrived.")
+			if short
+			else _("Ask the person who entered it whether the material really left.")
+		),
+	}
+	return texts.get(line.source)
+
+
+def _numbers(lines):
+	return ", ".join(dict.fromkeys(cstr(x.voucher_no) for x in lines if x.voucher_no))
+
+
+def _open_parts(lines, difference):
+	"""The open movements that together explain a part of the difference, or the biggest single record.
+	Less than ``MIN_PART`` of it is no reason; the record still shows as evidence."""
 	parts = [line for line in lines if line.match == PART]
-	if parts:
-		return _("Partly explained, no record makes the full {0}. Closest: {1}").format(
-			_qty(difference, uom), explain(parts[0], warehouse, uom)
+	moves = [line for line in parts if line.source in ADDITIVE]
+	if len(moves) < 2 or abs(sum(x.effect for x in moves)) >= abs(difference):
+		moves = sorted(parts, key=lambda x: -abs(x.effect))[:1]
+	known = abs(sum(x.effect for x in moves))
+	return moves if known >= MIN_PART * abs(difference) else []
+
+
+def answer(item, lines, explained_by, warehouse, documents=False):
+	"""Why one item differs, in the columns of "Why the Stock Does Not Match":
+
+	    certainty     Likely / Possible / Partly Explained / Not Explained
+	    reason        what happened, in a few words
+	    explanation   the whole sentence, one line per record
+	    what_to_do    the next step
+
+	The page shows document, person and time as evidence below it; ``documents`` puts them in the text.
+	"""
+	uom, difference = item.get("stock_uom"), flt(item.get("difference_qty"))
+	within = item.get("status") == "Within Tolerance"
+	if explained_by:
+		first = explained_by[0]
+		likely = first.source in LIKELY
+		out = {
+			"certainty": LIKELY_LABEL if likely else POSSIBLE_LABEL,
+			"reason": ", ".join(dict.fromkeys(_(x.source) for x in explained_by)),
+			"explanation": "\n".join(
+				explain(x, warehouse, uom, documents) for x in explained_by
+			),
+			"what_to_do": " ".join(
+				dict.fromkeys(filter(None, (what_to_do(x) for x in explained_by)))
+			),
+		}
+		if len(explained_by) > 1:
+			out["explanation"] = (
+				_("{0} open movements together make {1}:").format(
+					len(explained_by), _qty(difference, uom)
+				)
+				+ "\n"
+				+ out["explanation"]
+			)
+		# Another record that fits as well: say so, or the first one looks like the only one.
+		others = _numbers(
+			x
+			for x in lines
+			if x not in explained_by
+			and x.match == SAME
+			and (x.source in LIKELY) == likely
+			and x.voucher_no != first.voucher_no
 		)
+		if others and len(explained_by) == 1:
+			out["explanation"] += "\n" + _("The same quantity is also in: {0}.").format(
+				others
+			)
+		return out
+
+	parts = _open_parts(lines, difference)
+	if parts:
+		known = abs(sum(x.effect for x in parts))
+		return {
+			"certainty": PARTLY_LABEL,
+			"reason": ", ".join(dict.fromkeys(_(x.source) for x in parts)),
+			"explanation": "\n".join(
+				[
+					_(
+						"{0} of {1} is explained. No record was found for the other {2}."
+					).format(
+						_qty(known, uom),
+						_qty(difference, uom),
+						_qty(abs(difference) - known, uom),
+					),
+					*(explain(x, warehouse, uom, documents) for x in parts),
+				]
+			),
+			"what_to_do": " ".join(
+				dict.fromkeys(
+					[
+						*filter(None, (what_to_do(x) for x in parts)),
+						_("Count the item again for the rest."),
+					]
+				)
+			),
+		}
+
 	last = next(
 		(
 			x
@@ -285,11 +405,37 @@ def verdict(item, lines, explained_by, warehouse):
 		None,
 	)
 	text = _("No ERPNext record explains {0}.").format(_qty(difference, uom))
-	if item.get("status") != "Within Tolerance":
-		text += " " + _("Count again.")
 	if last:
-		text += " " + _("Last movement: {0}").format(explain(last, warehouse, uom))
-	return text
+		text += "\n" + _("Last movement: {0}").format(
+			explain(last, warehouse, uom, documents)
+		)
+	if within:
+		todo = _("Nothing to do: it is within the tolerance.")
+	elif last:
+		todo = _(
+			"Count again. If it is still different, ask the person who entered the last movement."
+		)
+	else:
+		todo = _("Count again. Check that the right item was weighed.")
+	return {
+		"certainty": NOT_EXPLAINED_LABEL,
+		"reason": _("No record found"),
+		"explanation": text,
+		"what_to_do": todo,
+	}
+
+
+def in_one_text(found):
+	"""The Likely Reason of a row: the answer as running text, also for notifications."""
+	explanation = cstr(found.get("explanation")).replace("\n", " ")
+	if found.get("certainty") in (None, NOT_EXPLAINED_LABEL):
+		return " ".join(filter(None, (explanation, found.get("what_to_do"))))
+	return f"{_(found['certainty'])}: {explanation}"
+
+
+def verdict(item, lines, explained_by, warehouse):
+	"""The Likely Reason of one item."""
+	return in_one_text(answer(item, lines, explained_by, warehouse, documents=True))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -821,11 +967,11 @@ def last_daily_checks(doc, item_codes):
 
 
 def find_reasons(doc, items):
-	"""``({item_code: likely reason}, [trail rows])`` for the comparison rows ``items`` of a Daily
-	Stock Reconciliation that do not match."""
+	"""``({item_code: likely reason}, [trail rows], {item_code: answer})`` for the comparison rows
+	``items`` of a Daily Stock Reconciliation that do not match."""
 	items = [row for row in items if flt(row.get("difference_qty"))]
 	if not items:
-		return {}, []
+		return {}, [], {}
 	codes = [row.item_code for row in items]
 	last_checks = last_daily_checks(doc, codes)
 	default = get_datetime(add_days(getdate(doc.posting_date), -DEFAULT_DAYS))
@@ -864,16 +1010,19 @@ def find_reasons(doc, items):
 	by_item = defaultdict(list)
 	for line in lines:
 		by_item[line.item_code].append(line)
-	reasons, trail = {}, []
+	reasons, trail, answers = {}, [], {}
 	for row in items:
 		kept, explained_by, left_out = choose_lines(
 			flt(row.get("difference_qty")), by_item[row.item_code]
 		)
+		found = answers[row.item_code] = answer(row, kept, explained_by, warehouses)
 		reasons[row.item_code] = verdict(row, kept, explained_by, warehouses)
 		if left_out:
-			reasons[row.item_code] += " " + _(
+			more = _(
 				"{0} more records are not listed; see View > Stock Ledger."
 			).format(left_out)
+			found["explanation"] += "\n" + more
+			reasons[row.item_code] += " " + more
 		for line in kept:
 			trail.append(
 				{
@@ -899,4 +1048,4 @@ def find_reasons(doc, items):
 					"explanation": explain(line, warehouses, row.get("stock_uom")),
 				}
 			)
-	return reasons, trail
+	return reasons, trail, answers
