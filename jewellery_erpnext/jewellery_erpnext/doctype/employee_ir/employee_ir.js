@@ -270,7 +270,7 @@ frappe.ui.form.on("Employee IR", {
 						item.manufacturing_operation == values.name
 				);
 				if (!on_form) {
-					let row = frm.add_child("employee_ir_operations", {
+					let row = add_scanned_row_on_top(frm, "employee_ir_operations", {
 						manufacturing_work_order: values.manufacturing_work_order,
 						manufacturing_operation: values.name,
 						qc: a.name,
@@ -282,7 +282,6 @@ frappe.ui.form.on("Employee IR", {
 						gemstone_pcs: values.gemstone_pcs,
 						tree_number: tree_number,
 					});
-					frm.refresh_field("employee_ir_operations");
 					apply_tree_header(frm);
 					load_repeat_flag(frm);
 				}
@@ -441,6 +440,17 @@ frappe.ui.form.on("Employee IR", {
 		clear_operations_table(frm);
 	},
 });
+// The newest scan goes in as row 1, so its weights are in view without scrolling.
+// frm.add_child can only append; frappe.model.add_child takes a position and renumbers the rest.
+function add_scanned_row_on_top(frm, fieldname, values) {
+	const doctype = frappe.meta.get_docfield(frm.doctype, fieldname).options;
+	const row = $.extend(frappe.model.add_child(frm.doc, doctype, fieldname, 1), values);
+	frm.refresh_field(fieldname);
+	const pager = frm.fields_dict[fieldname].grid.grid_pagination;
+	if (pager.page_index != 1) pager.go_to_page(1);
+	return row;
+}
+
 // The query-context fields (department, type, operation, employee, subcontracting,
 // subcontractor) narrow which Manufacturing Operations are eligible for the table, so
 // rows scanned under the old context are invalid once one of them changes and must be
