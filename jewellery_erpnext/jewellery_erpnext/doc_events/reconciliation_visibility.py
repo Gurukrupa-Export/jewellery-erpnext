@@ -1,8 +1,8 @@
 """Who sees which Daily and Physical Stock Reconciliations.
 
 A user sees those of the department in their own active Employee record: in the list, in link fields,
-in reports and when opening one. A System Manager and the Chief of Production (who approves the
-checks of every department) see all. One without a department is seen by who made it.
+in reports and when opening one. A System Manager and who approves in the Workflow of the Daily Stock
+Reconciliation (the checks of every department) see all. One without a department is seen by who made it.
 
 Frappe permission hooks can only take access away, so the role permissions stay as they are. Code that
 reads with ``frappe.get_all`` or ``ignore_permissions`` is not affected.
@@ -10,11 +10,16 @@ reads with ``frappe.get_all`` or ``ignore_permissions`` is not affected.
 
 import frappe
 
-SEES_ALL = {"System Manager", "Chief of Production"}
+from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.workflow_roles import (
+	approver_roles,
+)
 
 
 def sees_all(user):
-	return user == "Administrator" or bool(SEES_ALL & set(frappe.get_roles(user)))
+	if user == "Administrator":
+		return True
+	roles = set(frappe.get_roles(user))
+	return "System Manager" in roles or bool(roles & approver_roles())
 
 
 def department_of(user):

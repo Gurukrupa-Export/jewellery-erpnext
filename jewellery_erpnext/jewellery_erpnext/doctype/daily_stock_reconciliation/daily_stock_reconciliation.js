@@ -211,7 +211,8 @@ function dsr_show_weight_difference(frm, row) {
 
 // A scan ticks the work order. One that is not in the list is added: the save says where ERPNext has it.
 async function dsr_scan_work_order(frm) {
-	const name = (frm.doc.scan_work_order || "").trim();
+	// Work order names are in upper case; the server compares them letter by letter.
+	const name = (frm.doc.scan_work_order || "").trim().toUpperCase();
 	if (!name) return;
 	frm.set_value("scan_work_order", "");
 	let row = (frm.doc.work_orders || []).find((x) => x.manufacturing_work_order === name);
