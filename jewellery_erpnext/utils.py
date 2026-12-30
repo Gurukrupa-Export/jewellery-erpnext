@@ -923,8 +923,16 @@ def get_serial_bom(serial_no):
 	"""
 	if not serial_no:
 		return None
-	return frappe.db.get_value(
-		"Serial No", serial_no, "custom_bom_no"
-	) or frappe.db.exists(
-		"BOM", {"tag_no": serial_no, "bom_type": "Finish Goods", "docstatus": 1}
+	serial_bom = frappe.db.get_value("Serial No", serial_no, "custom_bom_no")
+	if serial_bom:
+		return serial_bom
+	tagged = frappe.get_all(
+		"BOM",
+		filters={"tag_no": serial_no, "bom_type": "Finish Goods", "docstatus": 1},
+		fields=["name", "custom_creation_doctype"],
+	)
+	# A Sales Order's copy is submitted with the order; it is not the piece's BOM.
+	# Filtered here because a database "!=" would also drop a blank creator.
+	return next(
+		(b.name for b in tagged if b.custom_creation_doctype != "Sales Order"), None
 	)

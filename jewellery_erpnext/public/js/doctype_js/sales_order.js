@@ -1974,6 +1974,11 @@ let set_edit_bom_details = (
 	frappe.db.get_single_value("Jewellery Settings", "gold_gst_rate").then((gold_gst_rate) => {
 		let pending = doc.finding_detail.length;
 		let local_finding_data = [];
+		// Charged per piece: a finding row shows the piece rate as its Making Amount, though
+		// the BOM stores 0 so that the piece is counted once, on the metal row.
+		const metal_charged_per_pc = (doc.metal_detail || []).some(
+			(m) => flt(m.making_rate) && flt(m.making_amount) === flt(m.making_rate) && flt(m.quantity) !== 1
+		);
 		// dialog.fields_dict.finding_detail.df.data = [];
 		$.each(doc.finding_detail, function (index, d) {
 			// finding_amount += amount;
@@ -2047,7 +2052,10 @@ let set_edit_bom_details = (
 						wastage_amount: d.wastage_amount,
 						labour_charge: d.labour_charge,
 						making_rate: making_rate_to_use,
-						making_amount: d.making_amount,
+						making_amount:
+							metal_charged_per_pc && !d.is_customer_item && !flt(d.making_amount)
+								? d.making_rate
+								: d.making_amount,
 						difference: difference_actual_gold_rate,
 						is_customer_item: d.is_customer_item,
 					});
@@ -2518,6 +2526,10 @@ let get_sales_type = (frm) => {
 // One serial, one open Sales Order (doc_events/sales_order_serial_hold.py).
 frappe.ui.form.on("Sales Order", {
 	refresh: function (frm) {
+		// An order's BOMs keep naming it, so Cancel must not offer to cancel them too.
+		const ignored = frm.ignore_doctypes_on_cancel_all || [];
+		if (!ignored.includes("BOM")) frm.ignore_doctypes_on_cancel_all = [...ignored, "BOM"];
+
 		if (!frm.doc.custom_closed) return;
 		frm.disable_save();
 		frm.page.set_indicator(__("Closed"), "gray");
@@ -2573,7 +2585,19 @@ function ask_to_close_sales_orders(holds) {
 					fieldtype: "HTML",
 					options: `${lines.join("")}<p>${__("Close and create a new one?")}</p>`,
 				},
-				{ fieldtype: "Small Text", fieldname: "reason", label: __("Reason"), reqd: 1 },
+				{
+					fieldtype: "Select",
+					fieldname: "reason",
+					label: __("Reason"),
+					options: [
+						"",
+						"Order Requirement Changed",
+						"Duplicate Sales Order",
+						"Wrong Order Entry",
+						"Customer Order Cancelled",
+					],
+					reqd: 1,
+				},
 			],
 			primary_action_label: __("Yes"),
 			primary_action(values) {
