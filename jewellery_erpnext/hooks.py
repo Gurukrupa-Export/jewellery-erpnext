@@ -411,6 +411,10 @@ doc_events = {
 	"Warehouse": {
 		"validate": "jewellery_erpnext.jewellery_erpnext.doc_events.warehouse.validate"
 	},
+	# The roles in the Workflow of the Daily Stock Reconciliation get the rights their steps need.
+	"Workflow": {
+		"on_update": "jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.workflow_roles.on_workflow_update"
+	},
 	"Purchase Order": {
 		"validate": [
 			"jewellery_erpnext.jewellery_erpnext.doc_events.purchase_order.validate",
@@ -570,7 +574,7 @@ permission_query_conditions = {
 	# filters in one place -- the link search runs through frappe.get_list. Types with
 	# no roles listed stay visible to everyone.
 	"Stock Entry Type": "jewellery_erpnext.jewellery_erpnext.doc_events.stock_entry_type.get_permission_query_conditions",
-	# Each user the reconciliations of their own department (System Manager, Chief of Production: all).
+	# Each user the reconciliations of their own department (System Manager and approvers: all).
 	"Daily Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.query_conditions",
 	"Physical Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.query_conditions",
 }

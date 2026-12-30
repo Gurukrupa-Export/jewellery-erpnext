@@ -27,6 +27,9 @@ from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation impo
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
 	work_orders as wo,
 )
+from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
+	workflow_roles as wr,
+)
 from jewellery_erpnext.jewellery_erpnext.doctype.physical_stock_reconciliation import (
 	physical_stock_reconciliation as psr,
 )
@@ -35,6 +38,7 @@ from jewellery_erpnext.patches import (
 	rename_daily_stock_statuses,
 	set_daily_stock_pure_weight,
 	update_daily_stock_approval,
+	use_workflow_roles_in_daily_stock,
 )
 from jewellery_erpnext.patches.add_daily_stock_tolerance_fields import (
 	FIELDS as TOLERANCE_CUSTOM_FIELDS,
@@ -58,11 +62,63 @@ TOLERANCES = {
 	"custom_daily_stock_diamond_tolerance": 0.02,
 }
 WAREHOUSE, KARIGAR, OTHER = "Final Polish WO - T", "Karigar 1 - T", "Waxing - T"
+WAITING = "Send For Approval"
+MAKER, HEAD, ADMIN = "Waxing Executive - T", "Production Head - T", "System Manager"
+
+
+def _workflow(steps=None, states=None, **values):
+	"""A Workflow with the site's own roles: ``steps`` are (state, action, next state, role)."""
+	doc = frappe.new_doc("Workflow")
+	doc.update({"name": "W", "document_type": dsr.DAILY, "is_active": 1, **values})
+	for state, doc_status, role in states or (
+		("Draft", "0", MAKER),
+		(WAITING, "0", HEAD),
+		("Submitted", "1", MAKER),
+		("Cancelled", "2", MAKER),
+	):
+		doc.append(
+			"states", {"state": state, "doc_status": doc_status, "allow_edit": role}
+		)
+	for state, action, next_state, role in steps or (
+		("Draft", "Submit", "Submitted", MAKER),
+		("Draft", "Send For Approval", WAITING, MAKER),
+		(WAITING, "Approve", "Submitted", HEAD),
+		(WAITING, "Send Back", "Draft", HEAD),
+		("Submitted", "Cancel", "Cancelled", MAKER),
+	):
+		doc.append(
+			"transitions",
+			{
+				"state": state,
+				"action": action,
+				"next_state": next_state,
+				"allowed": role,
+			},
+		)
+	return doc
 
 
 def _system_settings(key=None, *args, **kwargs):
 	return {"rounding_method": "Banker's Rounding", "time_zone": "Asia/Kolkata"}.get(
 		key
+	)
+
+
+def _workflow_for_all():
+	"""As the Workflow of the Stock Reconciliation: "All" on every step."""
+	return _workflow(
+		steps=(
+			("Draft", "Submit", "Submitted", "All"),
+			("Draft", "Send For Approval", WAITING, "All"),
+			(WAITING, "Approve", "Submitted", "All"),
+			("Submitted", "Cancel", "Cancelled", "All"),
+		),
+		states=(
+			("Draft", "0", "All"),
+			(WAITING, "0", "All"),
+			("Submitted", "1", "All"),
+			("Cancelled", "2", "All"),
+		),
 	)
 
 
@@ -456,7 +512,7 @@ class TestShopFloorJourneys(_Base):
 
 
 class TestApproval(_Base):
-	STORE, CHIEF = "store@example.com", "chief@example.com"
+	STORE, APPROVER = "store@example.com", "head@example.com"
 
 	def move(
 		self,
@@ -464,7 +520,6 @@ class TestApproval(_Base):
 		after,
 		user,
 		docstatus=0,
-		roles=(),
 		**values,
 	):
 		old = frappe._dict(workflow_state=before)
@@ -484,79 +539,188 @@ class TestApproval(_Base):
 			patch.object(doc, "get_doc_before_save", return_value=old),
 			patch.object(doc, "check_ready"),
 			patch.object(frappe, "session", frappe._dict(user=user)),
-			patch.object(frappe, "get_roles", return_value=list(roles)),
-			patch.object(frappe, "get_all", return_value=[]),
+			patch.object(
+				frappe, "get_roles", side_effect=AssertionError("the Workflow decides")
+			),
 		):
 			doc.validate_approval()
 		return doc
 
 	def refused(self, text, *args, **kwargs):
-		with self.assertRaises(
-			frappe.ValidationError if "role" not in kwargs else kwargs.pop("role")
-		) as caught:
+		with self.assertRaises(frappe.ValidationError) as caught:
 			self.move(*args, **kwargs)
 		self.assertIn(text, str(caught.exception))
 
-	def test_above_tolerance_cannot_be_submitted_directly(self):
-		self.refused(
-			"needs the Chief of Production",
-			dsr.DRAFT,
-			dsr.SUBMITTED,
-			self.STORE,
-			docstatus=1,
+	def test_the_workflow_alone_decides_when_an_approval_is_needed(self):
+		for required in (0, 1):
+			doc = self.move(
+				dsr.DRAFT,
+				dsr.SUBMITTED,
+				self.STORE,
+				docstatus=1,
+				approval_required=required,
+			)
+			self.assertIsNone(doc.chief_approved_by)
+		conditions = {
+			(state, action): condition
+			for state, action, *_, condition in create_daily_stock_reconciliation_workflow.TRANSITIONS
+		}
+		self.assertEqual(conditions[(dsr.DRAFT, "Submit")], "not doc.approval_required")
+		self.assertEqual(
+			conditions[(dsr.DRAFT, "Send For Approval")], "doc.approval_required"
 		)
 
-	def test_within_tolerance_is_submitted_without_approval(self):
-		self.move(
-			dsr.DRAFT, dsr.SUBMITTED, self.STORE, docstatus=1, approval_required=0
-		)
+	def test_a_submit_without_the_buttons_is_a_step_too(self):
+		"""Frappe checks role and condition only when the state changes."""
+		from frappe.model import workflow as core
+
+		def submit(before, state, allowed):
+			"""``allowed``: what the Workflow offers this user in the state ``before``."""
+			doc = frappe.new_doc(dsr.DAILY)
+			doc.update({"name": "DSR-1", "workflow_state": state, "docstatus": 1})
+			doc._doc_before_save = frappe._dict(workflow_state=before)
+			with (
+				patch.object(type(doc.meta), "get_workflow", return_value="W"),
+				patch.object(core.frappe, "get_doc", return_value=_workflow()),
+				patch.object(core, "get_workflow", return_value=_workflow()),
+				patch.object(core, "get_transitions", return_value=allowed),
+				patch.object(doc, "check_ready"),
+				patch.object(doc, "validate_approval"),
+			):
+				doc.before_submit()
+				core.validate_workflow(doc)  # what Frappe runs next
+			return doc.workflow_state
+
+		step = [frappe._dict(next_state=dsr.SUBMITTED)]
+		for before in (dsr.DRAFT, WAITING):
+			for state in (dsr.DRAFT, WAITING, dsr.SUBMITTED):
+				self.assertEqual(submit(before, state, step), dsr.SUBMITTED)
+				self.assertRaises(
+					core.WorkflowPermissionError, submit, before, state, []
+				)
 
 	def test_sending_needs_an_explanation(self):
 		self.refused(
 			"Fill Explanation",
 			dsr.DRAFT,
-			dsr.APPROVAL_STATE,
+			WAITING,
 			self.STORE,
 			explanation=" ",
 		)
-		doc = self.move(dsr.DRAFT, dsr.APPROVAL_STATE, self.STORE)
+		doc = self.move(dsr.DRAFT, WAITING, self.STORE)
+		self.assertEqual(doc.sent_for_approval_by, self.STORE)
+
+	def test_nothing_to_explain_when_the_site_sends_every_check(self):
+		"""The form shows the field only above tolerance."""
+		doc = self.move(
+			dsr.DRAFT, WAITING, self.STORE, explanation="", approval_required=0
+		)
 		self.assertEqual(doc.sent_for_approval_by, self.STORE)
 
 	def test_the_approval_is_recorded(self):
-		doc = self.move(
-			dsr.APPROVAL_STATE,
-			dsr.SUBMITTED,
-			self.CHIEF,
-			docstatus=1,
-			roles=[dsr.CHIEF_ROLE],
-		)
-		self.assertEqual(doc.chief_approved_by, self.CHIEF)
+		"""Of whoever the Workflow let through, also one who counted, from any state it calls waiting."""
+		for state in (WAITING, "Waiting For The Head"):
+			for user in (self.APPROVER, self.STORE):
+				doc = self.move(
+					state,
+					dsr.SUBMITTED,
+					user,
+					docstatus=1,
+					counted_by=self.STORE,
+					sent_for_approval_by=self.STORE,
+				)
+				self.assertEqual(doc.chief_approved_by, user)
+				self.assertEqual(doc.sent_for_approval_by, self.STORE)
 
-	def test_a_chief_may_approve_their_own_check(self):
-		doc = self.move(
-			dsr.APPROVAL_STATE,
-			dsr.SUBMITTED,
-			self.STORE,
-			docstatus=1,
-			roles=[dsr.CHIEF_ROLE],
-			counted_by=self.STORE,
-			sent_for_approval_by=self.STORE,
-		)
-		self.assertEqual(doc.chief_approved_by, self.STORE)
-
-	def test_the_role_is_needed(self):
+	def test_a_waiting_state_may_have_any_name(self):
 		self.refused(
-			"Only a Chief of Production",
-			dsr.APPROVAL_STATE,
-			dsr.SUBMITTED,
-			self.CHIEF,
-			docstatus=1,
-			role=frappe.PermissionError,
+			"Fill Explanation",
+			dsr.DRAFT,
+			"Waiting For The Head",
+			self.STORE,
+			explanation="",
 		)
+		doc = self.move(dsr.DRAFT, "Waiting For The Head", self.STORE)
+		self.assertEqual(doc.sent_for_approval_by, self.STORE)
+
+	def notified(self, before, after, users, may=lambda user: True, workflow=None):
+		"""Who gets the bell, and the message shown instead."""
+		doc = frappe.new_doc(dsr.DAILY)
+		doc.update({"name": "DSR-1", "workflow_state": after, "warehouse": WAREHOUSE})
+		with (
+			patch.object(
+				doc,
+				"get_doc_before_save",
+				return_value=frappe._dict(workflow_state=before),
+			),
+			patch.object(wr, "get_workflow_name", return_value="W"),
+			patch.object(
+				frappe, "get_cached_doc", return_value=workflow or _workflow()
+			),
+			patch.object(
+				dsr, "get_users_with_role", side_effect=lambda role: users.get(role, [])
+			),
+			patch.object(
+				frappe,
+				"has_permission",
+				side_effect=lambda dt, ptype, doc, user: ptype == "submit"
+				and may(user),
+			),
+			patch.object(frappe, "session", frappe._dict(user=self.STORE)),
+			patch.object(dsr, "enqueue_create_notification") as send,
+			patch.object(frappe, "msgprint") as message,
+		):
+			doc.notify_approvers()
+		return (
+			send.call_args.args[0] if send.called else [],
+			message.call_args.args[0] if message.called else "",
+		)
+
+	def test_the_approvers_of_the_workflow_are_told(self):
+		users = {HEAD: [self.APPROVER, "off@example.com"], MAKER: ["other@example.com"]}
+		self.assertEqual(
+			self.notified(
+				dsr.DRAFT, WAITING, users, may=lambda user: user != "off@example.com"
+			),
+			([self.APPROVER], ""),
+		)
+		self.assertEqual(self.notified(WAITING, WAITING, users), ([], ""), "once")
+		self.assertEqual(self.notified(WAITING, dsr.DRAFT, users), ([], ""))
+		to, message = self.notified(dsr.DRAFT, WAITING, {})
+		self.assertEqual(to, [])
+		self.assertIn("set the role in the Workflow", message)
+		self.assertEqual(
+			self.notified(dsr.DRAFT, WAITING, {HEAD: [self.STORE]}),
+			([], ""),
+			"the sender is the approver",
+		)
+
+	def test_each_step_of_a_longer_approval_tells_its_own_role(self):
+		workflow = _workflow(
+			states=(
+				("Draft", "0", MAKER),
+				("Waiting 1", "0", HEAD),
+				("Waiting 2", "0", ADMIN),
+				("Submitted", "1", MAKER),
+			),
+			steps=(
+				("Draft", "Send", "Waiting 1", MAKER),
+				("Waiting 1", "Approve", "Waiting 2", HEAD),
+				("Waiting 2", "Approve", "Submitted", ADMIN),
+			),
+		)
+		users = {HEAD: ["one@example.com"], ADMIN: ["two@example.com"]}
+		for before, after, to in (
+			(dsr.DRAFT, "Waiting 1", "one@example.com"),
+			("Waiting 1", "Waiting 2", "two@example.com"),
+		):
+			self.assertEqual(
+				self.notified(before, after, users, workflow=workflow), ([to], "")
+			)
 
 	def test_send_back_clears_who_sent_it(self):
 		doc = self.move(
-			dsr.APPROVAL_STATE, dsr.DRAFT, self.CHIEF, sent_for_approval_by=self.STORE
+			WAITING, dsr.DRAFT, self.APPROVER, sent_for_approval_by=self.STORE
 		)
 		self.assertIsNone(doc.sent_for_approval_by)
 
@@ -663,7 +827,7 @@ class TestCountFollowsItsDailyCheck(_Base):
 				self.name, self.flags = name, frappe._dict()
 
 			def run(self, what):
-				assert self.flags.ignore_permissions  # the Chief may only read counts
+				assert self.flags.ignore_permissions  # an approver may only read counts
 				if self.name == fails:
 					frappe.throw("Row 1 is wrong")
 				done.append((self.name, what))
@@ -719,7 +883,7 @@ class TestCountFollowsItsDailyCheck(_Base):
 	def test_it_shows_the_state_of_the_daily_check(self):
 		for docstatus, state, shown in (
 			(0, dsr.DRAFT, dsr.DRAFT),
-			(0, dsr.APPROVAL_STATE, dsr.APPROVAL_STATE),
+			(0, WAITING, WAITING),
 			(1, dsr.SUBMITTED, dsr.SUBMITTED),
 		):
 			check = frappe.new_doc(dsr.DAILY)
@@ -879,14 +1043,14 @@ class TestCountFollowsItsDailyCheck(_Base):
 
 	def test_the_state_has_the_name_stock_reconciliation_uses(self):
 		new = update_daily_stock_approval
-		self.assertEqual(new.NEW, dsr.APPROVAL_STATE)
+		self.assertEqual(new.NEW, WAITING)
 		steps = {
 			(state, action, to)
 			for state, action, to, *_ in create_daily_stock_reconciliation_workflow.TRANSITIONS
 		}
 		self.assertIn((dsr.DRAFT, "Submit", dsr.SUBMITTED), steps)
-		self.assertIn((dsr.DRAFT, "Send For Approval", dsr.APPROVAL_STATE), steps)
-		self.assertIn((dsr.APPROVAL_STATE, "Approve", dsr.SUBMITTED), steps)
+		self.assertIn((dsr.DRAFT, "Send For Approval", WAITING), steps)
+		self.assertIn((WAITING, "Approve", dsr.SUBMITTED), steps)
 		workflow = frappe._dict(
 			states=[frappe._dict(state=new.OLD), frappe._dict(state="Draft")],
 			transitions=[
@@ -929,7 +1093,7 @@ class TestCountFollowsItsDailyCheck(_Base):
 	def test_reasons_are_shown_on_a_site_with_its_own_permissions(self):
 		for present, added in (
 			((), []),
-			((0,), ["System Manager", "Chief of Production"]),
+			((0,), ["System Manager"]),
 			((0, 1), []),
 		):
 
@@ -949,7 +1113,7 @@ class TestCountFollowsItsDailyCheck(_Base):
 				self.assertNotIn("write", row)
 
 	def test_never_submitted_ahead_of_its_daily_check(self):
-		for state in (dsr.DRAFT, dsr.APPROVAL_STATE):
+		for state in (dsr.DRAFT, WAITING):
 			with self.assertRaisesRegex(frappe.ValidationError, "submitted together"):
 				self.link(self.count(1), 0, state)
 		self.link(self.count(1), 1, dsr.SUBMITTED)
@@ -1296,7 +1460,7 @@ class TestFiguresStayTrue(_Base):
 					self.assertRaises(frappe.ValidationError, doc.check_ready)
 
 	def test_nothing_changes_while_it_waits_or_on_submit(self):
-		for state, docstatus in ((dsr.APPROVAL_STATE, 0), (dsr.SUBMITTED, 1)):
+		for state, docstatus in ((WAITING, 0), (dsr.SUBMITTED, 1)):
 			for change in (
 				{},
 				{"physical": 100},
@@ -1305,7 +1469,7 @@ class TestFiguresStayTrue(_Base):
 				{"explanation": "Other"},
 				{"physical_stock_reconciliation": "P-2"},
 			):
-				old = self.daily(workflow_state=dsr.APPROVAL_STATE)
+				old = self.daily(workflow_state=WAITING)
 				new = self.daily(
 					**{"workflow_state": state, "docstatus": docstatus, **change}
 				)
@@ -2312,10 +2476,10 @@ class TestWorkOrders(_Base):
 			{"check_type": wo.EMPLOYEE_WORK_ORDER},
 			{},
 		):
-			old = self.check(("A", 9, 1), workflow_state=dsr.APPROVAL_STATE)
+			old = self.check(("A", 9, 1), workflow_state=WAITING)
 			new = self.check(
 				change.pop("found", ("A", 9, 1)),
-				**{"workflow_state": dsr.APPROVAL_STATE, **change},
+				**{"workflow_state": WAITING, **change},
 			)
 			same = new.work_orders[0].physical_weight == 9 and not change
 			with patch.object(new, "get_doc_before_save", return_value=old):
@@ -2505,7 +2669,7 @@ class TestTransitAndWindow(_Base):
 			new.validate()
 
 	def test_material_in_transit(self):
-		pending, submitted = dsr.APPROVAL_STATE, dsr.SUBMITTED
+		pending, submitted = WAITING, dsr.SUBMITTED
 		for before, after, docstatus, refused in (
 			(None, dsr.DRAFT, 0, True),
 			(dsr.DRAFT, dsr.DRAFT, 0, True),
@@ -2539,11 +2703,11 @@ class TestTransitAndWindow(_Base):
 			(self.check(stock_fetched_on="2026-12-28 11:00:00"), old, True),
 			(self.check(physical_stock_reconciliation="P-1"), old, True),
 			(self.check(explanation="Checked twice"), old, False),
-			(self.check(dsr.APPROVAL_STATE), old, False),
+			(self.check(WAITING), old, False),
 			(self.check(dsr.SUBMITTED, 1), old, False),
 			(
 				self.check(dsr.SUBMITTED, 1),
-				self.check(dsr.APPROVAL_STATE),
+				self.check(WAITING),
 				False,
 			),
 		):
@@ -2664,13 +2828,56 @@ class TestDepartmentOfACount(_Base):
 		self.assertEqual([row.item_code for row in doc.items], ["M-22"])
 
 
+class TestChangeHistory(_Base):
+	"""Frappe sends the history to everybody who may open the check: the reasons stay out of it."""
+
+	def check(self, name, reason, **values):
+		doc = frappe.new_doc(dsr.DAILY)
+		doc.update({"name": name, "mismatch_message": reason, **values})
+		doc.append("stock_comparison", {"item_code": "M-22", "likely_reason": reason})
+		doc.append("mismatch_trail", {"item_code": "M-22", "source": reason})
+		return doc
+
+	def test_no_reasons_in_it(self):
+		saved, cancelled = self.check("D-1", "Old"), self.check("D-0", "Cancelled")
+		for before, compared in ((saved, saved), (None, cancelled)):
+			doc = self.check("D-1", "New", amended_from="D-0")
+			doc._doc_before_save = before
+			seen = []
+
+			def base(doc, seen=seen):
+				for each in (doc, doc._doc_before_save):
+					seen.append(
+						(
+							each.name,
+							each.mismatch_message,
+							each.stock_comparison[0].likely_reason,
+							len(each.mismatch_trail),
+						)
+					)
+
+			with (
+				patch.object(Document, "save_version", autospec=True, side_effect=base),
+				patch.object(doc, "amended_original", return_value=cancelled),
+			):
+				doc.save_version()
+			self.assertEqual(
+				seen, [("D-1", None, None, 0), (compared.name, None, None, 0)]
+			)
+			self.assertIs(doc._doc_before_save, before)
+			for each, reason in ((doc, "New"), (compared, compared.mismatch_message)):
+				self.assertIn(reason, ("New", "Old", "Cancelled"))
+				self.assertEqual(each.stock_comparison[0].likely_reason, reason)
+				self.assertEqual(len(each.mismatch_trail), 1)
+
+
 class TestWhoSeesWhat(_Base):
 	USER = "store@example.com"
 
-	def as_user(
-		self, function, *args, roles=("Stock Manager",), own="Dept", saved=None
-	):
+	def as_user(self, function, *args, roles=(MAKER,), own="Dept", saved=None):
 		with (
+			patch.object(wr, "get_workflow_name", return_value="W"),
+			patch.object(frappe, "get_cached_doc", return_value=_workflow()),
 			patch.object(frappe, "get_roles", return_value=list(roles)),
 			patch.object(visibility, "department_of", return_value=own),
 			patch.object(frappe.db, "get_value", return_value=saved),
@@ -2686,7 +2893,7 @@ class TestWhoSeesWhat(_Base):
 			)
 			self.assertNotIn("department = 'Dept'", none)
 			self.assertIn(f"owner = '{self.USER}'", none, "never empty: that is all")
-			for role in ("System Manager", "Chief of Production"):
+			for role in (ADMIN, HEAD):
 				self.assertEqual(
 					self.as_user(
 						visibility.query_conditions, self.USER, doctype, roles=[role]
@@ -2712,7 +2919,7 @@ class TestWhoSeesWhat(_Base):
 		self.assertFalse(sees(None))
 		self.assertTrue(sees(None, owner=self.USER))
 		self.assertTrue(sees(False), "not saved yet")
-		self.assertTrue(sees("Other", roles=["Chief of Production"]))
+		self.assertTrue(sees("Other", roles=[HEAD]))
 
 	def test_both_documents_are_wired(self):
 		from jewellery_erpnext import hooks
@@ -2751,9 +2958,257 @@ class TestWhoSeesWhat(_Base):
 			]
 		self.assertEqual({df.permlevel for df in hidden}, {1})
 		self.assertEqual(
-			{p.role for p in daily.permissions if p.permlevel == 1 and p.read},
-			{"System Manager", "Chief of Production"},
+			{
+				row["role"]
+				for row in frappe.get_file_json(
+					frappe.get_app_path(
+						"jewellery_erpnext",
+						"jewellery_erpnext",
+						"doctype",
+						"daily_stock_reconciliation",
+						"daily_stock_reconciliation.json",
+					)
+				)["permissions"]
+				if row.get("permlevel") == 1
+			},
+			{ADMIN},
+			"the approvers get it from the Workflow",
 		)
+
+
+class TestRolesComeFromTheWorkflow(unittest.TestCase):
+	"""``workflow_roles``: the rights are kept in a dict here, as (doctype, role, level) -> rights."""
+
+	def sync(self, workflow, before=None, rights=None):
+		rights = {} if rights is None else rights
+
+		def set_rights(doctype, role, level=0, give=(), take=()):
+			had = rights.get((doctype, role, level), set())
+			now = set() if "read" in take else (had | set(give)) - set(take)
+			rights[(doctype, role, level)] = now
+			return now != had
+
+		with (
+			patch.object(wr, "set_rights", side_effect=set_rights),
+			patch.object(frappe, "msgprint"),
+		):
+			wr.sync_rights(workflow, before)
+		return {key: value for key, value in rights.items() if value}
+
+	def test_who_approves(self):
+		def approvers(workflow, state=None, name="W"):
+			with (
+				patch.object(wr, "get_workflow_name", return_value=name),
+				patch.object(frappe, "get_cached_doc", return_value=workflow),
+			):
+				return wr.approver_roles(state)
+
+		self.assertEqual(approvers(_workflow()), {HEAD})
+		self.assertEqual(approvers(_workflow(), WAITING), {HEAD})
+		self.assertEqual(approvers(_workflow(), "Draft"), set())
+		self.assertEqual(approvers(_workflow(), name=""), set(), "switched off")
+		self.assertEqual(
+			approvers(_workflow_for_all()), set(), "everybody has this role"
+		)
+		sends_back = _workflow(
+			steps=(
+				(WAITING, "Approve", "Submitted", HEAD),
+				(WAITING, "Send Back", "Draft", MAKER),
+			)
+		)
+		self.assertEqual(approvers(sends_back), {HEAD}, "sending back is not approving")
+
+	def test_each_role_gets_what_its_steps_need(self):
+		rights = self.sync(_workflow())
+		self.assertEqual(
+			rights[(dsr.DAILY, MAKER, 0)],
+			{*wr.OPEN, "write", "create", "amend", "submit", "cancel"},
+		)
+		self.assertEqual(rights[(dsr.DAILY, HEAD, 0)], {*wr.OPEN, "write", "submit"})
+		self.assertEqual(rights[(dsr.DAILY, HEAD, 1)], {"read"}, "the reasons")
+		self.assertNotIn((dsr.DAILY, MAKER, 1), rights)
+		self.assertEqual(
+			rights[(dsr.PHYSICAL, MAKER, 0)], {"read", "write", "create", "amend"}
+		)
+		self.assertEqual(rights[(dsr.PHYSICAL, HEAD, 0)], {"read"})
+		self.assertEqual(
+			self.sync(_workflow_for_all()), {}, "automatic roles get nothing"
+		)
+
+	def test_a_role_that_only_cancels_gets_what_frappe_asks_for(self):
+		only = _workflow(
+			steps=(
+				("Draft", "Submit", "Submitted", MAKER),
+				("Submitted", "Cancel", "Cancelled", HEAD),
+			)
+		)
+		self.assertEqual(
+			self.sync(only)[(dsr.DAILY, HEAD, 0)],
+			{*wr.OPEN, "write", "submit", "cancel"},
+		)
+
+	def test_a_step_taken_away_takes_its_rights(self):
+		viewer = {(dsr.DAILY, "Viewer", 0): {"read"}}
+		rights = {key: set(value) for key, value in viewer.items()}
+		self.sync(_workflow(), rights=rights)
+		rights[(dsr.DAILY, MAKER, 0)].add("share")  # given by hand
+		other = "Manufacturing Head - T"
+		now = _workflow(
+			steps=(
+				("Draft", "Submit", "Submitted", MAKER),
+				("Draft", "Send For Approval", WAITING, MAKER),
+				(WAITING, "Approve", "Submitted", other),
+				("Submitted", "Cancel", "Cancelled", ADMIN),
+			)
+		)
+		after = self.sync(now, before=_workflow(), rights=rights)
+		for level in (0, 1):
+			self.assertNotIn((dsr.DAILY, HEAD, level), after)
+			self.assertIn((dsr.DAILY, other, level), after)
+		self.assertNotIn("cancel", after[(dsr.DAILY, MAKER, 0)])
+		self.assertIn("share", after[(dsr.DAILY, MAKER, 0)])
+		self.assertEqual(after[(dsr.DAILY, "Viewer", 0)], {"read"})
+		self.assertEqual(
+			after[(dsr.PHYSICAL, HEAD, 0)], {"read"}, "a Stock Reconciliation uses it"
+		)
+
+	def test_the_administrator_keeps_every_right(self):
+		started = _workflow(
+			steps=[
+				(state, action, to, role)
+				for state, action, to, role, *_ in create_daily_stock_reconciliation_workflow.TRANSITIONS
+			],
+			states=[
+				row[:3] for row in create_daily_stock_reconciliation_workflow.STATES
+			],
+		)
+		rights = {}
+		self.sync(started, rights=rights)
+		had = {key: set(value) for key, value in rights.items()}
+		self.assertEqual({role for _doctype, role, _level in had}, {ADMIN})
+		after = self.sync(_workflow(), before=started, rights=rights)
+		for key, value in had.items():
+			self.assertEqual(after[key], value)
+
+	def test_only_the_workflow_of_this_document(self):
+		for values, runs in (
+			({}, 1),
+			({"is_active": 0}, 0),
+			({"document_type": "Stock Reconciliation"}, 0),
+		):
+			workflow = _workflow(**values)
+			with (
+				patch.object(wr, "sync_rights") as sync,
+				patch.object(workflow, "get_doc_before_save", return_value="old"),
+			):
+				wr.on_workflow_update(workflow)
+			self.assertEqual(sync.call_count, runs, values)
+			if runs:
+				sync.assert_called_once_with(workflow, "old")
+
+	def test_it_is_wired(self):
+		from jewellery_erpnext import hooks
+
+		self.assertIs(
+			frappe.get_attr(hooks.doc_events["Workflow"]["on_update"]),
+			wr.on_workflow_update,
+		)
+
+	def row(self, custom=None, standard=None, **kwargs):
+		"""``set_rights`` on a site whose rows are ``custom`` (None: only the DocType's, ``standard``)."""
+		tables = {"Custom DocPerm": custom, "DocPerm": standard}
+		saved = []
+
+		def copy(_doctype):
+			if tables["Custom DocPerm"] is None:
+				tables["Custom DocPerm"] = standard
+
+		def get_value(table, _key, fields=None, as_dict=False):
+			found = tables[table]
+			return (frappe._dict(found) if as_dict else found and "ROW") or None
+
+		doc = frappe.new_doc("Custom DocPerm")
+
+		def get_doc(*_args):
+			doc.update(tables["Custom DocPerm"])
+			return doc
+
+		with (
+			patch.object(
+				frappe.db, "exists", side_effect=lambda *a: custom is not None
+			),
+			patch.object(frappe.db, "get_value", side_effect=get_value),
+			patch.object(frappe, "get_doc", side_effect=get_doc),
+			patch.object(frappe, "new_doc", return_value=doc),
+			patch.object(wr, "setup_custom_perms", side_effect=copy) as setup,
+			patch.object(frappe, "delete_doc") as delete,
+			patch.object(frappe, "clear_cache"),
+			patch.object(
+				Document,
+				"save",
+				autospec=True,
+				side_effect=lambda doc, **kw: saved.append(doc),
+			),
+		):
+			changed = wr.set_rights(dsr.DAILY, MAKER, **kwargs)
+		return changed, setup.called, delete.called, saved[0] if saved else None
+
+	def test_one_row_of_role_permissions(self):
+		# Enough already: the DocType's own permissions are not copied.
+		self.assertEqual(
+			self.row(standard={"read": 1, "write": 1}, give={"read"}),
+			(False, False, False, None),
+		)
+		changed, copied, _deleted, row = self.row(
+			custom={}, give={"read", "write"}, level=0
+		)
+		self.assertTrue(changed and copied)
+		self.assertEqual(
+			(row.role, row.parent, row.read, row.write), (MAKER, dsr.DAILY, 1, 1)
+		)
+		for right in ("submit", "cancel", "export", "delete", "share"):
+			self.assertFalse(row.get(right), right)
+		row = self.row(custom={"read": 1, "submit": 1, "share": 1}, take={"submit"})[3]
+		self.assertEqual((row.read, row.submit, row.share), (1, 0, 1))
+		self.assertTrue(self.row(custom={"read": 1}, take={"read"})[2], "row deleted")
+
+	def test_the_patch_replaces_only_the_two_old_roles(self):
+		new = use_workflow_roles_in_daily_stock
+		workflow = _workflow(
+			states=(
+				("Draft", "0", new.STORE),
+				(WAITING, "0", new.CHIEF),
+				("Submitted", "1", MAKER),
+				("Cancelled", "2", MAKER),
+			),
+			steps=(
+				("Draft", "Submit", "Submitted", new.STORE),
+				("Draft", "Send For Approval", WAITING, MAKER),
+				(WAITING, "Approve", "Submitted", new.CHIEF),
+			),
+		)
+		self.assertTrue(new.replace_old_roles(workflow))
+		self.assertEqual(
+			[row.allow_edit for row in workflow.states], [ADMIN, ADMIN, MAKER, MAKER]
+		)
+		self.assertEqual(
+			[row.allowed for row in workflow.transitions], [ADMIN, MAKER, ADMIN]
+		)
+		self.assertFalse(new.replace_old_roles(workflow), "nothing left to replace")
+
+	def test_no_role_is_named_in_the_code(self):
+		"""Only System Manager, who sets the Workflow up."""
+		import inspect
+
+		for module in (dsr, wo, mt, psr, wr, visibility):
+			source = inspect.getsource(module)
+			for role in ("Chief of Production", "Stock Manager"):
+				self.assertNotIn(role, source, module.__name__)
+		for row in (
+			*create_daily_stock_reconciliation_workflow.STATES,
+			*create_daily_stock_reconciliation_workflow.TRANSITIONS,
+		):
+			self.assertIn(ADMIN, row)
 
 
 class TestSummaryTable(_Base):
