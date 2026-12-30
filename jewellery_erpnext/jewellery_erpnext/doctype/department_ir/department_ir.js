@@ -155,7 +155,7 @@ frappe.ui.form.on("Department IR", {
 					// operation on save (validate_and_update_gross_wt_from_mop). Reading the
 					// previous MOP here only put a weight in the grid that the operation does
 					// not hold and that the first save would take back out.
-					frm.add_child("department_ir_operation", {
+					add_scanned_row_on_top(frm, "department_ir_operation", {
 						manufacturing_work_order: values.manufacturing_work_order,
 						manufacturing_operation: values.name,
 						status: values.status,
@@ -168,7 +168,6 @@ frappe.ui.form.on("Department IR", {
 						diamond_pcs: values.diamond_pcs || 0,
 						gemstone_pcs: values.gemstone_pcs || 0,
 					});
-					frm.refresh_field("department_ir_operation");
 					frm.set_value("scan_mwo", "");
 				});
 		}
@@ -213,6 +212,17 @@ var department_filter = function (frm) {
 		},
 	};
 };
+
+// The newest scan goes in as row 1, so its weights are in view without scrolling.
+// frm.add_child can only append; frappe.model.add_child takes a position and renumbers the rest.
+function add_scanned_row_on_top(frm, fieldname, values) {
+	const doctype = frappe.meta.get_docfield(frm.doctype, fieldname).options;
+	const row = $.extend(frappe.model.add_child(frm.doc, doctype, fieldname, 1), values);
+	frm.refresh_field(fieldname);
+	const pager = frm.fields_dict[fieldname].grid.grid_pagination;
+	if (pager.page_index != 1) pager.go_to_page(1);
+	return row;
+}
 
 function set_html(frm) {
 	var template = `
