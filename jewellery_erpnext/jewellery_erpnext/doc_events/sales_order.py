@@ -1221,6 +1221,7 @@ def _outwork_metal_wastage_rate(doc, mc_name, sub_info):
 
 
 def _process_metal_detail1(self, doc, ctx, cctx):
+	doc.flags.metal_charged_per_pc = False
 	if not hasattr(doc, "metal_detail"):
 		return
 	metal_prec = int(ctx.metal_precision or 3)
@@ -1349,6 +1350,9 @@ def _process_metal_detail1(self, doc, ctx, cctx):
 				s.making_amount = (
 					s.making_rate if use_rate_per_pc else s.making_rate * s.quantity
 				)
+				if use_rate_per_pc:
+					doc.flags.metal_charged_per_pc = True
+					doc.flags.metal_rate_per_pc = making_rate
 				s.wastage_rate = wastage
 				s.wastage_amount = (
 					s.wastage_rate * s.amount
@@ -1663,6 +1667,16 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 					if self.customer != "TNCU0101"
 					else f.wastage_rate * f.quantity * self.gold_rate
 				)
+
+	# Charged per piece, a finding shows the same rate as the metal but adds nothing:
+	# the piece is charged once, on the metal row.
+	if doc.flags.metal_charged_per_pc:
+		for f in doc.finding_detail:
+			# A customer's finding keeps its own rate: validate_item_dharm bills rate x weight.
+			if f.is_customer_item:
+				continue
+			f.making_rate = doc.flags.metal_rate_per_pc
+			f.making_amount = 0
 
 	doc.total_finding_amount = sum(flt(r.amount) for r in doc.get("finding_detail", []))
 

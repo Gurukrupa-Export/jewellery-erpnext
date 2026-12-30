@@ -1824,6 +1824,9 @@ def update_making_charges(row, bom_doc, bom_row, gold_rate, cache=None):
 	reads, which are the same for every BOM row of an item; without it every value is
 	queried as before."""
 	bom_doc.set_additional_rate = False
+	# Set by a per-piece metal row, read by the finding rows priced after it.
+	if bom_row.parentfield == "metal_detail" and bom_row.idx == 1:
+		bom_doc.flags.metal_rate_per_pc = None
 
 	item_details = _cached_get_value(
 		cache, "Item", row.item_code, ["item_subcategory", "setting_type"], as_dict=True
@@ -1974,11 +1977,21 @@ def update_making_charges(row, bom_doc, bom_row, gold_rate, cache=None):
 					bom_row.making_rate = rate_per_pc
 					bom_row.making_amount = bom_row.making_rate
 					wastage_rate = flt(making_charges.get("wastage_per_pcs") or 0)
+					if bom_row.parentfield == "metal_detail":
+						bom_doc.flags.metal_rate_per_pc = rate_per_pc
 				else:
 					metal_making_charges = rate_per_gm * bom_row.quantity
 					bom_row.making_rate = rate_per_gm
 					bom_row.making_amount = metal_making_charges
 					wastage_rate = flt(making_charges.get("wastage") or 0)
+			# Same rule as the Sales Order: a per-piece metal charge covers the findings.
+			if (
+				bom_doc.flags.metal_rate_per_pc
+				and bom_row.parentfield == "finding_detail"
+				and not bom_row.is_customer_item
+			):
+				bom_row.making_rate = bom_doc.flags.metal_rate_per_pc
+				metal_making_charges = 0
 			bom_row.making_amount = metal_making_charges
 			bom_row.wastage_rate = wastage_rate
 			bom_row.wastage_amount = bom_row.wastage_rate * bom_row.amount / 100
