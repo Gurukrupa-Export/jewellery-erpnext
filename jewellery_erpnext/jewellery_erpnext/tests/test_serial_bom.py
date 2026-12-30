@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import frappe
 from frappe.tests import IntegrationTestCase
 
+from jewellery_erpnext.jewellery_erpnext.doc_events import sales_order
 from jewellery_erpnext.jewellery_erpnext.doctype.parent_manufacturing_order.parent_manufacturing_order import (
 	ParentManufacturingOrder,
 )
@@ -106,3 +107,47 @@ class TestGetSerialBom(IntegrationTestCase):
 	def test_no_serial_or_no_bom_gives_none(self):
 		self.assertIsNone(get_serial_bom(None))
 		self.assertIsNone(self._bom(None)[0])
+
+
+SO_MOD = "jewellery_erpnext.jewellery_erpnext.doc_events.sales_order"
+
+
+class TestSubmitOrderBoms(IntegrationTestCase):
+	"""An order's BOMs are submitted with it: each material once, large orders in a job."""
+
+	def test_item_rows_are_emptied_before_submit(self):
+		bom = MagicMock(is_default=0, items=["row"])
+		bom.get.side_effect = lambda table: [{"quantity": 1}]
+		with patch(f"{SO_MOD}.frappe.get_doc", return_value=bom), patch(
+			f"{SO_MOD}.frappe.db", MagicMock()
+		):
+			sales_order._submit_order_bom("BOM-1")
+		self.assertEqual(bom.items, [])
+		bom.submit.assert_called_once()
+
+	def _submit(self, count):
+		names = [f"BOM-{i}" for i in range(count)]
+		with patch(f"{SO_MOD}._order_draft_boms", return_value=names), patch(
+			f"{SO_MOD}._submit_order_bom"
+		) as one, patch(f"{SO_MOD}.frappe.enqueue") as enqueue, patch(
+			f"{SO_MOD}.frappe.msgprint"
+		), patch.dict(frappe.flags, {"in_test": False}):
+			sales_order.submit_order_boms(
+				SimpleNamespace(name="SO-1", doctype="Sales Order")
+			)
+		return one.call_count, enqueue.call_count
+
+	def test_a_small_order_submits_in_the_request(self):
+		self.assertEqual(self._submit(2), (2, 0))
+
+	def test_a_large_order_submits_in_a_job(self):
+		self.assertEqual(self._submit(sales_order.SO_BOM_BACKGROUND_THRESHOLD), (0, 1))
+
+	def test_the_job_does_nothing_for_a_cancelled_order(self):
+		db = MagicMock()
+		db.get_value.return_value = 2
+		with patch(f"{SO_MOD}._order_draft_boms", return_value=["BOM-1"]), patch(
+			f"{SO_MOD}._submit_order_bom"
+		) as one, patch(f"{SO_MOD}.frappe.db", db), patch(f"{SO_MOD}.frappe.get_doc"):
+			sales_order.submit_order_boms_in_background("SO-1")
+		one.assert_not_called()

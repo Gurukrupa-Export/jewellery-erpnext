@@ -134,7 +134,7 @@ def _describe(hold):
 		_("Submitted") if hold["docstatus"] else _("Draft"),
 	)
 	if hold["docstatus"]:
-		return message + " " + _("Cancel it first.")
+		return message + " " + _("Cancel or close it first.")
 	if not hold["can_close"]:
 		return message + " " + _("Only its creator or a Sales Manager can close it.")
 	return message + " " + _("Save from the form to close it with a reason.")
