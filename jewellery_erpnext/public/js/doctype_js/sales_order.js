@@ -2518,6 +2518,10 @@ let get_sales_type = (frm) => {
 // One serial, one open Sales Order (doc_events/sales_order_serial_hold.py).
 frappe.ui.form.on("Sales Order", {
 	refresh: function (frm) {
+		// An order's BOMs keep naming it, so Cancel must not offer to cancel them too.
+		const ignored = frm.ignore_doctypes_on_cancel_all || [];
+		if (!ignored.includes("BOM")) frm.ignore_doctypes_on_cancel_all = [...ignored, "BOM"];
+
 		if (!frm.doc.custom_closed) return;
 		frm.disable_save();
 		frm.page.set_indicator(__("Closed"), "gray");
@@ -2573,7 +2577,19 @@ function ask_to_close_sales_orders(holds) {
 					fieldtype: "HTML",
 					options: `${lines.join("")}<p>${__("Close and create a new one?")}</p>`,
 				},
-				{ fieldtype: "Small Text", fieldname: "reason", label: __("Reason"), reqd: 1 },
+				{
+					fieldtype: "Select",
+					fieldname: "reason",
+					label: __("Reason"),
+					options: [
+						"",
+						"Order Requirement Changed",
+						"Duplicate Sales Order",
+						"Wrong Order Entry",
+						"Customer Order Cancelled",
+					],
+					reqd: 1,
+				},
 			],
 			primary_action_label: __("Yes"),
 			primary_action(values) {
