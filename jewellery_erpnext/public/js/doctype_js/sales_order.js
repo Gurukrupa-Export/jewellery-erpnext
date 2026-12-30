@@ -1974,6 +1974,11 @@ let set_edit_bom_details = (
 	frappe.db.get_single_value("Jewellery Settings", "gold_gst_rate").then((gold_gst_rate) => {
 		let pending = doc.finding_detail.length;
 		let local_finding_data = [];
+		// Charged per piece: a finding row shows the piece rate as its Making Amount, though
+		// the BOM stores 0 so that the piece is counted once, on the metal row.
+		const metal_charged_per_pc = (doc.metal_detail || []).some(
+			(m) => flt(m.making_rate) && flt(m.making_amount) === flt(m.making_rate) && flt(m.quantity) !== 1
+		);
 		// dialog.fields_dict.finding_detail.df.data = [];
 		$.each(doc.finding_detail, function (index, d) {
 			// finding_amount += amount;
@@ -2047,7 +2052,8 @@ let set_edit_bom_details = (
 						wastage_amount: d.wastage_amount,
 						labour_charge: d.labour_charge,
 						making_rate: making_rate_to_use,
-						making_amount: d.making_amount,
+						making_amount:
+							metal_charged_per_pc && !flt(d.making_amount) ? d.making_rate : d.making_amount,
 						difference: difference_actual_gold_rate,
 						is_customer_item: d.is_customer_item,
 					});
