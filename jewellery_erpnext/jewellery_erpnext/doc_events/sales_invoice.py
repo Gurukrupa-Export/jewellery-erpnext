@@ -1928,40 +1928,35 @@ def update_bom_details(
 
 		so_item = so_item_map.get(einvoice_item)
 
-		if so_item:
-			amount = so_item.amount
-			qty = so_item.qty
-			rate = so_item.rate
-		else:
-			amount = i.gemstone_rate_for_specified_quantity
-			qty = i.quantity
-			rate = i.total_gemstone_rate
-
-			if is_branch_customer:
-				amount = i.se_rate * i.quantity
-				rate = i.se_rate
-
-		if einvoice_item and not i.is_customer_item:
-			if so_item_map.get(einvoice_item):
-				invoice_data[f"{einvoice_item}"] = {
-					"amount": so_item_map[einvoice_item].amount,
-					"qty": so_item_map[einvoice_item].qty,
-					"rate": so_item_map[einvoice_item].rate,
-					"hsn_code": hsn_code,
-					"uom": uom,
-					"income_account": row.income_account,
-					"cost_center": row.cost_center,
-				}
+		if not i.is_customer_item:
+			if so_item:
+				# The Sales Order line is already the total of every stone.
+				amount, qty, rate = so_item.amount, so_item.qty, so_item.rate
 			else:
-				invoice_data[f"{einvoice_item}"] = {
-					"amount": amount,
-					"qty": i.quantity,
-					"rate": rate,
-					"hsn_code": hsn_code,
-					"uom": uom,
-					"income_account": row.income_account,
-					"cost_center": row.cost_center,
-				}
+				amount = i.gemstone_rate_for_specified_quantity
+				qty = i.quantity
+				rate = i.total_gemstone_rate
+				# A customer can have several sales types, so the invoice's own
+				# type decides whether stones are billed at the stock entry rate.
+				if is_branch_customer and self.sales_type == "Branch Sales":
+					amount = i.se_rate * i.quantity
+					rate = i.se_rate
+
+				billed = invoice_data.get(einvoice_item)
+				if billed:
+					amount = flt(billed["amount"] + flt(amount), 3)
+					qty = flt(billed["qty"] + flt(qty), 3)
+					rate = flt(amount / qty, 2) if qty else 0
+
+			invoice_data[einvoice_item] = {
+				"amount": amount,
+				"qty": qty,
+				"rate": rate,
+				"hsn_code": hsn_code,
+				"uom": uom,
+				"income_account": row.income_account,
+				"cost_center": row.cost_center,
+			}
 
 		if i.is_customer_item:
 			self.is_customer_gemstone = True

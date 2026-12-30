@@ -1,3 +1,4 @@
+import unittest
 from contextlib import ExitStack
 from datetime import date
 from types import SimpleNamespace
@@ -1498,3 +1499,58 @@ class TestGetCustomerMetalPurity(IntegrationTestCase):
 		message = throw.call_args[0][0]
 		self.assertIn("3", message)
 		self.assertIn("CUST-1", message)
+
+
+class TestGemstoneInvoiceLine(unittest.TestCase):
+	"""One e-invoice line holds every gemstone of every item row."""
+
+	def _line(self, sales_type, stones, is_branch_customer="row"):
+		def value(cache, doctype, fieldname=None, *args, **kwargs):
+			if doctype == "E Invoice Item":
+				return ("Studded Gemstone Jewellery", "7113", "Carat")
+			return 2 if fieldname == "custom_precision_variable" else "Internal"
+
+		invoice = frappe._dict(
+			customer="C",
+			company="KG GK Jewellers Private Limited",
+			is_return=1,
+			sales_type=sales_type,
+			gold_rate_with_gst=0,
+		)
+		data = {}
+		with patch.object(si_events, "_cached_get_value", value):
+			for quantity, amount, se_rate in stones:
+				stone = frappe._dict(
+					quantity=quantity,
+					gemstone_rate_for_specified_quantity=amount,
+					total_gemstone_rate=amount / quantity,
+					se_rate=se_rate,
+					is_customer_item=0,
+				)
+				bom = frappe._dict(
+					metal_detail=[],
+					finding_detail=[],
+					diamond_detail=[],
+					gemstone_detail=[stone],
+				)
+				si_events.update_bom_details(
+					invoice,
+					frappe._dict(income_account="I", cost_center="CC"),
+					bom,
+					is_branch_customer,
+					data,
+					cache={},
+				)
+		line = data["Studded Gemstone Jewellery"]
+		return line["qty"], line["rate"], line["amount"]
+
+	def test_stones_are_added_up(self):
+		stones = [(0.15, 19.5, 0), (0.25, 25.5, 0)]
+		self.assertEqual(self._line("Outright", stones, None), (0.4, 112.5, 45.0))
+
+	def test_branch_customer_billed_outright_keeps_the_bom_amount(self):
+		self.assertEqual(self._line("Outright", [(0.13, 15.6, 0)]), (0.13, 120.0, 15.6))
+
+	def test_branch_sales_uses_the_stock_entry_rate(self):
+		qty, rate, amount = self._line("Branch Sales", [(0.5, 15.6, 100)])
+		self.assertEqual((qty, rate, amount), (0.5, 100, 50.0))
