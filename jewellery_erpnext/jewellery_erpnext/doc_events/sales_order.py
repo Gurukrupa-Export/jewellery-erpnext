@@ -1672,6 +1672,9 @@ def _process_finding_detail1(self, doc, ctx, cctx):
 	# the piece is charged once, on the metal row.
 	if doc.flags.metal_charged_per_pc:
 		for f in doc.finding_detail:
+			# A customer's finding keeps its own rate: validate_item_dharm bills rate x weight.
+			if f.is_customer_item:
+				continue
 			f.making_rate = doc.flags.metal_rate_per_pc
 			f.making_amount = 0
 

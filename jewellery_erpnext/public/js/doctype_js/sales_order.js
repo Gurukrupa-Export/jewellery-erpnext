@@ -2053,7 +2053,9 @@ let set_edit_bom_details = (
 						labour_charge: d.labour_charge,
 						making_rate: making_rate_to_use,
 						making_amount:
-							metal_charged_per_pc && !flt(d.making_amount) ? d.making_rate : d.making_amount,
+							metal_charged_per_pc && !d.is_customer_item && !flt(d.making_amount)
+								? d.making_rate
+								: d.making_amount,
 						difference: difference_actual_gold_rate,
 						is_customer_item: d.is_customer_item,
 					});
