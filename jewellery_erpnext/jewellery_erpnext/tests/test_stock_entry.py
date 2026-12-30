@@ -991,6 +991,20 @@ class TestBeforeValidate(_StockEntryTestCase):
 		azv.assert_called_once_with(se)
 		self.assertEqual(row.inventory_type, "Regular Stock")
 
+	def test_item_group_is_taken_from_the_item(self):
+		"""The header totals tell alloy from gold by it; an unknown item keeps what it has."""
+		alloy = self._row(item_code="M-Genia-221", item_group="Metal - V")
+		unknown = self._row(item_code="GONE", item_group="Metal - V")
+		se = self._make_se([alloy, unknown])
+		items = {"M-Genia-221": {"item_group": "Alloy"}}
+		ctx = self._patched_pipeline(bulk_map=patch.object(se_events, "bulk_map", return_value=items))
+		with ctx["validate_ir"], ctx["validate_loss_ownership_carried"], ctx[
+			"validate_pcs"
+		], ctx["validate_metal_properties"], ctx["allow_zero_valuation"], ctx["bulk_map"]:
+			se_events.before_validate(se, method=None)
+		self.assertEqual(alloy.item_group, "Alloy")
+		self.assertEqual(unknown.item_group, "Metal - V")
+
 	def test_batch_tracked_source_without_batch_throws(self):
 		row = self._row(s_warehouse="WH-1")
 		se = self._make_se([row])
