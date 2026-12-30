@@ -24,9 +24,9 @@ fixed while the check waits for approval, and is submitted and cancelled togethe
 
 Everything the user reviews is worked out on the server: the system stock is read again when the
 rows sent differ from the saved ones (they only say which items to check), and once a Physical Stock
-Reconciliation is linked, the physical figures are taken only from it. A counted item above the Company's tolerance needs the Chief of
-Production (``validate_approval``); items nobody counted are only shown. That is checked here and not
-only by the Workflow, so a missing or edited Workflow cannot skip it.
+Reconciliation is linked, the physical figures are taken only from it. ``approval_required`` says that a
+counted item is above tolerance; items nobody counted are only shown. What happens then, and who submits
+and approves, is set in the Workflow (``workflow_roles``), not here.
 """
 
 from decimal import Decimal
@@ -37,6 +37,7 @@ from frappe.desk.doctype.notification_log.notification_log import (
 	enqueue_create_notification,
 )
 from frappe.model.document import Document
+from frappe.model.workflow import set_workflow_state_on_action
 from frappe.utils import (
 	cint,
 	cstr,
@@ -50,7 +51,6 @@ from frappe.utils import (
 from frappe.utils.user import get_users_with_role
 
 from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stock_reonciliation import (
-	APPROVAL_STATE,
 	CHILD_STATUS_FIELD,
 	GRAM_FACTORS,
 	NO_PURE_WEIGHT_GROUPS,
@@ -67,6 +67,9 @@ from jewellery_erpnext.jewellery_erpnext.customization.stock_reconciliation.stoc
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
 	work_orders as wo,
+)
+from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation import (
+	workflow_roles as wr,
 )
 from jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.mismatch_trail import (
 	find_reasons,
@@ -86,11 +89,10 @@ from jewellery_erpnext.utils import bulk_map
 DAILY = "Daily Stock Reconciliation"
 PHYSICAL = "Physical Stock Reconciliation"
 
-# Workflow states (patches.create_daily_stock_reconciliation_workflow).
-DRAFT = "Draft"
+# Workflow states (patches.create_daily_stock_reconciliation_workflow). A draft check in any other state
+# waits for approval, whatever the Workflow calls it.
+DRAFT = wr.DRAFT
 SUBMITTED = "Submitted"
-
-CHIEF_ROLE = "Chief of Production"
 
 # ``count_source``: where the physical figures come from.
 TYPED = "Stock Comparison"
@@ -797,8 +799,16 @@ class DailyStockReconciliation(Document):
 		self.validate_approval()
 
 	def before_submit(self):
+		self.take_workflow_step()
 		self.check_ready()
 		self.validate_approval()  # Frappe does not run before_save on a submit
+
+	def take_workflow_step(self):
+		"""Frappe checks the role and the condition of a step only when the state changes, and a submit
+		without the buttons of the Workflow (API, import) leaves it as it was. So it changes here, and
+		Frappe's check, which runs next, refuses what the Workflow does not allow."""
+		if workflow := self.meta.get_workflow():
+			set_workflow_state_on_action(self, workflow, "submit")
 
 	def check_ready(self):
 		"""Something was fetched and counted, and the figures are what the counts say now."""
@@ -854,8 +864,8 @@ class DailyStockReconciliation(Document):
 		)
 
 	def with_counts(self, docstatus, action, message, title):
-		"""Submit or cancel the counts in ``docstatus``. The Chief of Production who approves may only
-		read them, so the right to do it comes from this check."""
+		"""Submit or cancel the counts in ``docstatus``. Who approves may only read them, so the right to
+		do it comes from this check."""
 		for name in self.physical_documents(docstatus=docstatus):
 			count = frappe.get_doc(PHYSICAL, name)
 			count.flags.ignore_permissions = True
@@ -906,6 +916,9 @@ class DailyStockReconciliation(Document):
 	def save_version(self):
 		"""Frappe sends the change history to everyone who may open the check, so the fields that need a
 		permission level (the reasons) are left out of it."""
+		before = self._doc_before_save
+		# A new amendment is compared with the cancelled check: clear that one too.
+		self._doc_before_save = before or self.amended_original()
 		docs = [doc for doc in (self, self._doc_before_save) if doc]
 		kept = [
 			(row, df, row.get(df.fieldname))
@@ -919,6 +932,7 @@ class DailyStockReconciliation(Document):
 				row.__dict__[df.fieldname] = [] if df.fieldtype == "Table" else None
 			super().save_version()
 		finally:
+			self._doc_before_save = before
 			for row, df, value in kept:
 				row.__dict__[df.fieldname] = value
 
@@ -1900,19 +1914,14 @@ class DailyStockReconciliation(Document):
 			)
 
 	def validate_approval(self):
-		"""Record who sent and who approved, and refuse a submit that skipped the approval."""
+		"""Record who sent and who approved. Whether a step is allowed, and to whom, the Workflow says."""
 		old = self.get_doc_before_save()
 		before = (old.workflow_state if old else None) or DRAFT
 		after = self.workflow_state or DRAFT
-		if before == DRAFT and after == APPROVAL_STATE:
+		if before == DRAFT and after != DRAFT and self.docstatus == 0:
 			self.check_ready()
-			if not self.approval_required:
-				frappe.throw(
-					_(
-						"Nothing counted is above tolerance. Submit it, no approval is needed."
-					)
-				)
-			if not cstr(self.explanation).strip():
+			# The form shows the field only above tolerance.
+			if self.approval_required and not cstr(self.explanation).strip():
 				frappe.throw(
 					_(
 						"Fill Explanation for Approval: what was checked and what you think happened."
@@ -1923,8 +1932,7 @@ class DailyStockReconciliation(Document):
 				frappe.session.user,
 				now_datetime(),
 			)
-		elif before == APPROVAL_STATE and self.docstatus == 1:
-			self.check_approver()
+		elif before != DRAFT and self.docstatus == 1:
 			self.chief_approved_by, self.chief_approved_on = (
 				frappe.session.user,
 				now_datetime(),
@@ -1933,49 +1941,39 @@ class DailyStockReconciliation(Document):
 			for field in APPROVAL_FIELDS:
 				self.set(field, None)
 
-		if (
-			self.docstatus == 1
-			and self.approval_required
-			and not self.chief_approved_by
-		):
-			frappe.throw(
-				_(
-					"The difference is above tolerance, so it needs the {0}. Use Send For Approval."
-				).format(_(CHIEF_ROLE)),
-				title=_("Approval Required"),
-			)
-
-	def check_approver(self):
-		"""The approver is a Chief of Production, also of a check they made or counted."""
-		user = frappe.session.user
-		if user == "Administrator":
-			return
-		if CHIEF_ROLE not in frappe.get_roles(user):
-			frappe.throw(
-				_("Only a {0} can approve this.").format(_(CHIEF_ROLE)),
-				frappe.PermissionError,
-			)
+	def approvers(self):
+		"""The users who may take this check forward from the state it waits in."""
+		users = {
+			user
+			for role in wr.approver_roles(self.workflow_state)
+			for user in get_users_with_role(role)
+		}
+		return sorted(
+			user
+			for user in users
+			if frappe.has_permission(DAILY, "submit", doc=self, user=user)
+		)
 
 	def notify_approvers(self):
-		"""Tell the Chief of Production (bell notification) that a check waits for approval."""
+		"""Tell the approvers (bell notification) that a check waits for them."""
 		old = self.get_doc_before_save()
 		state = self.workflow_state
 		if (
 			self.docstatus != 0
-			or state != APPROVAL_STATE
+			or state in (None, "", DRAFT)
 			or (old and old.workflow_state == state)
 		):
 			return
-		chiefs = get_users_with_role(CHIEF_ROLE)
-		if not chiefs:
+		approvers = self.approvers()
+		if not approvers:
 			frappe.msgprint(
 				_(
-					"No user has the role {0}, so nobody was notified. Ask the System Manager to give it."
-				).format(_(CHIEF_ROLE)),
+					"Nobody was notified: no user has a role that can approve this. Ask the System Manager to set the role in the Workflow {0}."
+				).format(DAILY),
 				indicator="orange",
 			)
 			return
-		users = [user for user in chiefs if user != frappe.session.user]
+		users = [user for user in approvers if user != frappe.session.user]
 		if not users:
 			return  # the only one sent it, and may approve it
 		enqueue_create_notification(
