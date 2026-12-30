@@ -89,6 +89,7 @@ doctype_js = {
 }
 
 doctype_list_js = {
+	"Sales Order": "public/js/doctype_list/sales_order_list.js",
 	"Payment Entry": "public/js/doctype_list/payment_entry_list.js",
 }
 
@@ -225,7 +226,10 @@ doc_events = {
 			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.on_cancel",
 			"jewellery_erpnext.jewellery_erpnext.doc_events.serial_reference.clear_serial_reference",
 		],
-		"on_trash": "jewellery_erpnext.jewellery_erpnext.doc_events.serial_reference.clear_serial_reference",
+		"on_trash": [
+			"jewellery_erpnext.jewellery_erpnext.doc_events.serial_reference.clear_serial_reference",
+			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.release_boms_on_delete",
+		],
 		"on_update_after_submit": "jewellery_erpnext.jewellery_erpnext.customization.sales_order.sales_order.on_update_after_submit",
 	},
 	"BOM": {
@@ -595,6 +599,7 @@ override_whitelisted_methods = {
 # links -- receipt, settlement JE, Delivery Note and Sales Invoice. Same effect as
 # Customize Form > Links, but on every site.
 override_doctype_dashboards = {
+	"BOM": "jewellery_erpnext.jewellery_erpnext.doc_events.bom_dashboard.get_data",
 	"Stock Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.stock_entry",
 	"Journal Entry": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.journal_entry",
 	"Delivery Note": "jewellery_erpnext.customer_subcontracting.customer_gold_dashboards.delivery_note",

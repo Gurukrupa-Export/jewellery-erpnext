@@ -15,6 +15,9 @@ from jewellery_erpnext.jewellery_erpnext.doc_events.bom_utils import (
 	clear_kggk_source,
 	set_bom_item_details,
 )
+from jewellery_erpnext.jewellery_erpnext.doc_events.sales_order_serial_hold import (
+	check_serial_hold,
+)
 from jewellery_erpnext.jewellery_erpnext.doc_events.tracking_bom_utils import (
 	keep_po_rate,
 )
@@ -58,6 +61,7 @@ def before_validate(self, method):
 	set_company_address_from_branch(self)
 	validate_sales_type(self)
 	validate_quotation_item(self)
+	check_serial_hold(self)
 	set_repair_serial_bom(self)
 	if should_create_boms_in_background(self):
 		enqueue_bom_creation(self)
@@ -239,6 +243,109 @@ def set_repair_serial_bom(self):
 
 def on_submit(self, method):
 	validate_snc(self)
+	submit_order_boms(self)
+
+
+def submit_order_boms(self):
+	"""Lock the BOMs made for this order, without making any the item's default."""
+	names = _order_draft_boms(self)
+	if len(names) >= SO_BOM_BACKGROUND_THRESHOLD and not frappe.flags.in_test:
+		# Too many to finish inside the web request's time limit.
+		frappe.enqueue(
+			"jewellery_erpnext.jewellery_erpnext.doc_events.sales_order.submit_order_boms_in_background",
+			queue="long",
+			timeout=SO_BOM_JOB_TIMEOUT,
+			job_id=SO_BOM_SUBMIT_JOB_ID.format(self.name),
+			deduplicate=True,
+			enqueue_after_commit=True,
+			sales_order=self.name,
+			user=frappe.session.user,
+		)
+		frappe.msgprint(
+			_("{0} BOMs are being submitted in the background.").format(len(names)),
+			alert=True,
+			indicator="blue",
+		)
+		return
+	for name in names:
+		try:
+			_submit_order_bom(name)
+		except frappe.ValidationError as e:
+			frappe.throw(_("BOM {0} could not be submitted: {1}").format(name, e))
+
+
+def _order_draft_boms(self):
+	row_boms = [row.bom for row in self.items if row.bom]
+	if not row_boms:
+		return []
+	# One query, so rows whose BOM is not to be submitted are never loaded.
+	return frappe.get_all(
+		"BOM",
+		filters={
+			"name": ["in", row_boms],
+			"docstatus": 0,
+			"custom_creation_doctype": self.doctype,
+			"custom_creation_docname": self.name,
+		},
+		pluck="name",
+		order_by="name",
+	)
+
+
+def _submit_order_bom(name):
+	# manufacturing_operation imports modules that import this one.
+	from jewellery_erpnext.jewellery_erpnext.doctype.manufacturing_operation.manufacturing_operation import (
+		_detail_tables_rebuild_items,
+	)
+
+	bom = frappe.get_doc("BOM", name)
+	default_bom = frappe.db.get_value("Item", bom.item, "default_bom")
+	bom.is_default = 0
+	# The BOM hook adds the detail tables' rows again on submit. Hand it an empty table, as
+	# create_finished_goods_bom does, or every material is listed twice.
+	if _detail_tables_rebuild_items(bom):
+		bom.items = []
+	bom.flags.ignore_permissions = True
+	bom.submit()
+	# ERPNext still makes it the default when the item has no submitted default.
+	if bom.is_default:
+		bom.db_set("is_default", 0)
+		frappe.db.set_value("Item", bom.item, "default_bom", default_bom)
+
+
+def submit_order_boms_in_background(sales_order, user=None):
+	"""Submit a large order's BOMs one at a time, committing each.
+
+	Safe to run again: only the order's BOMs still in Draft are picked up.
+	"""
+	if user and frappe.session.user != user:
+		frappe.set_user(user)
+	failed = []
+	for name in _order_draft_boms(frappe.get_doc("Sales Order", sales_order)):
+		try:
+			# Locked until the commit, so the order cannot be cancelled mid-submit.
+			docstatus = frappe.db.get_value(
+				"Sales Order", sales_order, "docstatus", for_update=True
+			)
+			if docstatus != 1:
+				break
+			_submit_order_bom(name)
+			frappe.db.commit()
+		except Exception as e:
+			frappe.db.rollback()
+			if frappe.db.is_deadlocked(e) or frappe.db.is_timedout(e):
+				raise frappe.RetryBackgroundJobError from e
+			failed.append(name)
+			frappe.log_error(title=f"BOM {name} not submitted — {sales_order}")
+
+	if failed:
+		message = _(
+			"These BOMs could not be submitted and are still in Draft: {0}"
+		).format(", ".join(failed))
+		frappe.get_doc("Sales Order", sales_order).add_comment("Info", message)
+		frappe.db.commit()
+		frappe.publish_realtime("msgprint", message, user=user)
+	frappe.db.rollback()  # releases the lock if the order was no longer submitted
 
 
 def before_submit(self, method):
@@ -246,7 +353,24 @@ def before_submit(self, method):
 		frappe.throw(_("Invoice Item table is mandatory for submission."))
 
 
+def release_boms_on_delete(self, method):
+	"""A BOM naming this order as its creator must not stop the draft being deleted."""
+	for bom in frappe.get_all(
+		"BOM",
+		filters={
+			"custom_creation_doctype": self.doctype,
+			"custom_creation_docname": self.name,
+		},
+		pluck="name",
+	):
+		frappe.db.set_value(
+			"BOM", bom, "custom_creation_docname", None, update_modified=False
+		)
+
+
 def on_cancel(self, method):
+	# The order's BOMs keep naming it; that must not block the cancel.
+	self.ignore_linked_doctypes = [*(self.get("ignore_linked_doctypes") or []), "BOM"]
 	for row in self.items:
 		# Cancel tracking BOM if present
 		if row.custom_tracking_bom:
@@ -2020,6 +2144,10 @@ def create_serial_no_bom(self, row, ctx=None):
 			"Customer", self.customer, "custom_ignore_po_creation_for_certification"
 		)
 	doc = frappe.copy_doc(bom_doc)
+	# The copy carries the source BOM's creator (Serial Number Creator). The order's name
+	# is set after the save: a new order is not in the database yet.
+	doc.custom_creation_doctype = self.doctype
+	doc.custom_creation_docname = None
 	clear_kggk_source(doc)
 	set_self_item_do_not_explode(doc)
 	doc.customer = self.customer
@@ -2178,6 +2306,7 @@ def _process_single_row(self, row, ctx):
 		_update_bom_totals(self, doc, row, ctx, item_code, serial_no, cctx=cctx)
 
 		doc.save(ignore_permissions=True)
+		doc.db_set("custom_creation_docname", self.name)
 		row.bom = doc.name
 		row.bom_no = doc.name
 
@@ -2418,6 +2547,7 @@ def create_new_bom1(self):
 SO_BOM_BACKGROUND_THRESHOLD = 50
 SO_BOM_JOB_PENDING_KEY = "so_bom_job_pending:{}"
 SO_BOM_JOB_ID = "so_bom::{}"
+SO_BOM_SUBMIT_JOB_ID = "so_bom_submit::{}"
 SO_BOM_JOB_TIMEOUT = 30 * 60
 SO_BOM_JOB_DONE_EVENT = "so_bom_job_done"
 
@@ -2722,7 +2852,7 @@ def validate_snc(self):
 	status = "Active" if self.docstatus == 2 else "Reserved"
 	set_value_for_names("Serial No", serial_nos, {"status": status})
 
-			# frappe.enqueue(enqueue_submit_bom, job_name="Submitting SO BOM", bom=row.bom)
+	# frappe.enqueue(enqueue_submit_bom, job_name="Submitting SO BOM", bom=row.bom)
 
 
 # def enqueue_submit_bom(bom):
