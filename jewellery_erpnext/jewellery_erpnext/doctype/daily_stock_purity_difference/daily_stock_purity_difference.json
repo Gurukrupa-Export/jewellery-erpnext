@@ -21,7 +21,8 @@
    "in_list_view": 1,
    "label": "Item Group",
    "options": "Item Group",
-   "read_only": 1
+   "read_only": 1,
+   "width": "105"
   },
   {
    "columns": 1,
@@ -30,7 +31,8 @@
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Purity",
-   "read_only": 1
+   "read_only": 1,
+   "width": "65"
   },
   {
    "columns": 1,
@@ -39,48 +41,54 @@
    "in_list_view": 1,
    "label": "UOM",
    "options": "UOM",
-   "read_only": 1
+   "read_only": 1,
+   "width": "60"
   },
   {
    "columns": 2,
    "fieldname": "positive_difference_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Excess Quantity",
+   "label": "Positive Quantity",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "125"
   },
   {
    "columns": 1,
    "fieldname": "pure_positive_difference_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Pure Excess",
+   "label": "Pure Positive",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "110"
   },
   {
    "columns": 2,
    "fieldname": "negative_difference_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Shortage Quantity",
+   "label": "Negative Quantity",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "130"
   },
   {
    "columns": 1,
    "fieldname": "pure_negative_difference_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Pure Shortage",
+   "label": "Pure Negative",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "115"
   }
  ],
+ "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-12-28 14:00:00.000000",
+ "modified": "2026-12-29 22:30:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Purity Difference",

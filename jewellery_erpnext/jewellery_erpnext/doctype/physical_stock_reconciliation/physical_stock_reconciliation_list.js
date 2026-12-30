@@ -1,7 +1,7 @@
-// A draft Physical Stock Reconciliation shows its Stock Reconciliation's workflow state (Draft, Send For
-// Approval) instead of Frappe's plain "Draft". frappe.get_indicator uses these settings for both the
+// A draft Physical Stock Reconciliation shows the workflow state of its Stock Reconciliation or Daily Stock
+// Reconciliation (Draft, Send For Approval) instead of Frappe's plain "Draft". frappe.get_indicator uses these settings for both the
 // list and the form header. Submitted / Cancelled keep Frappe's own indicators: the child is
-// submitted and cancelled together with its Stock Reconciliation.
+// submitted and cancelled together with its Stock Reconciliation or Daily Stock Reconciliation.
 const CHILD_RECO_DRAFT_STATES = {
 	Draft: "red",
 	"Send For Approval": "orange",
@@ -13,10 +13,13 @@ frappe.listview_settings["Physical Stock Reconciliation"] = {
 
 	get_indicator(doc) {
 		if (doc.docstatus !== 0) return;
-		const state =
-			doc.stock_reconciliation_status in CHILD_RECO_DRAFT_STATES
-				? doc.stock_reconciliation_status
-				: "Draft";
-		return [__(state), CHILD_RECO_DRAFT_STATES[state], `stock_reconciliation_status,=,${state}`];
+		const status = doc.stock_reconciliation_status;
+		// A draft count of one submitted before counts followed it is still a draft.
+		const state = !status || ["Submitted", "Cancelled"].includes(status) ? "Draft" : status;
+		return [
+			__(state),
+			CHILD_RECO_DRAFT_STATES[state] || "orange", // an approval step the Workflow calls something else
+			`stock_reconciliation_status,=,${state}`,
+		];
 	},
 };

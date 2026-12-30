@@ -9,11 +9,12 @@
   "item_name",
   "item_group",
   "stock_uom",
-  "counted",
   "column_break_qty",
   "system_qty",
   "physical_qty",
+  "counted",
   "difference_qty",
+  "pure_weight",
   "column_break_weight",
   "system_weight",
   "physical_weight",
@@ -25,14 +26,15 @@
  ],
  "fields": [
   {
-   "columns": 3,
+   "columns": 2,
    "fieldname": "item_code",
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "Item Code",
    "options": "Item",
    "read_only": 1,
-   "sticky": 1
+   "sticky": 1,
+   "width": "118"
   },
   {
    "fieldname": "item_name",
@@ -54,15 +56,8 @@
    "in_list_view": 1,
    "label": "UOM",
    "options": "UOM",
-   "read_only": 1
-  },
-  {
-   "default": "0",
-   "fieldname": "counted",
-   "fieldtype": "Check",
-   "hidden": 1,
-   "label": "Counted",
-   "read_only": 1
+   "read_only": 1,
+   "width": "54"
   },
   {
    "fieldname": "column_break_qty",
@@ -70,35 +65,55 @@
    "read_only": 1
   },
   {
-   "columns": 2,
+   "columns": 1,
    "fieldname": "system_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "System Qty",
    "precision": "3",
    "read_only": 1,
-   "width": "90"
+   "width": "80"
   },
   {
-   "columns": 2,
+   "columns": 1,
    "fieldname": "physical_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "Physical Qty",
    "precision": "3",
-   "read_only": 1,
-   "width": "95"
+   "width": "88"
   },
   {
-   "columns": 2,
-   "description": "Physical Stock - System Stock. Positive = excess, negative = shortage.",
+   "default": "0",
+   "fieldname": "counted",
+   "fieldtype": "Check",
+   "label": "Counted",
+   "columns": 1,
+   "in_list_view": 1,
+   "description": "Ticks itself with a quantity or weight. Tick it by hand for a real zero.",
+   "width": "68"
+  },
+  {
+   "columns": 1,
+   "description": "Physical Stock - System Stock. Positive: more was found than ERPNext has. Negative: less.",
    "fieldname": "difference_qty",
    "fieldtype": "Float",
    "in_list_view": 1,
-   "label": "Diff. Qty",
+   "label": "Difference",
    "precision": "3",
    "read_only": 1,
-   "width": "75"
+   "width": "80"
+  },
+  {
+   "columns": 1,
+   "description": "Pure gold of the Difference: Difference x purity %. 0 for items without a purity.",
+   "fieldname": "pure_weight",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Pure Weight",
+   "precision": "3",
+   "read_only": 1,
+   "width": "88"
   },
   {
    "fieldname": "column_break_weight",
@@ -114,32 +129,30 @@
    "read_only": 1
   },
   {
-   "description": "The weight typed in the Physical Stock Reconciliation, else Physical Stock in grams.",
+   "description": "Physical Stock in grams. Type it instead of the quantity if you weigh carat items.",
    "fieldname": "physical_weight",
    "fieldtype": "Float",
    "label": "Physical Weight (g)",
-   "precision": "3",
-   "read_only": 1
+   "precision": "3"
   },
   {
-   "columns": 2,
    "description": "Physical Weight - System Weight. 0 for units without a weight, such as Nos.",
    "fieldname": "difference_weight",
    "fieldtype": "Float",
-   "in_list_view": 1,
-   "label": "Diff. Weight (g)",
+   "label": "Difference (g)",
    "precision": "3",
-   "read_only": 1
+   "read_only": 1,
+   "width": "85"
   },
   {
-   "columns": 3,
-   "description": "Not Counted, Matched, Within Tolerance, Excess or Shortage.",
+   "columns": 2,
+   "description": "Not Counted, Matched, Within Tolerance, Positive or Negative.",
    "fieldname": "status",
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Status",
    "read_only": 1,
-   "width": "135"
+   "width": "108"
   },
   {
    "description": "From Company, section Daily Stock Reconciliation Tolerance, by item group. A bigger difference needs approval.",
@@ -155,18 +168,18 @@
    "read_only": 1
   },
   {
-   "columns": 8,
    "description": "What the ERPNext records say about this difference. A lead to check, not a proof.",
    "fieldname": "likely_reason",
    "fieldtype": "Small Text",
-   "in_list_view": 1,
    "label": "Likely Reason",
-   "read_only": 1
+   "read_only": 1,
+   "permlevel": 1
   }
  ],
+ "grid_page_length": 50,
  "istable": 1,
  "links": [],
- "modified": "2026-12-28 17:00:00.000000",
+ "modified": "2026-12-29 23:10:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Comparison",

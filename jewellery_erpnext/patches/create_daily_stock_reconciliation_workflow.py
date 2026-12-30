@@ -1,14 +1,16 @@
 """Daily Stock Reconciliation workflow.
 
-    Draft                       -- Submit            --> Submitted      nothing counted above tolerance
-    Draft                       -- Send For Approval --> Pending Chief of Production
-    Pending Chief of Production -- Approve           --> Submitted
-    Pending Chief of Production -- Send Back         --> Draft
-    Submitted                   -- Cancel            --> Cancelled
+    Draft             -- Submit            --> Submitted      nothing counted above tolerance
+    Draft             -- Send For Approval --> Send For Approval
+    Send For Approval -- Approve           --> Submitted
+    Send For Approval -- Send Back         --> Draft
+    Submitted         -- Cancel            --> Cancelled
 
-Nobody approves a check they raised or counted: that is checked by the document itself
-(DailyStockReconciliation.validate_approval), which also refuses a submit above tolerance without the
-approval. So the role here can be changed on the Workflow form, but the step cannot be skipped by it.
+The states have the names of the Stock Reconciliation workflow.
+
+Who may do what is set on the Workflow form, and nowhere in code: every step starts with System Manager,
+until the site puts its own roles there. Saving the Workflow gives them the rights their steps need
+(daily_stock_reconciliation/workflow_roles.py). The conditions decide when an approval is needed.
 
 Created once: an existing workflow is left as it is configured.
 """
@@ -16,37 +18,33 @@ Created once: an existing workflow is left as it is configured.
 import frappe
 
 DOCTYPE = "Daily Stock Reconciliation"
-STORE, CHIEF = "Stock Manager", "Chief of Production"
+ROLE = "System Manager"
 
 # (state, doc_status, allow_edit, style)
 STATES = (
-	("Draft", "0", STORE, "Primary"),
-	("Pending Chief of Production", "0", CHIEF, "Warning"),
-	("Submitted", "1", STORE, "Success"),
-	("Cancelled", "2", STORE, "Danger"),
+	("Draft", "0", ROLE, "Primary"),
+	("Send For Approval", "0", ROLE, "Warning"),
+	("Submitted", "1", ROLE, "Success"),
+	("Cancelled", "2", ROLE, "Danger"),
 )
 # (state, action, next_state, allowed, allow_self_approval, condition)
 TRANSITIONS = (
-	("Draft", "Submit", "Submitted", STORE, 1, "not doc.approval_required"),
+	("Draft", "Submit", "Submitted", ROLE, 1, "not doc.approval_required"),
 	(
 		"Draft",
 		"Send For Approval",
-		"Pending Chief of Production",
-		STORE,
+		"Send For Approval",
+		ROLE,
 		1,
 		"doc.approval_required",
 	),
-	("Pending Chief of Production", "Approve", "Submitted", CHIEF, 0, None),
-	("Pending Chief of Production", "Send Back", "Draft", CHIEF, 1, None),
-	("Submitted", "Cancel", "Cancelled", STORE, 1, None),
+	("Send For Approval", "Approve", "Submitted", ROLE, 1, None),
+	("Send For Approval", "Send Back", "Draft", ROLE, 1, None),
+	("Submitted", "Cancel", "Cancelled", ROLE, 1, None),
 )
 
 
 def execute():
-	if not frappe.db.exists("Role", CHIEF):
-		frappe.get_doc(
-			{"doctype": "Role", "role_name": CHIEF, "desk_access": 1}
-		).insert(ignore_permissions=True)
 	for state, _doc_status, _allow_edit, style in STATES:
 		if not frappe.db.exists("Workflow State", state):
 			frappe.get_doc(

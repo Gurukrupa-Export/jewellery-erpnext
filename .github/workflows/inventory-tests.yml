@@ -94,6 +94,7 @@ jobs:
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_reconciliation_get_items
           # Daily Stock Reconciliation: comparison, tolerance, reasons, approval. Pure-logic.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_daily_stock_reconciliation
+          bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_stock_recon_window
           # Added 2026-12-03: test modules that existed but were never listed here.
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.doctype.department_ir.tests.test_pc_tagging_stock_sync
           bench --site test_site run-tests --module jewellery_erpnext.jewellery_erpnext.tests.test_hybrid_finding_batches

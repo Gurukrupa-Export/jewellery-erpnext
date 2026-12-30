@@ -2852,8 +2852,7 @@ class TestStockFreezeRefusesBeforeLocks(_GuardHarness):
 	def test_an_open_reconciliation_window_is_refused_before_any_lock_too(self):
 		w = self.world
 		mwo, _ = fx.make_work_order(w, "MM")
-		fx.issue(w, mwo, employee="MM1")
-		draft = fx.receive(w, mwo, employee="MM1", submit=False)
+		draft = fx.insert_ir(fx.department_ir(w, "Issue", [mwo], current="MM", to="PP"))
 		self._frozen(
 			fx.submit_ir,
 			draft,
