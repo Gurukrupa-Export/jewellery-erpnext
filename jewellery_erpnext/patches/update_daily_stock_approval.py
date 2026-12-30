@@ -1,19 +1,20 @@
 """Daily Stock Reconciliation: its approval works as in the Stock Reconciliation workflow, and the reasons
-are shown again to the roles that may see them.
+are shown again to the System Manager.
 
 The state "Pending Chief of Production" is now called "Send For Approval": in the workflow already
 created (its roles and conditions stay), in the checks waiting for approval, their Workflow Actions and
-their draft counts. A Chief of Production may approve a check they made or counted.
+their draft counts. An approver may approve a check they made or counted.
 
 The reasons need the permission level 1. A site whose permissions were changed in Role Permissions Manager
-uses only those, without that level when they were changed before it existed. Safe to run again.
+uses only those, without that level when they were changed before it existed. The approvers get it from the
+Workflow (use_workflow_roles_in_daily_stock). Safe to run again.
 """
 
 import frappe
 
 DOCTYPE = "Daily Stock Reconciliation"
 COUNT = "Physical Stock Reconciliation"
-REASON_ROLES = ("System Manager", "Chief of Production")
+REASON_ROLES = ("System Manager",)
 OLD, NEW = "Pending Chief of Production", "Send For Approval"
 
 

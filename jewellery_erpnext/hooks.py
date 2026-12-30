@@ -550,6 +550,10 @@ doc_events = {
 	"Warehouse": {
 		"validate": "jewellery_erpnext.jewellery_erpnext.doc_events.warehouse.validate"
 	},
+	# The roles in the Workflow of the Daily Stock Reconciliation get the rights their steps need.
+	"Workflow": {
+		"on_update": "jewellery_erpnext.jewellery_erpnext.doctype.daily_stock_reconciliation.workflow_roles.on_workflow_update"
+	},
 	"Purchase Order": {
 		"validate": [
 			"jewellery_erpnext.jewellery_erpnext.doc_events.purchase_order.validate",
@@ -729,7 +733,7 @@ permission_query_conditions = {
 	"Department IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.department_ir_query_conditions",
 	"Employee IR": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.employee_ir_query_conditions",
 	"Stock Entry": "jewellery_erpnext.jewellery_erpnext.doc_events.department_voucher_visibility.stock_entry_query_conditions",
-	# Each user the reconciliations of their own department (System Manager, Chief of Production: all).
+	# Each user the reconciliations of their own department (System Manager and approvers: all).
 	"Daily Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.query_conditions",
 	"Physical Stock Reconciliation": "jewellery_erpnext.jewellery_erpnext.doc_events.reconciliation_visibility.query_conditions",
 }

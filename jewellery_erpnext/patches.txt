@@ -200,4 +200,5 @@ jewellery_erpnext.patches.add_department_daily_stock_options #2026-12-29 (2) Dep
 jewellery_erpnext.patches.rename_daily_stock_statuses #2026-12-29 Daily Stock Reconciliation: Excess and Shortage are called Positive and Negative
 jewellery_erpnext.patches.update_daily_stock_approval #2026-12-29 Daily Stock Reconciliation: approval as in Stock Reconciliation (Send For Approval, own check allowed), reasons shown again to System Manager and Chief of Production
 jewellery_erpnext.patches.set_daily_stock_pure_weight #2026-12-29 Daily Stock Reconciliation: Pure Weight on the Stock Comparison rows already saved
+jewellery_erpnext.patches.use_workflow_roles_in_daily_stock #2026-12-30 Daily Stock Reconciliation: its roles and their rights come from the Workflow, Stock Manager and Chief of Production are no longer fixed
 jewellery_erpnext.patches.ensure_read_path_indexes
