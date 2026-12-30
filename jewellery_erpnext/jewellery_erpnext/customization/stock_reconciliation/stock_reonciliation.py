@@ -321,7 +321,9 @@ def sync_comparison_from_items(doc):
 	exists yet. A row added here has no physical quantity yet (``child_qty_fetched`` 0), so it shows
 	no difference -- and gives the site's "Adjust Qty" Server Script nothing to flag -- until "Get
 	Physical Stock Reconciliation" fetches the counted quantities (``difference_summary``)."""
-	if not doc.meta.has_field("custom_stock_comparison") or not _comparison_editable(doc):
+	if not doc.meta.has_field("custom_stock_comparison") or not _comparison_editable(
+		doc
+	):
 		return
 	items = doc.get("items") or []
 	by_work_order = _comparison_by_work_order(items)
@@ -788,7 +790,19 @@ def validate_no_pending_transit(self, method=None):
 
 	On validate so the user is told on Save, and so a submit of more than 100 rows fails before
 	ERPNext queues it (its pre-queue save runs validate) instead of in the background job."""
-	departments = _reconciliation_departments(self)
+	refuse_pending_transit(
+		_reconciliation_departments(self),
+		_(
+			"Stock Reconciliation cannot be submitted because a Transit Stock Entry is pending "
+			"receipt for this department. Please complete the pending material receipt before "
+			"proceeding with Stock Reconciliation."
+		),
+	)
+
+
+def refuse_pending_transit(departments, message):
+	"""Throw ``message`` and the pending entries when either side of a transfer of ``departments`` is
+	open. Shared with the Daily Stock Reconciliation."""
 	if not departments:
 		return
 
@@ -819,12 +833,7 @@ def validate_no_pending_transit(self, method=None):
 		else ""
 	)
 	frappe.throw(
-		_(
-			"Stock Reconciliation cannot be submitted because a Transit Stock Entry is pending "
-			"receipt for this department. Please complete the pending material receipt before "
-			"proceeding with Stock Reconciliation."
-		)
-		+ f"<ul>{listed}{more}</ul>",
+		message + f"<ul>{listed}{more}</ul>",
 		title=_("Pending Transit Receipt"),
 	)
 
@@ -1227,9 +1236,9 @@ def cancel_child_reconciliations(self, method=None):
 			child.cancel()
 		except frappe.ValidationError as e:
 			frappe.throw(
-				_("Physical Stock Reconciliation {0} could not be cancelled: {1}").format(
-					frappe.bold(name), cstr(e)
-				),
+				_(
+					"Physical Stock Reconciliation {0} could not be cancelled: {1}"
+				).format(frappe.bold(name), cstr(e)),
 				title=_("Physical Stock Reconciliation Not Cancelled"),
 			)
 	sync_child_reconciliation_status(self)
@@ -1277,9 +1286,9 @@ def submit_child_reconciliations(self, method=None):
 			child.submit()
 		except frappe.ValidationError as e:
 			frappe.throw(
-				_("Physical Stock Reconciliation {0} could not be submitted: {1}").format(
-					frappe.bold(name), cstr(e)
-				),
+				_(
+					"Physical Stock Reconciliation {0} could not be submitted: {1}"
+				).format(frappe.bold(name), cstr(e)),
 				title=_("Physical Stock Reconciliation Not Submitted"),
 			)
 
