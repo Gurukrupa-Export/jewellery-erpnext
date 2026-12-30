@@ -423,7 +423,7 @@
   {
    "fieldname": "chief_approved_by",
    "fieldtype": "Link",
-   "label": "Approved by Chief of Production",
+   "label": "Approved By",
    "no_copy": 1,
    "options": "User",
    "read_only": 1
@@ -431,7 +431,7 @@
   {
    "fieldname": "chief_approved_on",
    "fieldtype": "Datetime",
-   "label": "Chief of Production Approved On",
+   "label": "Approved On",
    "no_copy": 1,
    "read_only": 1
   },
@@ -449,7 +449,7 @@
  "grid_page_length": 50,
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-29 22:30:00.000000",
+ "modified": "2026-12-30 14:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jewellery Erpnext",
  "name": "Daily Stock Reconciliation",
@@ -460,41 +460,20 @@
    "amend": 1,
    "cancel": 1,
    "create": 1,
-   "print": 1,
+   "email": 1,
    "export": 1,
+   "print": 1,
    "read": 1,
    "report": 1,
-   "role": "Stock Manager",
+   "role": "System Manager",
    "share": 1,
    "submit": 1,
    "write": 1
   },
   {
-   "email": 1,
-   "print": 1,
-   "read": 1,
-   "report": 1,
-   "role": "Chief of Production",
-   "submit": 1,
-   "write": 1
-  },
-  {
-   "email": 1,
-   "export": 1,
-   "print": 1,
-   "read": 1,
-   "report": 1,
-   "role": "System Manager"
-  },
-  {
    "permlevel": 1,
    "read": 1,
    "role": "System Manager"
-  },
-  {
-   "permlevel": 1,
-   "read": 1,
-   "role": "Chief of Production"
   }
  ],
  "row_format": "Dynamic",

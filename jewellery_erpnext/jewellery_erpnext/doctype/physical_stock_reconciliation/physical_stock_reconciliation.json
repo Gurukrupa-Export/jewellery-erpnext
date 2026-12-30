@@ -287,7 +287,7 @@
  "icon": "fa fa-upload-alt",
  "is_submittable": 1,
  "links": [],
- "modified": "2026-12-29 22:30:00.000000",
+ "modified": "2026-12-30 14:00:00.000000",
  "modified_by": "shubham_k@gkexport.com",
  "module": "Jewellery Erpnext",
  "name": "Physical Stock Reconciliation",
@@ -307,9 +307,14 @@
    "write": 1
   },
   {
+   "amend": 1,
+   "cancel": 1,
+   "create": 1,
    "read": 1,
    "report": 1,
-   "role": "Chief of Production"
+   "role": "System Manager",
+   "submit": 1,
+   "write": 1
   }
  ],
  "row_format": "Dynamic",
