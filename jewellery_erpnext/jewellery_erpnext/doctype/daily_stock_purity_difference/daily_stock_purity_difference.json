@@ -1,0 +1,101 @@
+{
+ "actions": [],
+ "creation": "2026-12-28 14:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "item_group",
+  "purity",
+  "uom",
+  "positive_difference_qty",
+  "pure_positive_difference_qty",
+  "negative_difference_qty",
+  "pure_negative_difference_qty"
+ ],
+ "fields": [
+  {
+   "columns": 2,
+   "fieldname": "item_group",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Item Group",
+   "options": "Item Group",
+   "read_only": 1,
+   "width": "105"
+  },
+  {
+   "columns": 1,
+   "description": "Metal Touch (22KT, 24KT, ...). Empty for items without a purity, such as diamonds.",
+   "fieldname": "purity",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Purity",
+   "read_only": 1,
+   "width": "65"
+  },
+  {
+   "columns": 1,
+   "fieldname": "uom",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "UOM",
+   "options": "UOM",
+   "read_only": 1,
+   "width": "60"
+  },
+  {
+   "columns": 2,
+   "fieldname": "positive_difference_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Positive Quantity",
+   "precision": "3",
+   "read_only": 1,
+   "width": "125"
+  },
+  {
+   "columns": 1,
+   "fieldname": "pure_positive_difference_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Pure Positive",
+   "precision": "3",
+   "read_only": 1,
+   "width": "110"
+  },
+  {
+   "columns": 2,
+   "fieldname": "negative_difference_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Negative Quantity",
+   "precision": "3",
+   "read_only": 1,
+   "width": "130"
+  },
+  {
+   "columns": 1,
+   "fieldname": "pure_negative_difference_qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Pure Negative",
+   "precision": "3",
+   "read_only": 1,
+   "width": "115"
+  }
+ ],
+ "grid_page_length": 50,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-29 22:30:00.000000",
+ "modified_by": "Administrator",
+ "module": "Jewellery Erpnext",
+ "name": "Daily Stock Purity Difference",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

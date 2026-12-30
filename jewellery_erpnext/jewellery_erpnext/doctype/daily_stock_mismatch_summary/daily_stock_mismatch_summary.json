@@ -1,0 +1,107 @@
+{
+ "actions": [],
+ "creation": "2026-12-29 20:00:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "subject",
+  "difference",
+  "stock_uom",
+  "status",
+  "certainty",
+  "reason",
+  "explanation_section",
+  "explanation",
+  "what_to_do"
+ ],
+ "fields": [
+  {
+   "columns": 3,
+   "fieldname": "subject",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Item / Work Order",
+   "read_only": 1,
+   "permlevel": 1
+  },
+  {
+   "columns": 2,
+   "fieldname": "difference",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Difference",
+   "precision": "3",
+   "read_only": 1,
+   "permlevel": 1
+  },
+  {
+   "fieldname": "stock_uom",
+   "fieldtype": "Data",
+   "label": "UOM",
+   "read_only": 1,
+   "permlevel": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Data",
+   "label": "Status",
+   "read_only": 1,
+   "permlevel": 1
+  },
+  {
+   "columns": 2,
+   "fieldname": "certainty",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "How Sure",
+   "read_only": 1,
+   "description": "Likely: an ERPNext record explains it. Possible: a record has the same quantity, please check. Partly Explained: records explain some of it. Not Explained: no record found.",
+   "permlevel": 1
+  },
+  {
+   "columns": 3,
+   "fieldname": "reason",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Reason",
+   "read_only": 1,
+   "permlevel": 1
+  },
+  {
+   "fieldname": "explanation_section",
+   "fieldtype": "Section Break"
+  },
+  {
+   "columns": 8,
+   "fieldname": "explanation",
+   "fieldtype": "Small Text",
+   "in_list_view": 1,
+   "label": "What Happened",
+   "read_only": 1,
+   "permlevel": 1
+  },
+  {
+   "columns": 5,
+   "fieldname": "what_to_do",
+   "fieldtype": "Small Text",
+   "in_list_view": 1,
+   "label": "What to Do",
+   "read_only": 1,
+   "permlevel": 1
+  }
+ ],
+ "grid_page_length": 50,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-29 21:30:00.000000",
+ "modified_by": "Administrator",
+ "module": "Jewellery Erpnext",
+ "name": "Daily Stock Mismatch Summary",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
