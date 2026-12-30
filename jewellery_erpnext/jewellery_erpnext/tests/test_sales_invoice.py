@@ -1545,8 +1545,8 @@ class TestGemstoneInvoiceLine(unittest.TestCase):
 		return line["qty"], line["rate"], line["amount"]
 
 	def test_stones_are_added_up(self):
-		stones = [(0.15, 19.5, 0), (0.17, 25.5, 0)]
-		self.assertEqual(self._line("Outright", stones, None), (0.32, 140.62, 45.0))
+		stones = [(0.15, 19.5, 0), (0.25, 25.5, 0)]
+		self.assertEqual(self._line("Outright", stones, None), (0.4, 112.5, 45.0))
 
 	def test_branch_customer_billed_outright_keeps_the_bom_amount(self):
 		self.assertEqual(self._line("Outright", [(0.13, 15.6, 0)]), (0.13, 120.0, 15.6))
