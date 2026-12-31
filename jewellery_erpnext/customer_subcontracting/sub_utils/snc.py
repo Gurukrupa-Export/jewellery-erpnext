@@ -366,10 +366,11 @@ def create_snc(mwo):
 	# (rounded to the site's float precision), which can fall just under the other work
 	# orders' reservations and refuse the receive. Where each row lands: _receive_warehouse
 	# (back to the store warehouse it was issued from). Gold received back whose replacement
-	# came from SEVERAL store warehouses -- a customer's on an Outright order, Regular on an
+	# came from any OTHER store warehouse -- a customer's on an Outright order, Regular on an
 	# Outwork one -- is then passed on by _create_rebalance_transfer, so each store gets back
 	# exactly what it lent (Central RM 9.900 + Model Making RM 5.000 taken -> Central RM 9.900
-	# + Model Making RM 5.000 back).
+	# + Model Making RM 5.000 back; Model Making RM 2.500 alone taken for gold issued from
+	# Central RM -> Model Making RM 2.500 back).
 	issue_warehouses = _issue_warehouses(
 		mwo.name,
 		[row for row, _source, convert in plan if not convert],
@@ -1293,17 +1294,22 @@ def _rebalance_moves(plan, issue_warehouses=None):
 	* Outwork: 6.580 of Regular received into Central RM -> 2.935 on to Model Making RM and
 	  0.847 on to Waxing RM, which lent the customer's gold (MWO-KGJPL-BR00196).
 
+	A replacement drawn from ONE store warehouse counts as a single share of the whole qty:
+	when the row was received into its issue warehouse and that is not the store that lent,
+	all of it goes on to the lender (MWO-KGJPL-PE04081-001-2-91.75-Y-01: GJCU0009's 2.500
+	issued from Central RM, replaced by Regular gold from Model Making RM alone, received back
+	into Central RM -> 2.500 of the customer's batch on to Model Making RM). Without this move
+	Central RM read 2.500 high and Model Making RM 2.500 low, though nothing moved physically.
+
 	Nothing moves for a conversion row (its mirror leg already gives each warehouse back its
-	share) or a row whose replacement came from one warehouse."""
+	share) or a row received into the one store that lent."""
 	moves = []
 	for row, source, convert in plan:
 		if convert:
 			continue
-		shares = _warehouse_shares(source)
-		if not shares:
-			continue
-		landing = _receive_warehouse(row, source, convert, issue_warehouses)
 		total_qty = flt(row["qty"], 3)
+		shares = _warehouse_shares(source) or [(source["warehouse"], total_qty)]
+		landing = _receive_warehouse(row, source, convert, issue_warehouses)
 		customer = row.get("batch_customer") or None
 		inventory_type = row.get("inventory_type") or (
 			"Customer Goods" if customer else "Regular Stock"

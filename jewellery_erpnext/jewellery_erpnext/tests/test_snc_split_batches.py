@@ -915,10 +915,65 @@ class TestSNCSplitReceive(IntegrationTestCase):
 			{RM: 2.798, MODEL_RM: 2.935, WAXING_RM: 0.847},
 		)
 
-	def test_no_store_transfer_for_one_store_or_a_conversion(self):
+	def test_one_other_store_that_lent_gets_the_whole_row_back(self):
+		# MWO-KGJPL-PE04081-001-2-91.75-Y-01 (dummy cloud site): GJCU0009's 2.500 issued from
+		# Central RM, which held no Regular gold of the item, so the replacement came from
+		# Model Making RM alone. The customer's gold was received back into Central RM and
+		# no store transfer followed: Central RM read 2.500 high, Model Making RM 2.500 low.
+		row = self._row(qty=2.5)
+		issued = self._issued(RM)
+		single_batch = {"batch_no": "REG-JA595", "warehouse": MODEL_RM, "qty": 2.5}
+		split_in_one_store = {
+			"batch_no": "REG-JA595",
+			"warehouse": MODEL_RM,
+			"qty": 2.5,
+			"sources": [
+				{"batch_no": "REG-JA595", "warehouse": MODEL_RM, "qty": 1.5},
+				{"batch_no": "REG-JA596", "qty": 1.0},
+			],
+		}
+		for source in (single_batch, split_in_one_store):
+			moves = snc._rebalance_moves([(row, source, False)], issued)
+			self.assertEqual(
+				[
+					(m["batch_no"], m["s_warehouse"], m["t_warehouse"], m["qty"])
+					for m in moves
+				],
+				[("CUST-B1", RM, MODEL_RM, 2.5)],
+			)
+			self.assertEqual(
+				(moves[0]["inventory_type"], moves[0]["customer"]),
+				("Customer Goods", "CUST-1"),
+			)
+			self.assertEqual(moves[0]["custom_pure_qty"], 2.294)
+			# Each store ends where it physically is: Model Making RM got its 2.500 back.
+			self.assertEqual(self._ends(row, source, issued), {MODEL_RM: 2.5})
+
+	def test_outwork_regular_gold_back_to_the_one_other_store_that_lent(self):
+		row = self._regular_row(qty=2.5)
+		single = {"batch_no": "CUST-B7", "warehouse": MODEL_RM, "qty": 2.5}
+		issued = self._issued(RM, batch_no="REG-B9")
+		moves = snc._rebalance_moves([(row, single, False)], issued)
+		self.assertEqual(
+			[(m["batch_no"], m["s_warehouse"], m["t_warehouse"], m["qty"]) for m in moves],
+			[("REG-B9", RM, MODEL_RM, 2.5)],
+		)
+		self.assertEqual(
+			(moves[0]["inventory_type"], moves[0]["customer"]), ("Regular Stock", None)
+		)
+
+	def test_no_store_transfer_when_received_into_the_one_store_that_lent(self):
+		single = {"batch_no": "REG-B1", "warehouse": MODEL_RM, "qty": 14.9}
+		# Issued from the store that lent, or no store issue found (it lands there).
+		for issued in (self._issued(MODEL_RM), {}):
+			self.assertEqual(
+				snc._rebalance_moves([(self._row(), single, False)], issued), []
+			)
+
+	def test_no_store_transfer_for_a_conversion(self):
 		single = {"batch_no": "REG-B1", "warehouse": MODEL_RM, "qty": 14.9}
 		self.assertEqual(
-			snc._rebalance_moves([(self._row(), single, False)], self._issued(RM)), []
+			snc._rebalance_moves([(self._row(), single, True)], self._issued(RM)), []
 		)
 		self.assertEqual(
 			snc._rebalance_moves(
