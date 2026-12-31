@@ -354,32 +354,18 @@ def create_snc(mwo):
 			title=title,
 		)
 
-	# Pass 2 -- ONE Make Receive that lands each borrowed row in a store warehouse (a
-	# conversion row in the warehouse its settlement draws from, so the conversions below
-	# find the received batch where they look for it). One receive, not one per warehouse: a
-	# second receive in the same run would reference a Stock Reservation Entry the first had
-	# already cancelled and recreated.
-	#
-	# Every row is received as ONE line out of the work-order warehouse, never one line per
-	# warehouse: the work-order warehouse is normally fully reserved, and ERPNext checks a
-	# second outward line of the same item against the balance it stored after the first
-	# (rounded to the site's float precision), which can fall just under the other work
-	# orders' reservations and refuse the receive. Where each row lands: _receive_warehouse
-	# (back to the store warehouse it was issued from). Gold received back whose replacement
-	# came from any OTHER store warehouse -- a customer's on an Outright order, Regular on an
-	# Outwork one -- is then passed on by _create_rebalance_transfer, so each store gets back
-	# exactly what it lent (Central RM 9.900 + Model Making RM 5.000 taken -> Central RM 9.900
-	# + Model Making RM 5.000 back; Model Making RM 2.500 alone taken for gold issued from
-	# Central RM -> Model Making RM 2.500 back).
-	issue_warehouses = _issue_warehouses(
-		mwo.name,
-		[row for row, _source, convert in plan if not convert],
-		source_warehouses,
-	)
-	receive_items = [
-		_receive_item(row, source, convert, issue_warehouses)
-		for row, source, convert in plan
-	]
+	# Pass 2 -- ONE Make Receive that lands each borrowed row in the store warehouse(s) its
+	# replacement is drawn from, in the qty drawn from each (_receive_item): the Material
+	# Receive (WORK ORDER) target is the closing Material Transfer (WORK ORDER) source, so each
+	# store's stock in the system matches what is physically there (Central RM 5.000 + Model
+	# Making RM 2.500 taken -> Central RM 5.000 + Model Making RM 2.500 received). A conversion
+	# row lands in the warehouse its conversion draws from, so the conversions below find the
+	# received batch where they look for it. One receive, not one per warehouse: a second
+	# receive in the same run would reference a Stock Reservation Entry the first had already
+	# cancelled and recreated. A row split over several warehouses is still ONE receive row
+	# (one reservation settled once); only its landing is split into lines.
+	# _assert_receive_matches_replacement refuses the settlement if any warehouse differs.
+	receive_items = [_receive_item(row, source, convert) for row, source, convert in plan]
 	if deferred:
 		# The borrowed rows a lender settles land in one store warehouse, where the
 		# lender's swap looks for them first.
@@ -397,9 +383,6 @@ def create_snc(mwo):
 	_prelock_settlement_counters(mwo)
 	created["make_receive"] = trigger_make_receive(
 		mwo, receive_items[0]["t_warehouse"], receive_items=receive_items
-	)
-	created["rebalance"] = _create_rebalance_transfer(
-		mwo, original_transfer, _rebalance_moves(plan, issue_warehouses)
 	)
 	if deferred:
 		created["swaps"] = _settle_deferred_rows(
@@ -469,6 +452,7 @@ def create_snc(mwo):
 				}
 			)
 
+	_assert_receive_matches_replacement(mwo.name, receive_items, transfer_rows)
 	created["transfers"].append(
 		create_material_transfer_work_order(
 			mwo, original_transfer, transfer_rows, owner_customer
@@ -544,9 +528,9 @@ def _prelock_settlement_counters(mwo):
 	"""Take the naming counter of every Stock Entry type ``create_snc`` mints, before the
 	Make Receive cancels its reservations and locks its Bins.
 
-	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row,
-	one closing Material Transfer (WORK ORDER) and, when a replacement came from a store other
-	than the one the gold was received into, the store-to-store Material Transfer(s). Today they all share ``MAT-STE-``,
+	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row
+	and one closing Material Transfer (WORK ORDER) (each lender swap adds a Make Receive and
+	a Material Transfer (WORK ORDER) of the same types). Today they all share ``MAT-STE-``,
 	which the Make Receive takes first and the later ones re-enter. Once Stock Entry naming
 	is sharded per type, each type has its own counter, and the conversion and transfer
 	counters would be taken while the Make Receive's Bins are held. Pinning them all here,
@@ -564,8 +548,6 @@ def _prelock_settlement_counters(mwo):
 			"Material Receive (WORK ORDER)",
 			"Repack-Metal Conversion",
 			"Material Transfer (WORK ORDER)",
-			# _create_rebalance_transfer's store-to-store entries
-			"Material Transfer",
 		)
 	)
 	# CM10: a second Create SNC on the same MWO that read it before the first one committed
@@ -813,15 +795,22 @@ def _settle_deferred_rows(
 		# while the other deferred rows' shares stay held until their turn.
 		for key, qty in holds:
 			allocated[key] = flt(flt(allocated.get(key, 0)) - qty, 3)
-		found = find_owner_batch(
-			owner_customer,
-			row["item_code"],
-			row["qty"],
-			company=mwo.company,
-			warehouses=source_warehouses,
-			allocated=allocated,
-			allow_split=True,
-		)
+		# The row was received into ``warehouse``: draw its replacement from there first, so
+		# the closing transfer's source is the Make Receive's target. Any other store only
+		# when ``warehouse`` cannot cover it (the settlement check then refuses it).
+		found = None
+		for warehouses in ([warehouse], source_warehouses):
+			found = find_owner_batch(
+				owner_customer,
+				row["item_code"],
+				row["qty"],
+				company=mwo.company,
+				warehouses=warehouses,
+				allocated=allocated,
+				allow_split=True,
+			)
+			if found:
+				break
 		if not found:
 			frappe.throw(
 				_no_owner_stock_message(
@@ -838,11 +827,13 @@ def _settle_deferred_rows(
 def _swap_with_lender(
 	lender, takes, warehouse, source_warehouses, replacement_allocated, owner_customer
 ):
-	"""Take the claimed rows of ``owner_customer``'s gold out of ``lender`` into
-	``warehouse`` (a Make Receive of only those rows), and give ``lender`` its own owner's
-	gold of the same item and qty back into the WO warehouse each row came from (a Material
-	Transfer (WORK ORDER)). For an Outright lender that is regular gold, first the borrowed
-	regular batches the caller just received into ``warehouse``.
+	"""Take the claimed rows of ``owner_customer``'s gold out of ``lender`` (a Make Receive
+	of only those rows), and give ``lender`` its own owner's gold of the same item and qty
+	back into the WO warehouse each row came from (a Material Transfer (WORK ORDER)). For an
+	Outright lender that is regular gold, first the borrowed regular batches the caller just
+	received into ``warehouse``. The replacement is found first and the rows are received
+	into the store warehouse(s) it is drawn from, so the receive target is the transfer
+	source (normally ``warehouse``, where the caller's deferred rows wait for this gold).
 
 	The lender is marked settled when nothing else is left to settle on it; otherwise it
 	keeps "Need" for its own Create SNC. A failure is re-thrown naming the lender, and the
@@ -861,45 +852,43 @@ def _swap_with_lender(
 		if row.get("batch_customer") == lender_owner and row.get("batch_no"):
 			preferred.setdefault(row["item_code"], []).append(row["batch_no"])
 
-	receive_items = [
+	items = [
 		dict(
 			lender_row,
 			qty=qty,
 			custom_pure_qty=flt(
 				qty * _get_item_purity(lender_row["item_code"]) / 100, 3
 			),
-			t_warehouse=warehouse,
 		)
 		for lender_row, qty in merged.values()
 	]
 	try:
-		receive = trigger_make_receive(lender, warehouse, receive_items=receive_items)
+		# The lender's replacement is found FIRST (the caller's receive has already put
+		# the preferred batches into ``warehouse``), so the rows taken back from the
+		# lender are received exactly where its replacement is drawn from.
+		replacements = [
+			_find_lender_replacement(
+				lender_owner,
+				item,
+				warehouse,
+				source_warehouses,
+				replacement_allocated,
+				preferred,
+			)
+			for item in items
+		]
+		receive_items = []
+		for item, replacement in zip(items, replacements):
+			landing = _replacement_parts(replacement, item["qty"])
+			receive_item = dict(item, t_warehouse=landing[0][0])
+			if len(landing) > 1:
+				receive_item["t_warehouse_parts"] = landing
+			receive_items.append(receive_item)
+		receive = trigger_make_receive(
+			lender, receive_items[0]["t_warehouse"], receive_items=receive_items
+		)
 		transfer_rows = []
-		for item in receive_items:
-			replacement = None
-			if preferred.get(item["item_code"]):
-				replacement = find_owner_rm_warehouse(
-					lender_owner,
-					item["item_code"],
-					item["qty"],
-					warehouses=[warehouse],
-					allocated=replacement_allocated,
-					batch_nos=preferred[item["item_code"]],
-					allow_split=True,
-				)
-			if not replacement:
-				replacement = find_owner_rm_warehouse(
-					lender_owner,
-					item["item_code"],
-					item["qty"],
-					warehouses=source_warehouses,
-					allocated=replacement_allocated,
-					allow_split=True,
-				)
-			if not replacement:
-				frappe.throw(
-					_no_owner_stock_message(lender_owner, item, source_warehouses)
-				)
+		for item, replacement in zip(receive_items, replacements):
 			parts = (
 				_split_pure_qty(replacement["sources"], item["custom_pure_qty"])
 				if replacement.get("sources")
@@ -923,6 +912,7 @@ def _swap_with_lender(
 						"t_warehouse": item["s_warehouse"],
 					}
 				)
+		_assert_receive_matches_replacement(lender.name, receive_items, transfer_rows)
 		transfer = create_material_transfer_work_order(
 			lender,
 			_get_original_material_transfer(lender.name),
@@ -952,6 +942,37 @@ def _swap_with_lender(
 		else receive,
 		"transfer": transfer,
 	}
+
+
+def _find_lender_replacement(
+	lender_owner, item, warehouse, source_warehouses, replacement_allocated, preferred
+):
+	"""The lender's own owner's gold for one row taken back from it: first the caller's
+	just-received borrowed batches of that owner in ``warehouse``, else any store warehouse
+	SNC may draw from. Throws when there is none."""
+	replacement = None
+	if preferred.get(item["item_code"]):
+		replacement = find_owner_rm_warehouse(
+			lender_owner,
+			item["item_code"],
+			item["qty"],
+			warehouses=[warehouse],
+			allocated=replacement_allocated,
+			batch_nos=preferred[item["item_code"]],
+			allow_split=True,
+		)
+	if not replacement:
+		replacement = find_owner_rm_warehouse(
+			lender_owner,
+			item["item_code"],
+			item["qty"],
+			warehouses=source_warehouses,
+			allocated=replacement_allocated,
+			allow_split=True,
+		)
+	if not replacement:
+		frappe.throw(_no_owner_stock_message(lender_owner, item, source_warehouses))
+	return replacement
 
 
 def _drop_last_message():
@@ -1213,187 +1234,83 @@ def _no_owner_stock_message(owner_customer, row, warehouses=None, company=None):
 	return " ".join([message + available + "."] + notes + [rule])
 
 
-def _receive_item(row, source, convert, issue_warehouses=None):
-	"""The Make Receive item for one settled row: ONE line, into
-	:func:`_receive_warehouse`."""
-	return dict(
-		row, t_warehouse=_receive_warehouse(row, source, convert, issue_warehouses)
-	)
+def _receive_item(row, source, convert):
+	"""The Make Receive item for one settled row: ONE receive row, landing where the row's
+	replacement is drawn from, so the Make Receive target is the closing transfer's source.
 
-
-def _receive_warehouse(row, source, convert, issue_warehouses=None):
-	"""The store warehouse one settled row is received back into.
-
-	- A conversion row: its source warehouse, as always (its mirror leg consumes the borrowed
-	  batch there and puts the owner's item back into each warehouse itself).
-	- A same-item row (Regular or customer gold): the store warehouse it was issued to the
-	  work order from (:func:`_issue_warehouses`), so it goes back where it came from; the
-	  replacement's first warehouse, as before, when no issue from a store warehouse is
-	  found (e.g. the gold reached the order through a karigar's warehouse).
+	- A conversion row: its source warehouse (its mirror leg consumes the borrowed batch
+	  there and puts the owner's item back into each warehouse itself).
+	- A same-item row whose replacement comes from ONE store warehouse: that warehouse
+	  (MWO-KGJPL-PE04081-001-2-91.75-Y-01: GJCU0009's 2.500 issued from Central RM, replaced
+	  by Regular gold from Model Making RM -> received into Model Making RM).
+	- A same-item row whose replacement spans SEVERAL store warehouses: ``t_warehouse_parts``,
+	  one ``(warehouse, qty)`` per warehouse in the qty drawn there, adding up to the row
+	  qty exactly (Central RM 5.000 + Model Making RM 2.500 taken -> the same received).
+	  ``create_mr_wo_stock_entry`` settles the row's reservation once and splits only its
+	  landing into lines.
 	"""
-	if convert:
-		return source["warehouse"]
-	issued_from = (issue_warehouses or {}).get(_issue_key(row))
-	return issued_from or source["warehouse"]
+	if not convert:
+		shares = _warehouse_shares(source)
+		if shares:
+			parts = _scale_shares(shares, row["qty"])
+			return dict(row, t_warehouse=parts[0][0], t_warehouse_parts=parts)
+	return dict(row, t_warehouse=source["warehouse"])
 
 
-def _issue_key(row):
-	return (row.get("item_code"), row.get("batch_no"))
+def _receive_landing(item):
+	"""``[(warehouse, qty)]`` one Make Receive item lands in."""
+	parts = item.get("t_warehouse_parts")
+	if parts:
+		return [(warehouse, flt(qty, 3)) for warehouse, qty in parts]
+	return [(item["t_warehouse"], flt(item["qty"], 3))]
 
 
-def _issue_warehouses(mwo_name, rows, warehouses):
-	"""``{(item_code, batch_no): warehouse}``: the store warehouse each row's batch was FIRST
-	issued to the work order from, by a submitted 'Material Transfer (WORK ORDER)' whose
-	source is one of ``warehouses``. Rows with no such issue are left out (the caller then
-	keeps the old landing). The batch is read off the row or its Serial and Batch Bundle."""
-	keys = {_issue_key(row) for row in rows if row.get("batch_no")}
-	if not keys or not warehouses:
-		return {}
-	issues = frappe.db.sql(
-		"""
-		select sed.item_code, sed.batch_no, sbe.batch_no as bundle_batch_no,
-			sed.s_warehouse
-		from `tabStock Entry Detail` sed
-		inner join `tabStock Entry` se on se.name = sed.parent
-		left join `tabSerial and Batch Entry` sbe
-			on sbe.parent = sed.serial_and_batch_bundle
-		where se.docstatus = 1
-			and se.stock_entry_type = 'Material Transfer (WORK ORDER)'
-			and se.manufacturing_work_order = %(mwo)s
-			and sed.item_code in %(items)s
-			and sed.s_warehouse in %(warehouses)s
-		order by se.posting_date, se.posting_time, se.creation, sed.idx
-		""",
-		{
-			"mwo": mwo_name,
-			"items": tuple(sorted({key[0] for key in keys})),
-			"warehouses": tuple(warehouses),
-		},
-		as_dict=True,
-	)
-	found = {}
-	for issue in issues:
-		for batch_no in (issue.batch_no, issue.bundle_batch_no):
-			key = (issue.item_code, batch_no)
-			if batch_no and key in keys:
-				found.setdefault(key, issue.s_warehouse)
-	return found
+def _replacement_parts(source, qty):
+	"""``[(warehouse, qty)]`` a replacement found for ``qty`` is drawn from."""
+	shares = _warehouse_shares(source)
+	if shares:
+		return _scale_shares(shares, qty)
+	return [(source["warehouse"], flt(qty, 3))]
 
 
-def _rebalance_moves(plan, issue_warehouses=None):
-	"""Store-to-store moves that return the gold received back to each store its replacement
-	came from, in exactly the qty that store gave up.
+def _assert_receive_matches_replacement(mwo_name, receive_items, transfer_rows):
+	"""Refuse the settlement unless, item by item, the gold received back lands in exactly
+	the store warehouses its replacement is drawn from, in the same qty: the Material
+	Receive (WORK ORDER) targets must be the closing Material Transfer (WORK ORDER) sources.
+	A receive into any other warehouse leaves one store high and another low in the system
+	although nothing moved physically. Runs before the closing transfer is submitted; the
+	throw rolls back the whole request, so nothing of the settlement is booked."""
+	received = {}
+	for item in receive_items:
+		for warehouse, qty in _receive_landing(item):
+			key = (item["item_code"], warehouse)
+			received[key] = flt(received.get(key, 0) + qty, 3)
+	drawn = {}
+	for row in transfer_rows:
+		key = (row["item_code"], row["s_warehouse"])
+		drawn[key] = flt(drawn.get(key, 0) + flt(row["qty"], 3), 3)
 
-	A borrowed row whose replacement was drawn from several store warehouses is received whole
-	into one of them (:func:`_receive_warehouse`); each OTHER warehouse then gets the received
-	batch in the qty it lent, so its stock in the system matches what is physically there.
-	Whoever owns the gold coming back:
-
-	* Outright: a customer's 14.900 received into Central RM -> 5.000 of it on to Model Making
-	  RM, which lent 5.000 of Regular gold;
-	* Outwork: 6.580 of Regular received into Central RM -> 2.935 on to Model Making RM and
-	  0.847 on to Waxing RM, which lent the customer's gold (MWO-KGJPL-BR00196).
-
-	A replacement drawn from ONE store warehouse counts as a single share of the whole qty:
-	when the row was received into its issue warehouse and that is not the store that lent,
-	all of it goes on to the lender (MWO-KGJPL-PE04081-001-2-91.75-Y-01: GJCU0009's 2.500
-	issued from Central RM, replaced by Regular gold from Model Making RM alone, received back
-	into Central RM -> 2.500 of the customer's batch on to Model Making RM). Without this move
-	Central RM read 2.500 high and Model Making RM 2.500 low, though nothing moved physically.
-
-	Nothing moves for a conversion row (its mirror leg already gives each warehouse back its
-	share) or a row received into the one store that lent."""
-	moves = []
-	for row, source, convert in plan:
-		if convert:
-			continue
-		total_qty = flt(row["qty"], 3)
-		shares = _warehouse_shares(source) or [(source["warehouse"], total_qty)]
-		landing = _receive_warehouse(row, source, convert, issue_warehouses)
-		customer = row.get("batch_customer") or None
-		inventory_type = row.get("inventory_type") or (
-			"Customer Goods" if customer else "Regular Stock"
+	mismatches = []
+	for item_code, warehouse in sorted(set(received) | set(drawn)):
+		received_qty = received.get((item_code, warehouse), 0.0)
+		drawn_qty = drawn.get((item_code, warehouse), 0.0)
+		if abs(flt(received_qty - drawn_qty, 3)) > 0.001:
+			mismatches.append((item_code, warehouse, received_qty, drawn_qty))
+	if not mismatches:
+		return
+	lines = "<br>".join(
+		_("- {0} in {1}: received {2}, replacement taken {3}").format(
+			item_code, frappe.bold(warehouse), received_qty, drawn_qty
 		)
-		for warehouse, qty in _scale_shares(shares, total_qty):
-			if warehouse == landing or qty <= 0:
-				continue
-			moves.append(
-				{
-					"item_code": row["item_code"],
-					"batch_no": row["batch_no"],
-					"qty": qty,
-					"custom_pure_qty": flt(
-						flt(row.get("custom_pure_qty")) * qty / total_qty, 3
-					)
-					if total_qty
-					else 0.0,
-					"s_warehouse": landing,
-					"t_warehouse": warehouse,
-					"inventory_type": inventory_type,
-					"customer": customer,
-				}
-			)
-	return moves
-
-
-def _create_rebalance_transfer(mwo, original_transfer, moves):
-	"""Submit the store-to-store 'Material Transfer' for ``moves``, linked to the work order:
-	ONE per owner (a customer's gold and Regular gold never share a header, which carries the
-	owner). Returns the entry name, several joined by ", ", or ``None`` when there are none.
-
-	Store Raw Material warehouses carry no work-order reservation, so unlike a second Make
-	Receive line out of the work-order warehouse this cannot trip the reserved-stock check. The
-	header ``manufacturing_work_order`` links it to the order (it shows among the order's Stock
-	Entries); no operation is stamped, as the gold never re-enters the operation, and a plain
-	'Material Transfer' is not a type MOP Settings reserves stock for."""
-	if not moves:
-		return None
-	by_owner = {}
-	for move in moves:
-		by_owner.setdefault((move["inventory_type"], move["customer"]), []).append(move)
-	names = [
-		_submit_rebalance_transfer(mwo, original_transfer, owner_moves)
-		for owner_moves in by_owner.values()
-	]
-	return ", ".join(names)
-
-
-def _submit_rebalance_transfer(mwo, original_transfer, moves):
-	"""One store-to-store 'Material Transfer' for ``moves`` of a single owner."""
-	se = frappe.new_doc("Stock Entry")
-	se.update(
-		{
-			# The plain base type: add_to_transit = 0, a direct one-shot move. ``auto_created``
-			# keeps CustomStockEntry.update_batches from re-picking the batch by FIFO.
-			"stock_entry_type": "Material Transfer",
-			"purpose": "Material Transfer",
-			"add_to_transit": 0,
-			"auto_created": 1,
-			"manufacturing_work_order": mwo.name,
-			"inventory_type": moves[0]["inventory_type"],
-			"_customer": moves[0]["customer"],
-			"company": mwo.company,
-			"branch": original_transfer.branch,
-			"from_warehouse": moves[0]["s_warehouse"]
-			if len({move["s_warehouse"] for move in moves}) == 1
-			else None,
-			"to_warehouse": moves[0]["t_warehouse"]
-			if len({move["t_warehouse"] for move in moves}) == 1
-			else None,
-			"remarks": _(
-				"Create SNC of {0}: the gold received back returned to each store warehouse "
-				"in the qty taken from there."
-			).format(mwo.name),
-		}
+		for item_code, warehouse, received_qty, drawn_qty in mismatches
 	)
-	for move in moves:
-		_append_item(se, dict(move))
-	# Linked to the order, but not booked to its current operation (set_manufacturing_refs
-	# would fill it from the work order's pointer).
-	se.flags.skip_manufacturing_refs = True
-	se.insert(ignore_permissions=True)
-	_submit_consuming_stock_entry(se)
-	return se.name
+	frappe.throw(
+		_(
+			"Create SNC for {0} would receive the gold into a warehouse other than the one "
+			"its replacement is taken from:<br>{1}<br>Nothing was booked."
+		).format(frappe.bold(mwo_name), lines),
+		title=_("Gold Settlement Warehouse Mismatch"),
+	)
 
 
 def _scale_shares(shares, total_qty):
@@ -1910,6 +1827,10 @@ def _snc_request_id(mwo, target_warehouse, receive_items):
 		f"{row.get('stock_reservation_entry')}:{row.get('stock_reservation_entry_detail')}"
 		f":{row.get('batch_no')}:{row.get('t_warehouse') or target_warehouse}"
 		f":{flt(row.get('qty'), 3)}"
+		+ "".join(
+			f":{warehouse}={flt(qty, 3)}"
+			for warehouse, qty in row.get("t_warehouse_parts") or []
+		)
 		for row in receive_items
 	)
 	key = f"{mwo.name}|{'|'.join(rows)}"
