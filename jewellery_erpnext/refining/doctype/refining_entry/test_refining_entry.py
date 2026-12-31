@@ -4210,3 +4210,183 @@ class TestWorkOrderMaterialOwnedGuard(IntegrationTestCase):
 				}
 			},
 		)
+
+
+class TestTransferBundling(IntegrationTestCase):
+	"""A refining transfer moves one row per lane (item, warehouses, UOM, owner) with a
+	bundle of the lane's batches, instead of one row per batch (RFN-SCP-26-00024: 5,917
+	rows, 12-14 minutes to submit). DB-free: the bundle builder and the reads are patched."""
+
+	MODULE = "jewellery_erpnext.refining.doctype.refining_entry.refining_entry"
+
+	@classmethod
+	def setUpClass(cls):
+		return
+
+	def _row(self, batch_no, qty, item_code="ML-TEST", customer=None, **extra):
+		return {
+			"item_code": item_code,
+			"qty": qty,
+			"uom": "Gram",
+			"s_warehouse": "Scrap - T",
+			"t_warehouse": "Refinery - T",
+			"batch_no": batch_no,
+			"use_serial_batch_fields": 1,
+			"inventory_type": "Customer Goods" if customer else "Regular Stock",
+			"customer": customer,
+			**extra,
+		}
+
+	def _fold(self, rows, stock_uom="Gram"):
+		from jewellery_erpnext.refining.doctype.refining_entry.refining_entry import (
+			bundle_batch_rows,
+		)
+
+		se = frappe.new_doc("Stock Entry")
+		se.company = "Test_Company"
+		for row in rows:
+			se.append("items", row)
+		built = []
+
+		class FakeCreation:
+			def __init__(self, args):
+				self.args = args
+
+			def make_serial_and_batch_bundle(self, batch_nos=None):
+				built.append((self.args, dict(batch_nos)))
+				return frappe._dict(name=f"SABB-{len(built)}")
+
+		with patch(
+			f"{self.MODULE}.bulk_map",
+			side_effect=lambda doctype, names, fields: {
+				n: frappe._dict(stock_uom=stock_uom) for n in names
+			},
+		), patch("erpnext.stock.serial_batch_bundle.SerialBatchCreation", FakeCreation):
+			folded = bundle_batch_rows(se)
+		return se, built, folded
+
+	def test_folds_each_lane_into_one_bundled_row(self):
+		se, built, folded = self._fold(
+			[
+				self._row("B1", 0.5),
+				self._row("B2", 0.25),
+				self._row("B1", 0.1),
+				self._row("C1-B3", 1.0, customer="CUST-1"),
+				self._row("C1-B4", 2.0, customer="CUST-1"),
+			]
+		)
+		self.assertEqual(folded, 5)
+		self.assertEqual(
+			[
+				(r.batch_no, r.qty, r.customer, r.serial_and_batch_bundle)
+				for r in se.items
+			],
+			[(None, 0.85, None, "SABB-1"), (None, 3.0, "CUST-1", "SABB-2")],
+		)
+		self.assertTrue(all(r.use_serial_batch_fields == 0 for r in se.items))
+		# A batch drawn twice is listed once with both draws; owners never share a bundle.
+		self.assertEqual(
+			[b for _a, b in built],
+			[{"B1": 0.6, "B2": 0.25}, {"C1-B3": 1.0, "C1-B4": 2.0}],
+		)
+		self.assertEqual(
+			[
+				(a["warehouse"], a["qty"], a["type_of_transaction"], a["do_not_submit"])
+				for a, _b in built
+			],
+			[("Scrap - T", 0.85, "Outward", True), ("Scrap - T", 3.0, "Outward", True)],
+		)
+
+	def test_keeps_rows_that_cannot_or_need_not_be_folded(self):
+		se, built, folded = self._fold(
+			[
+				self._row("ONLY", 1.5, item_code="ML-ONE"),
+				self._row(None, 2.0, item_code="NO-BATCH"),
+				self._row("SB", 1.0, item_code="FG-SERIAL", serial_no="SN-1"),
+				self._row("X1", 0.2),
+				self._row("X2", 0.3),
+			]
+		)
+		self.assertEqual(folded, 2)
+		self.assertEqual(len(built), 1)
+		self.assertEqual(
+			[(r.item_code, r.batch_no, r.qty) for r in se.items],
+			[
+				("ML-ONE", "ONLY", 1.5),
+				("NO-BATCH", None, 2.0),
+				("FG-SERIAL", "SB", 1.0),
+				("ML-TEST", None, 0.5),
+			],
+		)
+
+	def test_leaves_rows_not_in_stock_uom_alone(self):
+		se, built, folded = self._fold(
+			[self._row("B1", 0.5), self._row("B2", 0.25)], stock_uom="Kg"
+		)
+		self.assertEqual((folded, built), (0, []))
+		self.assertEqual([r.batch_no for r in se.items], ["B1", "B2"])
+
+	def test_landed_lines_expand_a_folded_row_per_batch(self):
+		from jewellery_erpnext.refining.doctype.refining_entry.refining_entry import (
+			landed_batch_lines,
+		)
+
+		rows = [
+			frappe._dict(
+				item_code="ML-OLD",
+				batch_no="OLD-1",
+				qty=1.0,
+				serial_no=None,
+				serial_and_batch_bundle="SABB-OLD",
+				conversion_factor=1,
+			),
+			frappe._dict(
+				item_code="ML-TEST",
+				batch_no=None,
+				qty=0.85,
+				serial_no=None,
+				serial_and_batch_bundle="SABB-1",
+				conversion_factor=1,
+			),
+			frappe._dict(
+				item_code="FG",
+				batch_no=None,
+				qty=1,
+				serial_no="SN-1",
+				serial_and_batch_bundle="SABB-SN",
+				conversion_factor=1,
+			),
+		]
+		entries = [
+			frappe._dict(parent="SABB-1", batch_no="B1", qty=-0.6),
+			frappe._dict(parent="SABB-1", batch_no="B2", qty=-0.25),
+		]
+		calls = []
+
+		def fake_get_all(doctype, **kwargs):
+			calls.append((doctype, kwargs["filters"]))
+			return rows if doctype == "Stock Entry Detail" else entries
+
+		with patch(f"{self.MODULE}.frappe.get_all", side_effect=fake_get_all):
+			lines = landed_batch_lines(
+				"MAT-STE-T",
+				"Refinery - T",
+				["item_code", "batch_no", "qty", "serial_no"],
+			)
+		self.assertEqual(
+			[(d.item_code, d.batch_no, d.qty) for d in lines],
+			[
+				("ML-OLD", "OLD-1", 1.0),
+				("ML-TEST", "B1", 0.6),
+				("ML-TEST", "B2", 0.25),
+				("FG", None, 1),
+			],
+		)
+		# Only the folded row's bundle is read, in one query.
+		self.assertEqual(
+			calls[1],
+			(
+				"Serial and Batch Entry",
+				{"parent": ["in", ["SABB-1"]], "batch_no": ["is", "set"]},
+			),
+		)

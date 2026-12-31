@@ -3,6 +3,7 @@ from erpnext.utilities.product import get_item_codes_by_attributes
 from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, flt
+from frappe.utils.background_jobs import is_job_enqueued
 
 from jewellery_erpnext.customer_subcontracting.customer_goods_eligibility import (
 	can_be_customer_goods,
@@ -27,6 +28,7 @@ from jewellery_erpnext.refining.doctype.refinery_price_list.refinery_price_list 
 )
 from jewellery_erpnext.refining.stock_entry_naming import apply_refining_naming_series
 from jewellery_erpnext.utils import (
+	bulk_map,
 	get_item_from_attribute,
 	get_variant_of_item,
 	resolve_manufacturing_setting,
@@ -223,6 +225,237 @@ def _unsynced_mop_log_counts(mwos):
 			{"mwos": mwos},
 		)
 	)
+
+
+# The long queue's default. A bundled Scrap receipt of ~6,000 supplier-warehouse batches
+# takes about 3-5 minutes; a job killed at the limit rolls back whole.
+RECEIVE_JOB_TIMEOUT = 1500
+
+
+def _receive_job_id(refining_entry):
+	return f"refining_receive::{refining_entry}"
+
+
+def run_receive_from_supplier(refining_entry, recovery_weight, requested_by):
+	"""Background half of RefiningEntry._enqueue_receive_from_supplier.
+
+	Runs as the requester: Frappe re-runs a job that hit a deadlock or lock wait timeout
+	without its user, as Administrator. The receive commits whole or not at all; how it
+	ended goes on the entry's timeline and to the requester."""
+	frappe.set_user(requested_by)
+	try:
+		doc = frappe.get_doc("Refining Entry", refining_entry)
+		if doc.repack_se:
+			_report_receive(
+				refining_entry,
+				requested_by,
+				_("Material was already received against {0} (Stock Entry {1}).").format(
+					refining_entry, doc.repack_se
+				),
+				ok=True,
+			)
+			return
+		se_name = doc.receive_from_supplier(recovery_weight)
+		frappe.db.commit()
+	except Exception as e:
+		frappe.db.rollback()
+		# Let Frappe retry a deadlock / lock wait timeout as it does for any job.
+		if frappe.db.is_deadlocked(e) or frappe.db.is_timedout(e):
+			raise
+		frappe.log_error(
+			title=f"Refining receive failed: {refining_entry}",
+			reference_doctype="Refining Entry",
+			reference_name=refining_entry,
+		)
+		_report_receive(
+			refining_entry,
+			requested_by,
+			_("Receiving material against {0} failed: {1}").format(
+				refining_entry, frappe.utils.strip_html_tags(str(e)) or _("see Error Log")
+			),
+			ok=False,
+		)
+		frappe.db.commit()
+		return
+
+	_report_receive(
+		refining_entry,
+		requested_by,
+		_("Material received against {0}: Stock Entry {1}.").format(
+			refining_entry, se_name
+		),
+		ok=True,
+	)
+	frappe.db.commit()
+
+
+def _report_receive(refining_entry, user, message, ok):
+	"""How the receive job ended: on the entry's timeline and, if the user is online, a
+	popup."""
+	frappe.get_doc("Refining Entry", refining_entry).add_comment("Comment", message)
+	frappe.publish_realtime(
+		"msgprint",
+		{
+			"message": message,
+			"title": _("Receive Material from Supplier"),
+			"indicator": "green" if ok else "red",
+		},
+		user=user,
+		after_commit=True,
+	)
+
+
+def _transfer_lane(row):
+	"""The lane a transfer row's batch travels in: rows that share it can share one bundle.
+
+	Item, both warehouses, the row's UOM and its owner (inventory_type, customer), so a
+	customer's metal never shares a row with company stock or another customer's."""
+	return (
+		row.item_code,
+		row.s_warehouse,
+		row.t_warehouse,
+		row.uom,
+		row.get("inventory_type"),
+		row.get("customer"),
+	)
+
+
+def bundle_batch_rows(se, precision=3):
+	"""Fold ``se``'s batch rows into one row per lane, each carrying an Outward Serial and
+	Batch Bundle that lists the lane's batches. Returns how many rows were folded.
+
+	ERPNext posts every Stock Entry row on its own (a bundle, two ledger entries, a
+	future-stock check and a repost of the voucher so far per row), so a Scrap transfer
+	of 5,917 batch rows took 12-14 minutes to submit (RFN-SCP-26-00024). One row per lane
+	moves the same batches and quantities out of the same warehouses at the same
+	per-batch valuation: ERPNext's bundle ledger still records each batch on its own.
+
+	Rows kept as they are: rows without a batch, serial rows, rows that already carry a
+	bundle, rows whose UOM is not the item's stock UOM (the bundle counts stock UOM), and
+	lanes with a single batch. Call after ``_stamp_batch_ownership``, which sets the
+	owner the lane is keyed on."""
+	from erpnext.stock.serial_batch_bundle import SerialBatchCreation
+	from erpnext.stock.utils import get_combine_datetime
+	from frappe.utils import nowdate, nowtime
+
+	stock_uom = bulk_map(
+		"Item",
+		(row.item_code for row in se.items if row.get("batch_no")),
+		["stock_uom"],
+	)
+	lanes = {}
+	for row in se.items:
+		if (
+			not row.get("batch_no")
+			or row.get("serial_no")
+			or row.get("serial_and_batch_bundle")
+			or row.uom != (stock_uom.get(row.item_code) or {}).get("stock_uom")
+		):
+			continue
+		lanes.setdefault(_transfer_lane(row), []).append(row)
+	lanes = {lane: rows for lane, rows in lanes.items() if len(rows) > 1}
+	if not lanes:
+		return 0
+
+	posting_datetime = get_combine_datetime(
+		se.get("posting_date") or nowdate(), se.get("posting_time") or nowtime()
+	)
+	folded = 0
+	items = []
+	for row in se.items:
+		lane = _transfer_lane(row) if row.get("batch_no") else None
+		rows = lanes.get(lane)
+		if not rows:
+			items.append(row.as_dict(no_default_fields=True))
+			continue
+		if row is not rows[0]:
+			continue
+		batches = {}
+		for r in rows:
+			batches[r.batch_no] = flt(
+				batches.get(r.batch_no, 0) + flt(r.qty, precision), precision
+			)
+		qty = flt(sum(batches.values()), precision)
+		bundle = SerialBatchCreation(
+			{
+				"item_code": row.item_code,
+				"warehouse": row.s_warehouse,
+				"voucher_type": "Stock Entry",
+				"posting_datetime": posting_datetime,
+				"qty": qty,
+				"type_of_transaction": "Outward",
+				"company": se.company,
+				"do_not_submit": True,
+			}
+		).make_serial_and_batch_bundle(batch_nos=frappe._dict(batches))
+		items.append(
+			{
+				**row.as_dict(no_default_fields=True),
+				"qty": qty,
+				"batch_no": None,
+				"serial_and_batch_bundle": bundle.name,
+				"use_serial_batch_fields": 0,
+			}
+		)
+		folded += len(rows)
+	se.set("items", [])
+	for item in items:
+		se.append("items", item)
+	return folded
+
+
+def landed_batch_lines(se_name, warehouse, fields):
+	"""``se_name``'s rows into ``warehouse``, one line per batch: a row's own ``batch_no``,
+	or each batch of the bundle a folded row carries (``bundle_batch_rows``), with
+	``qty`` / ``transfer_qty`` that batch's share. Rows that are neither come back as they
+	are. ``fields`` are the Stock Entry Detail fields the caller reads."""
+	read = list(
+		dict.fromkeys(
+			[
+				*fields,
+				"batch_no",
+				"serial_no",
+				"serial_and_batch_bundle",
+				"conversion_factor",
+			]
+		)
+	)
+	rows = frappe.get_all(
+		"Stock Entry Detail",
+		filters={"parent": se_name, "t_warehouse": warehouse},
+		fields=read,
+		order_by="idx asc",
+	)
+	folded = [
+		r.serial_and_batch_bundle
+		for r in rows
+		if not r.batch_no and not r.serial_no and r.serial_and_batch_bundle
+	]
+	entries = {}
+	if folded:
+		for e in frappe.get_all(
+			"Serial and Batch Entry",
+			filters={"parent": ["in", folded], "batch_no": ["is", "set"]},
+			fields=["parent", "batch_no", "qty"],
+			order_by="parent asc, idx asc",
+		):
+			entries.setdefault(e.parent, []).append(e)
+	lines = []
+	for r in rows:
+		if r.batch_no or r.serial_no or not r.serial_and_batch_bundle:
+			lines.append(r)
+			continue
+		for e in entries.get(r.serial_and_batch_bundle, ()):
+			stock_qty = abs(flt(e.qty))
+			lines.append(
+				frappe._dict(
+					r,
+					batch_no=e.batch_no,
+					qty=stock_qty / flt(r.conversion_factor or 1),
+					transfer_qty=stock_qty,
+				)
+			)
+	return lines
 
 
 class RefiningEntry(Document):
@@ -784,19 +1017,44 @@ class RefiningEntry(Document):
 				indicator="orange",
 			)
 
-	@frappe.whitelist()
-	def receive_from_supplier(self, recovery_weight):
-		"""Record receipt of refined metal from the supplier directly on THIS entry — no
-		second Refining Entry, no Purchase Receipt. Builds one Repack Stock Entry that
-		issues the originally sent material out of the supplier warehouse and receives
-		the recovered pure metal into the department's Raw Material warehouse; ERPNext
-		values the output from the consumed input (standard Repack costing), so no
-		explicit rate is needed.
+	def _enqueue_receive_from_supplier(self, recovery_weight):
+		"""Queue receive_from_supplier on the long queue instead of running it inside the
+		request. A Scrap receipt consumes thousands of supplier-warehouse batches and can run
+		for minutes, past the web request timeout (RFN-SCP-26-00046 returned a 504). The job
+		puts how it ended on the entry's timeline and tells the requester."""
+		recovery_weight = self._check_can_receive_from_supplier(recovery_weight)
+		job_id = _receive_job_id(self.name)
+		if is_job_enqueued(job_id):
+			frappe.throw(
+				_(
+					"Material is already being received against {0} in the background. "
+					"You will be notified when it is done."
+				).format(frappe.bold(self.name))
+			)
+		frappe.enqueue(
+			run_receive_from_supplier,
+			queue="long",
+			timeout=RECEIVE_JOB_TIMEOUT,
+			job_id=job_id,
+			deduplicate=True,
+			enqueue_after_commit=True,
+			refining_entry=self.name,
+			recovery_weight=recovery_weight,
+			requested_by=frappe.session.user,
+		)
+		frappe.msgprint(
+			_(
+				"Receiving material against {0} in the background. You will be notified "
+				"when it is done; reload the form to see the Stock Entry."
+			).format(frappe.bold(self.name)),
+			title=_("Receive Material from Supplier"),
+			indicator="blue",
+		)
 
-		Does NOT bill anything: every service charge is priced at submit on the gross
-		material weight, whatever the slab's weight_basis says. A Received-Fine /
-		After-Burning true-up against the weight reported here is not implemented.
-		"""
+	def _check_can_receive_from_supplier(self, recovery_weight):
+		"""The checks receive_from_supplier makes before it builds anything; also run before
+		queueing it, so a request that cannot succeed is refused at once. Returns the weight
+		rounded to 3 places."""
 		if not cint(self.is_external):
 			frappe.throw(
 				_("This action is only available for external refining entries.")
@@ -813,6 +1071,29 @@ class RefiningEntry(Document):
 		recovery_weight = flt(recovery_weight, 3)
 		if recovery_weight <= 0:
 			frappe.throw(_("Recovery Weight must be greater than zero."))
+		return recovery_weight
+
+	@frappe.whitelist()
+	def receive_from_supplier(self, recovery_weight):
+		"""Record receipt of refined metal from the supplier directly on THIS entry — no
+		second Refining Entry, no Purchase Receipt. Builds one Repack Stock Entry that
+		issues the originally sent material out of the supplier warehouse and receives
+		the recovered pure metal into the department's Raw Material warehouse; ERPNext
+		values the output from the consumed input (standard Repack costing), so no
+		explicit rate is needed.
+
+		Does NOT bill anything: every service charge is priced at submit on the gross
+		material weight, whatever the slab's weight_basis says. A Received-Fine /
+		After-Burning true-up against the weight reported here is not implemented.
+
+		Called from the desk (a web request) it only queues itself as a background job and
+		returns None: the receive can run for minutes, past the request timeout. Called from
+		code -- the job, tests, the console -- it runs here and returns the Stock Entry name.
+		"""
+		if getattr(frappe.local, "request", None):
+			self._enqueue_receive_from_supplier(recovery_weight)
+			return None
+		recovery_weight = self._check_can_receive_from_supplier(recovery_weight)
 
 		target_wh = self._get_source_dept_rm_warehouse(self.department)
 
@@ -1068,6 +1349,12 @@ class RefiningEntry(Document):
 		# Refining items default their expense account to the Refining Scrap warehouse's own
 		# Stock account, which ERPNext rejects as a Difference Account.
 		self.set_dust_receipt_difference_account(se)
+		# One consumption row per lane instead of one per supplier-warehouse batch. A Scrap
+		# receipt consumes thousands of tiny loss/finding batches (RFN-SCP-26-00046: the
+		# supplier warehouse held ~6,000), and ERPNext values and posts every row on its own,
+		# so the receive ran past the request timeout (504). Folded LAST: everything above
+		# reads the consumed batches off the rows.
+		bundle_batch_rows(se)
 
 		se.insert(ignore_permissions=True)
 		self._assert_refined_metal_not_below_zero(se)
@@ -3166,6 +3453,9 @@ class RefiningEntry(Document):
 			# Keep customer-owned metal tagged Customer Goods through the transfer into the
 			# refining/supplier warehouse (auto_created SEs skip the generic backfill).
 			self._stamp_batch_ownership(se)
+			# One row per lane instead of one per batch: the same batches move, in a
+			# fraction of the time (see bundle_batch_rows).
+			bundle_batch_rows(se)
 			se.insert(ignore_permissions=True)
 			se.submit()
 			self.db_set("material_transfer_se", se.name)
@@ -3862,10 +4152,12 @@ class RefiningEntry(Document):
 		brought_in_batches = {}
 		se_names = [self.material_transfer_se, getattr(self, "receiving_se", None)]
 		for se_name in filter(None, se_names):
-			for d in frappe.get_all(
-				"Stock Entry Detail",
-				filters={"parent": se_name, "t_warehouse": self.refining_warehouse},
-				fields=["item_code", "batch_no", "qty", "serial_no"],
+			# Per batch, whether the transfer carries it on its own row or folded into a
+			# lane's bundle (bundle_batch_rows).
+			for d in landed_batch_lines(
+				se_name,
+				self.refining_warehouse,
+				["item_code", "batch_no", "qty", "serial_no"],
 			):
 				brought_in_batches.setdefault(d.item_code, []).append(d)
 
