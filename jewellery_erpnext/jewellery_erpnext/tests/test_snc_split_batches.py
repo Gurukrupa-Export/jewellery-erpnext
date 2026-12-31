@@ -576,12 +576,13 @@ class TestSNCSplitBatches(IntegrationTestCase):
 
 	# ---- review witness: two rows of one item, the store short, a lender --------------
 
-	def _settle_with_lender(self, lent_qty):
+	def _settle_with_lender(self, lent_qty, store_warehouse=RM, sources=(RM,)):
 		"""create_snc for an Outwork order (OWNER) whose two rows of GOLD_22 -- A 5 g first,
-		then B 1 g -- must be settled while the store holds only 2 g of OWNER's GOLD_22.
-		Another work order holds ``lent_qty`` g of it as borrowed gold. The real finders run
-		over the stubbed store; the swap is simulated by putting the lent gold into it."""
-		consumable = {("S-2G", RM): 2.0}
+		then B 1 g -- must be settled while the store holds only 2 g of OWNER's GOLD_22 (in
+		``store_warehouse``). Another work order holds ``lent_qty`` g of it as borrowed gold.
+		The real finders run over the stubbed store; the swap is simulated by putting the
+		lent gold into the deferred receive warehouse (RM)."""
+		consumable = {("S-2G", store_warehouse): 2.0}
 		self._stock(["S-2G", "LENT"], consumable)
 		rows = [
 			{
@@ -628,7 +629,7 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			},
 			"_get_receivable_gold_rows": {"return_value": rows},
 			"_item_template": {"return_value": "M"},
-			"_get_snc_source_warehouses": {"return_value": [RM]},
+			"_get_snc_source_warehouses": {"return_value": list(sources)},
 			"_get_gold_items_for_purity": {"return_value": []},
 			"_owner_lenders": {"return_value": [{"mwo": lender, "rows": [lender_row]}]},
 			"_deferred_receive_warehouse": {"return_value": RM},
@@ -659,6 +660,36 @@ class TestSNCSplitBatches(IntegrationTestCase):
 			],
 		)
 		self.assertAlmostEqual(sum(r["qty"] for r in transfer), 6.0, places=6)
+
+	def test_deferred_row_lands_its_store_share_where_that_share_is(self):
+		# Review witness (PR #2122 @ 440896f1): row A's 2 g store share sits in Model Making
+		# RM, its 3 g lent part comes into Central RM by the swap. Received whole into
+		# Central RM, the settlement check refused it (Central RM received 6.0, replacement
+		# taken 4.0). Now row A lands Model Making RM 2.0 + Central RM 3.0, row B (all lent)
+		# Central RM 1.0, and the closing transfer draws from the same stores.
+		calls = self._settle_with_lender(
+			4.0, store_warehouse=MODEL_RM, sources=(RM, MODEL_RM)
+		)
+		receive_items = calls["trigger_make_receive"].call_args.kwargs["receive_items"]
+		self.assertEqual(
+			[
+				(r["batch_no"], r["t_warehouse"], r.get("t_warehouse_parts"))
+				for r in receive_items
+			],
+			[("REG-A", MODEL_RM, [(MODEL_RM, 2.0), (RM, 3.0)]), ("REG-B", RM, None)],
+		)
+		# Each store gives exactly what it got back: Central RM 4.0 (3.0 + 1.0 lent),
+		# Model Making RM 2.0. Which row draws which batch is not fixed (same item, same
+		# owner); the totals per store are what the settlement check and the stock rely on.
+		transfer = calls["create_material_transfer_work_order"].call_args[0][2]
+		drawn = {}
+		for r in transfer:
+			drawn[r["s_warehouse"]] = flt(drawn.get(r["s_warehouse"], 0) + r["qty"], 3)
+		self.assertEqual(drawn, {RM: 4.0, MODEL_RM: 2.0})
+		self.assertEqual(
+			sorted({r["batch_no"] for r in transfer if r["s_warehouse"] == MODEL_RM}),
+			["S-2G"],
+		)
 
 	def test_store_and_lender_short_throws_before_anything_is_booked(self):
 		with self.assertRaises(frappe.ValidationError):

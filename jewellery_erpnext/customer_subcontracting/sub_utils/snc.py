@@ -367,16 +367,17 @@ def create_snc(mwo):
 	# _assert_receive_matches_replacement refuses the settlement if any warehouse differs.
 	receive_items = [_receive_item(row, source, convert) for row, source, convert in plan]
 	if deferred:
-		# The borrowed rows a lender settles land in one store warehouse, where the
-		# lender's swap looks for them first.
+		# A row a lender settles lands where its replacement will be drawn from: its store
+		# share in each store holding it, the lent part in ``deferred_warehouse``, where the
+		# lender's swap looks for it first and puts the lender's gold.
 		deferred_warehouse = (
 			plan[0][1]["warehouse"]
 			if plan
 			else _deferred_receive_warehouse(mwo, source_warehouses)
 		)
 		receive_items += [
-			dict(row, t_warehouse=deferred_warehouse)
-			for row, _takes, _holds in deferred
+			_deferred_receive_item(row, holds, deferred_warehouse)
+			for row, _takes, holds in deferred
 		]
 	# C-09a: every naming counter this settlement mints, before the Make Receive cancels its
 	# reservations and locks its Bins (nothing is submitted before this point).
@@ -795,9 +796,10 @@ def _settle_deferred_rows(
 		# while the other deferred rows' shares stay held until their turn.
 		for key, qty in holds:
 			allocated[key] = flt(flt(allocated.get(key, 0)) - qty, 3)
-		# The row was received into ``warehouse``: draw its replacement from there first, so
-		# the closing transfer's source is the Make Receive's target. Any other store only
-		# when ``warehouse`` cannot cover it (the settlement check then refuses it).
+		# Draw the replacement from ``warehouse`` first, where the row's lent part landed and
+		# the lender's gold now is; when its store share sits in other stores, ``warehouse``
+		# cannot cover it alone and the split across stores takes exactly that share
+		# (released just above) plus the lent gold, where the row was received.
 		found = None
 		for warehouses in ([warehouse], source_warehouses):
 			found = find_owner_batch(
@@ -1255,6 +1257,27 @@ def _receive_item(row, source, convert):
 			parts = _scale_shares(shares, row["qty"])
 			return dict(row, t_warehouse=parts[0][0], t_warehouse_parts=parts)
 	return dict(row, t_warehouse=source["warehouse"])
+
+
+def _deferred_receive_item(row, holds, warehouse):
+	"""The Make Receive item for a row a lender settles, landing where its replacement is
+	drawn from: its store share (``holds``, ``[((batch_no, warehouse), qty)]``, all of the
+	owner's free store gold) in each store holding it, and the lent part -- the rest, which
+	the lenders cover exactly -- in ``warehouse``, where the swap puts the lender's gold.
+	Row A 5 g with 2 g free in Model Making RM and 3 g lent -> Model Making RM 2.000 +
+	Central RM 3.000 (it used to land whole in Central RM, and the settlement check refused
+	it)."""
+	shares = {}
+	for (_batch_no, share_warehouse), qty in holds:
+		shares[share_warehouse] = flt(shares.get(share_warehouse, 0) + flt(qty, 3), 3)
+	lent = flt(flt(row["qty"], 3) - flt(sum(shares.values()), 3), 3)
+	if lent > 0:
+		shares[warehouse] = flt(shares.get(warehouse, 0) + lent, 3)
+	parts = _scale_shares(list(shares.items()), row["qty"])
+	item = dict(row, t_warehouse=parts[0][0])
+	if len(parts) > 1:
+		item["t_warehouse_parts"] = parts
+	return item
 
 
 def _receive_landing(item):
