@@ -3,6 +3,7 @@ from erpnext.utilities.product import get_item_codes_by_attributes
 from frappe import _
 from frappe.model.document import Document
 from frappe.utils import cint, flt, getdate
+from frappe.utils.background_jobs import is_job_enqueued
 
 from jewellery_erpnext.customer_subcontracting.customer_goods_eligibility import (
 	can_be_customer_goods,
@@ -387,6 +388,87 @@ def _unsynced_mop_log_counts(mwos):
 			""",
 			{"mwos": mwos},
 		)
+	)
+
+
+# The long queue's default. A bundled Scrap receipt of ~6,000 supplier-warehouse batches
+# takes about 3-5 minutes; a job killed at the limit rolls back whole.
+RECEIVE_JOB_TIMEOUT = 1500
+
+
+def _receive_job_id(refining_entry):
+	return f"refining_receive::{refining_entry}"
+
+
+def run_receive_from_supplier(refining_entry, recovery_weight, requested_by):
+	"""Background half of RefiningEntry._enqueue_receive_from_supplier.
+
+	Runs as the requester: Frappe re-runs a job that hit a deadlock or lock wait timeout
+	without its user, as Administrator. The receive commits whole or not at all; how it
+	ended goes on the entry's timeline and to the requester."""
+	frappe.set_user(requested_by)
+	try:
+		doc = frappe.get_doc("Refining Entry", refining_entry)
+		if doc.repack_se:
+			_report_receive(
+				refining_entry,
+				requested_by,
+				_("Material was already received against {0} (Stock Entry {1}).").format(
+					refining_entry, doc.repack_se
+				),
+				ok=True,
+			)
+			return
+		se_name = doc.receive_from_supplier(recovery_weight)
+		frappe.db.commit()
+	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+		# Let Frappe's job runner retry a deadlock / lock wait timeout (up to 5 times), as
+		# it does for any job. frappe.db.sql raises these wrapped, so is_deadlocked() /
+		# is_timedout() on the exception would not recognise them.
+		frappe.db.rollback()
+		raise
+	except Exception as e:
+		frappe.db.rollback()
+		frappe.log_error(
+			title=f"Refining receive failed: {refining_entry}",
+			reference_doctype="Refining Entry",
+			reference_name=refining_entry,
+		)
+		_report_receive(
+			refining_entry,
+			requested_by,
+			_("Receiving material against {0} failed: {1}").format(
+				refining_entry, frappe.utils.strip_html_tags(str(e)) or _("see Error Log")
+			),
+			ok=False,
+		)
+		frappe.db.commit()
+		return
+
+	_report_receive(
+		refining_entry,
+		requested_by,
+		_("Material received against {0}: Stock Entry {1}.").format(
+			refining_entry, se_name
+		),
+		ok=True,
+	)
+	frappe.db.commit()
+
+
+def _report_receive(refining_entry, user, message, ok):
+	"""How the receive job ended: on the entry's timeline and, if the user is online, a
+	popup."""
+	frappe.get_doc("Refining Entry", refining_entry).add_comment("Comment", message)
+	frappe.publish_realtime(
+		"msgprint",
+		{
+			"message": message,
+			"title": _("Receive Material from Supplier"),
+			"indicator": "green" if ok else "red",
+		},
+		user=user,
+		after_commit=True,
 	)
 
 
@@ -1570,19 +1652,44 @@ class RefiningEntry(Document):
 			)
 			return False
 
-	@frappe.whitelist()
-	def receive_from_supplier(self, recovery_weight):
-		"""Record receipt of refined metal from the supplier directly on THIS entry — no
-		second Refining Entry, no Purchase Receipt. Builds one Repack Stock Entry that
-		issues the originally sent material out of the supplier warehouse and receives
-		the recovered pure metal into the department's Raw Material warehouse; ERPNext
-		values the output from the consumed input (standard Repack costing), so no
-		explicit rate is needed.
+	def _enqueue_receive_from_supplier(self, recovery_weight):
+		"""Queue receive_from_supplier on the long queue instead of running it inside the
+		request. A Scrap receipt consumes thousands of supplier-warehouse batches and can run
+		for minutes, past the web request timeout (RFN-SCP-26-00046 returned a 504). The job
+		puts how it ended on the entry's timeline and tells the requester."""
+		recovery_weight = self._check_can_receive_from_supplier(recovery_weight)
+		job_id = _receive_job_id(self.name)
+		if is_job_enqueued(job_id):
+			frappe.throw(
+				_(
+					"Material is already being received against {0} in the background. "
+					"You will be notified when it is done."
+				).format(frappe.bold(self.name))
+			)
+		frappe.enqueue(
+			run_receive_from_supplier,
+			queue="long",
+			timeout=RECEIVE_JOB_TIMEOUT,
+			job_id=job_id,
+			deduplicate=True,
+			enqueue_after_commit=True,
+			refining_entry=self.name,
+			recovery_weight=recovery_weight,
+			requested_by=frappe.session.user,
+		)
+		frappe.msgprint(
+			_(
+				"Receiving material against {0} in the background. You will be notified "
+				"when it is done; reload the form to see the Stock Entry."
+			).format(frappe.bold(self.name)),
+			title=_("Receive Material from Supplier"),
+			indicator="blue",
+		)
 
-		Does NOT bill anything: every service charge is priced at submit on the gross
-		material weight, whatever the slab's weight_basis says. A Received-Fine /
-		After-Burning true-up against the weight reported here is not implemented.
-		"""
+	def _check_can_receive_from_supplier(self, recovery_weight):
+		"""The checks receive_from_supplier makes before it builds anything; also run before
+		queueing it, so a request that cannot succeed is refused at once. Returns the weight
+		rounded to 3 places."""
 		if not cint(self.is_external):
 			frappe.throw(
 				_("This action is only available for external refining entries.")
@@ -1599,6 +1706,29 @@ class RefiningEntry(Document):
 		recovery_weight = flt(recovery_weight, 3)
 		if recovery_weight <= 0:
 			frappe.throw(_("Recovery Weight must be greater than zero."))
+		return recovery_weight
+
+	@frappe.whitelist()
+	def receive_from_supplier(self, recovery_weight):
+		"""Record receipt of refined metal from the supplier directly on THIS entry — no
+		second Refining Entry, no Purchase Receipt. Builds one Repack Stock Entry that
+		issues the originally sent material out of the supplier warehouse and receives
+		the recovered pure metal into the department's Raw Material warehouse; ERPNext
+		values the output from the consumed input (standard Repack costing), so no
+		explicit rate is needed.
+
+		Does NOT bill anything: every service charge is priced at submit on the gross
+		material weight, whatever the slab's weight_basis says. A Received-Fine /
+		After-Burning true-up against the weight reported here is not implemented.
+
+		Called from the desk (a web request) it only queues itself as a background job and
+		returns None: the receive can run for minutes, past the request timeout. Called from
+		code -- the job, tests, the console -- it runs here and returns the Stock Entry name.
+		"""
+		if getattr(frappe.local, "request", None):
+			self._enqueue_receive_from_supplier(recovery_weight)
+			return None
+		recovery_weight = self._check_can_receive_from_supplier(recovery_weight)
 
 		target_wh = self._get_source_dept_rm_warehouse(self.department)
 
@@ -1849,6 +1979,13 @@ class RefiningEntry(Document):
 		if self.refining_type in CONSOLIDATED_REFINING_TYPES:
 			minted.append("Material Transfer")
 		preallocate_series_for_docs(*_refining_series_stubs(self.company, *minted))
+		# One consumption row per lane instead of one per supplier-warehouse batch. An entry
+		# submitted before batch consolidation draws FIFO from the supplier warehouse, which
+		# holds thousands of tiny loss/finding batches (RFN-SCP-26-00046: ~6,000), and ERPNext
+		# values and posts every row on its own, so the receive ran past the request timeout
+		# (504). Folded LAST, after every read of the per-batch rows above, and after the
+		# series prelock (lock order: Series -> Bin -> Batch/SBB).
+		bundle_batch_rows(se)
 
 		se.insert(ignore_permissions=True)
 		se.submit()
