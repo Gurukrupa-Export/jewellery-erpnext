@@ -545,8 +545,8 @@ def _prelock_settlement_counters(mwo):
 	Make Receive cancels its reservations and locks its Bins.
 
 	The settlement mints the Make Receive, two Repack-Metal Conversions per converted row,
-	one closing Material Transfer (WORK ORDER) and, when a replacement came from several
-	stores, the store-to-store Material Transfer(s). Today they all share ``MAT-STE-``,
+	one closing Material Transfer (WORK ORDER) and, when a replacement came from a store other
+	than the one the gold was received into, the store-to-store Material Transfer(s). Today they all share ``MAT-STE-``,
 	which the Make Receive takes first and the later ones re-enter. Once Stock Entry naming
 	is sharded per type, each type has its own counter, and the conversion and transfer
 	counters would be taken while the Make Receive's Bins are held. Pinning them all here,

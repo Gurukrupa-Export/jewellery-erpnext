@@ -1177,6 +1177,77 @@ class TestSncFindingSettlement(IntegrationTestCase):
 			[(5.0, "Model Making RM"), (9.9, "Central RM")],
 		)
 
+	def test_customer_gold_back_is_passed_on_to_the_one_other_store_that_lent(self):
+		# MWO-KGJPL-PE04081-001-2-91.75-Y-01: GJCU0009's 2.500 issued from Central RM, which
+		# held no Regular gold of the item, so all of the replacement came from Model Making
+		# RM. Received back into Central RM, then the whole 2.500 of the customer's batch goes
+		# on to Model Making RM (before the fix no transfer followed).
+		received = [_receive_row(M_ITEM, 2.5, "Central WO", "GJCU0009", "B-CUST-71")]
+		source = {
+			"batch_no": "REG-JA595",
+			"item_code": M_ITEM,
+			"warehouse": "Model Making RM",
+			"qty": 2.5,
+		}
+		result, patches = self._run(
+			self._mwo(),
+			received,
+			0,
+			find_owner_batch=source,
+			_issue_warehouses={(M_ITEM, "B-CUST-71"): "Central RM"},
+		)
+		receive_items = patches["trigger_make_receive"].call_args.kwargs[
+			"receive_items"
+		]
+		self.assertEqual(
+			[(r["t_warehouse"], r["qty"]) for r in receive_items],
+			[("Central RM", 2.5)],
+		)
+		moves = patches["_create_rebalance_transfer"].call_args[0][2]
+		self.assertEqual(
+			[
+				(m["batch_no"], m["qty"], m["s_warehouse"], m["t_warehouse"])
+				for m in moves
+			],
+			[("B-CUST-71", 2.5, "Central RM", "Model Making RM")],
+		)
+		self.assertEqual(
+			{(m["inventory_type"], m["customer"]) for m in moves},
+			{("Customer Goods", "GJCU0009")},
+		)
+		self.assertEqual(result["rebalance"], "MT-REBALANCE")
+		rows = patches["create_material_transfer_work_order"].call_args[0][2]
+		self.assertEqual(
+			[(r["qty"], r["s_warehouse"]) for r in rows], [(2.5, "Model Making RM")]
+		)
+
+	def test_no_store_transfer_when_the_one_store_that_lent_gets_the_gold_back(self):
+		# Issued from Model Making RM and replaced from Model Making RM: received straight
+		# back there, so no store transfer is made.
+		received = [_receive_row(M_ITEM, 2.5, "Central WO", "GJCU0009", "B-CUST-71")]
+		source = {
+			"batch_no": "REG-JA595",
+			"item_code": M_ITEM,
+			"warehouse": "Model Making RM",
+			"qty": 2.5,
+		}
+		result, patches = self._run(
+			self._mwo(),
+			received,
+			0,
+			find_owner_batch=source,
+			_issue_warehouses={(M_ITEM, "B-CUST-71"): "Model Making RM"},
+		)
+		receive_items = patches["trigger_make_receive"].call_args.kwargs[
+			"receive_items"
+		]
+		self.assertEqual(
+			[(r["t_warehouse"], r["qty"]) for r in receive_items],
+			[("Model Making RM", 2.5)],
+		)
+		self.assertEqual(patches["_create_rebalance_transfer"].call_args[0][2], [])
+		self.assertIsNone(result["rebalance"])
+
 	def test_conversion_from_two_stores_mirrors_back_into_each_store(self):
 		# The customer's 24KT for 1.0 g of 22KT sits as 0.6 g in Store A + 0.318 g in Store B.
 		# The owner leg consumes each part where it is; the mirror leg (regular 22KT -> 24KT)
