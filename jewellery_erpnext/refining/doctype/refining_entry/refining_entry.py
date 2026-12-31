@@ -421,11 +421,14 @@ def run_receive_from_supplier(refining_entry, recovery_weight, requested_by):
 			return
 		se_name = doc.receive_from_supplier(recovery_weight)
 		frappe.db.commit()
+	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+		# Let Frappe's job runner retry a deadlock / lock wait timeout (up to 5 times), as
+		# it does for any job. frappe.db.sql raises these wrapped, so is_deadlocked() /
+		# is_timedout() on the exception would not recognise them.
+		frappe.db.rollback()
+		raise
 	except Exception as e:
 		frappe.db.rollback()
-		# Let Frappe retry a deadlock / lock wait timeout as it does for any job.
-		if frappe.db.is_deadlocked(e) or frappe.db.is_timedout(e):
-			raise
 		frappe.log_error(
 			title=f"Refining receive failed: {refining_entry}",
 			reference_doctype="Refining Entry",
